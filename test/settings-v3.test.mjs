@@ -1098,10 +1098,10 @@ describe('migration from v2', () => {
         );
     });
 
-    it('turns soundUrl into a non-spatial, looping, autoplaying sound', () => {
+    it('turns soundUrl into a non-spatial sound that autoplays once, as v2 played it', () => {
         const v3 = importSettings(v2({ soundUrl: 'music.mp3' }));
         assert.deepStrictEqual(v3.assets.audio, [{ url: 'music.mp3' }]);
-        assert.deepStrictEqual(v3.elements.sound, [{ audio: 0, gain: 1, loop: true, autoplay: true }]);
+        assert.deepStrictEqual(v3.elements.sound, [{ audio: 0, gain: 1, loop: false, autoplay: true }]);
     });
 
     it('names the collision table from the url: .glb is a mesh, anything else voxels', () => {
@@ -1117,6 +1117,8 @@ describe('migration from v2', () => {
         assert.strictEqual(gsplatFormatOf('x/lod-meta.json'), 'streamed-sog');
         assert.strictEqual(gsplatFormatOf('x/scene.sog'), 'sog');
         assert.strictEqual(gsplatFormatOf('x/meta.json'), 'sog');
+        // v2 read any other .json as an unbundled SOG too
+        assert.strictEqual(gsplatFormatOf('x/scene.json'), 'sog');
         assert.strictEqual(gsplatFormatOf('x/scene.compressed.ply'), 'ply');
         assert.strictEqual(gsplatFormatOf('x/scene.SPZ?sig=1'), 'spz');
         assert.strictEqual(gsplatFormatOf('x/scene.lcc2'), 'lcc2');
@@ -1166,27 +1168,102 @@ describe('migration from v2', () => {
         assert.strictEqual(v3.animations[0].tracks[0].interpolation, 'spline');
     });
 
-    it("adds v2's extra frame to a repeating track whose last key lands on its duration", () => {
-        // the last key, frame 60 at 30 fps, is exactly the 2 s duration: v2 looped over 61 frames
+    it("adds v2's extra second to a repeating track whose last key lands on its duration", () => {
+        // the last key, frame 60 at 30 fps, is exactly the 2 s duration: v2 built its looping
+        // spline over 3 s (v1.44.0 anim-state.ts), while still wrapping at 2 s
         const v3 = importSettings(v2({ animTracks: [track()] }));
         assert.strictEqual(v3.animations[0].duration, 2);
-        assert.strictEqual(v3.animations[0].tracks[0].duration, 2 + 1 / 30);
+        assert.strictEqual(v3.animations[0].tracks[0].duration, 3);
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
     });
 
-    it('adds no extra frame when the last key falls short, or the track does not repeat', () => {
+    it('adds no extra second when the last key falls short, or the track does not repeat', () => {
         const short = importSettings(v2({ animTracks: [track({ duration: 3 })] }));
         assert.strictEqual(short.animations[0].tracks[0].duration, 3);
         const once = importSettings(v2({ animTracks: [track({ loopMode: 'pingpong' })] }));
         assert.strictEqual(once.animations[0].tracks[0].duration, 2);
     });
 
-    it('starts nothing for startMode default: no animation is invented', () => {
+    it('starts nothing for startMode default without the bounds', () => {
         const v3 = importSettings(v2({ animTracks: [track()] }));
         assert.deepStrictEqual(v3.start, { camera: 0 });
     });
 
-    it('creates camera 0 from the first key when v2 has no camera', () => {
+    // a 2 m cube about (0, 1, 0)
+    const bounds = { center: [0, 1, 0], halfExtents: [1, 1, 1] };
+
+    it("orbits a camera outside the bounds for startMode default, as v1.44.0's viewer made up", () => {
+        const v3 = importSettings(v2({ animTracks: [track()] }), { contentUrl: 'a.sog', bounds });
+        // after the authored track, so its index holds
+        assert.strictEqual(v3.animations.length, 2);
+        const orbit = v3.animations[1];
+        assert.strictEqual(orbit.name, 'Orbit');
+        assert.strictEqual(orbit.controllable, true);
+        assert.strictEqual(orbit.duration, 20);
+        assert.strictEqual(orbit.loopMode, 'repeat');
+        const [t] = orbit.tracks;
+        // 12 keys a second apart on a 20 s loop, so no extra second
+        assert.strictEqual(t.duration, 20);
+        assert.strictEqual(t.smoothness, 1);
+        assert.strictEqual(t.keyframes.times.length, 12);
+        // the first key is the camera, the target stays, the fov holds
+        assert.deepStrictEqual(t.keyframes.values.position.slice(0, 3), [1, 2, 3]);
+        assert.deepStrictEqual(t.keyframes.values.lookAt.slice(0, 3), [0, 1, 0]);
+        assert.ok(t.keyframes.values.fov.every((f) => f === 70));
+        assert.deepStrictEqual(v3.start, { camera: 0, animations: [1], timeline: 1 });
+        // v2 never offered the authored track it didn't play
+        assert.strictEqual(v3.animations[0].controllable, false);
+        assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
+    });
+
+    it('leaves only the played track controllable for startMode animTrack', () => {
+        const v3 = importSettings(v2({ animTracks: [track(), track({ name: 'Other' })], startMode: 'animTrack' }), {
+            contentUrl: 'a.sog'
+        });
+        assert.deepStrictEqual(
+            v3.animations.map((a) => a.controllable),
+            [true, false]
+        );
+    });
+
+    it('traces a figure-8 from a camera inside the bounds', () => {
+        const inside = [{ initial: { position: [0.5, 1, 0.5], target: [0, 1, -3], fov: 70 } }];
+        const v3 = importSettings(v2({ cameras: inside }), { contentUrl: 'a.sog', bounds });
+        assert.strictEqual(v3.animations[0].name, 'Figure 8');
+        assert.strictEqual(v3.animations[0].tracks[0].keyframes.times.length, 24);
+        assert.deepStrictEqual(v3.start, { camera: 0, animations: [0], timeline: 0 });
+    });
+
+    it('falls back to the made-up animation for startMode animTrack with no tracks', () => {
+        const v3 = importSettings(v2({ startMode: 'animTrack' }), { contentUrl: 'a.sog', bounds });
+        assert.strictEqual(v3.animations[0].name, 'Orbit');
+        assert.deepStrictEqual(v3.start.animations, [0]);
+    });
+
+    it('frames the bounds for camera 0 when v2 has no camera, with fov 85, and orbits from there', () => {
+        const v3 = importSettings(v2({ cameras: [] }), { contentUrl: 'a.sog', bounds });
+        const [camera] = v3.elements.camera;
+        // back along (2, 1, 2) by the half diagonal over sin(fov / 2)
+        const distance = Math.sqrt(3) / Math.sin((85 / 360) * Math.PI);
+        const expected = [(2 * distance) / 3, 1 + distance / 3, (2 * distance) / 3];
+        camera.position.forEach((v, i) => assert.ok(Math.abs(v - expected[i]) < 1e-9));
+        assert.deepStrictEqual(camera.lookAt, [0, 1, 0]);
+        assert.strictEqual(camera.fov, 85);
+        assert.strictEqual(v3.animations[0].name, 'Orbit');
+        assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
+    });
+
+    it('starts no camera animation for GSAF content, still or animated', () => {
+        const still = importSettings(v2({ animTracks: [track()], startMode: 'animTrack' }), {
+            contentUrl: 'walk.gsaf',
+            bounds
+        });
+        assert.deepStrictEqual(still.start, { camera: 0 });
+        assert.strictEqual(still.animations.length, 1);
+        assert.strictEqual(still.animations[0].controllable, false);
+    });
+
+    it('creates camera 0 from the first key when v2 has no camera and the bounds are unknown', () => {
         const v3 = importSettings(v2({ cameras: [], animTracks: [track()], startMode: 'animTrack' }), {
             contentUrl: 'a.sog'
         });

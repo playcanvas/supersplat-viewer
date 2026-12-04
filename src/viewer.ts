@@ -55,10 +55,34 @@ import { FrameDepthPicker } from './picker-frame-depth';
 import { StochasticSplatRenderer } from './render/stochastic-splat-renderer';
 import type { AssetResolver } from './scene/assets';
 import { SceneGraph } from './scene/scene-graph';
-import type { DynamicSkybox, ExperienceSettings, PostEffects, Skybox, TrackTarget } from './settings';
+import type {
+    DynamicSkybox,
+    ExperienceSettings,
+    MigrationInputs,
+    PostEffects,
+    SceneBounds,
+    Skybox,
+    TrackTarget
+} from './settings';
 import type { CaptureOptions, Config, Global, XrMode } from './types';
 import { VoxelDebugOverlay } from './voxel-debug-overlay';
 import { initXr } from './xr';
+
+// `next` with each top-level section, and each element list, that equals `prev`'s swapped for
+// `prev`'s object, so applySettings, which compares sections by reference, skips them
+const keepUnchanged = (prev: ExperienceSettings, next: ExperienceSettings): ExperienceSettings => {
+    const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+    const pick = <T extends object>(a: T | undefined, b: T): T => {
+        const out = { ...b };
+        for (const key of Object.keys(b) as (keyof T)[]) {
+            if (a && same(a[key], b[key])) out[key] = a[key];
+        }
+        return out;
+    };
+    const result = pick(prev, next);
+    if (next.elements && result.elements !== prev.elements) result.elements = pick(prev.elements, next.elements);
+    return result;
+};
 
 // String.replace wrapper that warns when the source substring is missing, so
 // shader chunk patches against the engine fail loudly instead of silently
@@ -377,7 +401,10 @@ class Viewer {
     private resolveAsset: AssetResolver;
 
     /** Re-migrates a v2 document once an animated sequence's duration is known. */
-    private remigrate: ((gsafDuration: number) => ExperienceSettings) | null;
+    private remigrate: ((inputs: Pick<MigrationInputs, 'gsafDuration' | 'bounds'>) => ExperienceSettings) | null;
+
+    /** The splat's bounds in world space, once it has loaded. */
+    sceneBounds: SceneBounds | null = null;
 
     private disposers: (() => void)[] = [];
 
@@ -422,7 +449,7 @@ class Viewer {
         gsplatLoad: Promise<Entity>,
         collisionLoad: Promise<Collision> | undefined,
         sequenceLoad: Promise<GsafPlayer> | null = null,
-        remigrate: ((gsafDuration: number) => ExperienceSettings) | null = null
+        remigrate: ((inputs: Pick<MigrationInputs, 'gsafDuration' | 'bounds'>) => ExperienceSettings) | null = null
     ) {
         this.global = global;
         this.resolveAsset = resolveAsset;
@@ -778,13 +805,11 @@ class Viewer {
             if (this.destroyed) return;
 
             // a sequence plays only through a splat `time` track; with none it shows its first
-            // frame. A v2 document gets its sequence's animation now its duration is known
+            // frame
             const sequence = results[2];
             if (sequence?.animated) {
                 this.sequence = sequence;
                 sequence.paused = true;
-                const next = this.remigrate?.(sequence.duration);
-                if (next) this.applySettings(next);
             }
 
             // the splat joins its node
@@ -798,6 +823,20 @@ class Viewer {
             if (gsplatBbox) {
                 sceneBound.setFromTransformedAabb(gsplatBbox, results[0].getWorldTransform());
             }
+
+            // A v2 document is migrated again now the splat's bounds and a sequence's duration
+            // are known: with them it gets the camera and animation the v2 viewer made up. The
+            // sections that came out the same keep their objects, so applySettings leaves them be
+            const { center, halfExtents } = sceneBound;
+            this.sceneBounds = {
+                center: [center.x, center.y, center.z],
+                halfExtents: [halfExtents.x, halfExtents.y, halfExtents.z]
+            };
+            const next = this.remigrate?.({
+                gsafDuration: sequence?.animated ? sequence.duration : undefined,
+                bounds: this.sceneBounds
+            });
+            if (next) this.applySettings(keepUnchanged(this.settings, next));
 
             // the stochastic renderer leaves its frame's depth behind, so no pick pass is needed
             // while it draws; the pass picker serves the sorted renderer. Each is made on first
@@ -839,21 +878,44 @@ class Viewer {
                 () => this.viewPose(),
                 this.player.view !== null
             );
-            const interrupted = events.on('animation:interrupt', () => {
+            // The animation driving the view moves only while the camera is in its mode, as in
+            // v2: any other mode (an interrupt, a mode key, an annotation) freezes it where it is,
+            // without pausing the timeline, and coming back resumes it unless the timeline is
+            // paused
+            const modeChanged = events.on('cameraMode:changed', (value: string, prev: string) => {
+                // a refused change is undone by the camera manager before this runs
+                if (state.cameraMode !== value) return;
                 const { view } = this.player;
-                if (view === null) return;
-                this.player.pause(view);
-                if (view === state.timelineAnimation) state.animationPaused = true;
+                if (prev === 'anim' && value !== 'anim') {
+                    if (view !== null) this.player.pause(view);
+                } else if (value === 'anim') {
+                    // the timeline's animation when it drives the view, else the last one that did
+                    const timeline = state.timelineAnimation;
+                    const index = timeline !== null && this.player.drivesView(timeline) ? timeline : view;
+                    if (index !== null && !(index === timeline && state.animationPaused)) this.player.play(index);
+                }
             });
-            this.onDestroy(() => interrupted.off());
+            this.onDestroy(() => modeChanged.off());
+            // v2 left the camera alone during an XR session, so its animation stood still until
+            // the session ended
+            const xrFreeze = events.on('xrMode:changed', (mode: unknown) => {
+                const { view } = this.player;
+                if (view === null || state.cameraMode !== 'anim') return;
+                if (mode !== null) {
+                    this.player.pause(view);
+                } else if (!(view === state.timelineAnimation && state.animationPaused)) {
+                    this.player.play(view);
+                }
+            });
+            this.onDestroy(() => xrFreeze.off());
             const pausedChanged = events.on('animationPaused:changed', (paused: boolean) => {
                 const index = state.timelineAnimation;
                 if (index === null || paused === this.player.isPaused(index)) return;
                 if (paused) {
                     this.player.pause(index);
-                } else {
+                } else if (!this.player.drivesView(index) || state.cameraMode === 'anim') {
+                    // one driving the view resumes only in its camera mode, when the camera enters it
                     this.player.play(index);
-                    if (this.player.drivesView(index)) this.cameraManager.enterAnim();
                 }
                 app.renderNextFrame = true;
             });

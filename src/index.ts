@@ -381,10 +381,12 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
         native ? options.resolveFile : undefined,
         options.baseUrl ? undefined : settings.baseUrl
     );
-    // a v2 document's sequence animation needs the sequence's duration, known once it loads
+    // a v2 document is migrated again once the splat loads: its bounds and a sequence's duration
+    // complete the camera and animations the v2 viewer made up
     const remigrate = native
         ? null
-        : (gsafDuration: number) => importSettings(settingsJson, { ...inputs, gsafDuration });
+        : (more: Pick<MigrationInputs, 'gsafDuration' | 'bounds'>) =>
+              importSettings(settingsJson, { ...inputs, ...more });
 
     const preferences = readPreferences(platform.mobile);
 
@@ -574,6 +576,9 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
         },
         get settings() {
             return viewer.settings;
+        },
+        get sceneBounds() {
+            return viewer.sceneBounds;
         },
         get animations() {
             return viewer.animations;

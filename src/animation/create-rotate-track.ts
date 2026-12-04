@@ -1,6 +1,7 @@
-import type { Vec3 } from 'playcanvas';
+import type { AnimTrack } from '../schemas/v2';
 
-import type { AnimTrack } from '../settings';
+// a point: the camera's position or target
+type Point = { x: number; y: number; z: number };
 
 /**
  * Creates a rotation animation track
@@ -12,7 +13,7 @@ import type { AnimTrack } from '../settings';
  * @param duration - The duration of the animation in seconds.
  * @returns - The animation track object containing position and target keyframes.
  */
-const createRotateTrack = (position: Vec3, target: Vec3, fov: number, keys = 12, duration = 20): AnimTrack => {
+const createRotateTrack = (position: Point, target: Point, fov: number, keys = 12, duration = 20): AnimTrack => {
     const times = new Array(keys).fill(0).map((_, i) => (i / keys) * duration);
     const positions: number[] = [];
     const targets: number[] = [];

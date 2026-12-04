@@ -1,10 +1,21 @@
+import { createFigure8Track } from '../animation/create-figure8-track';
+import { createRotateTrack } from '../animation/create-rotate-track';
+
 import type { AnimTrack as AnimTrackV2, ExperienceSettings as V2 } from './v2';
 import type { Animation, Annotation, Assets, Camera, Elements, ExperienceSettingsV3, GsplatFormat, Start } from './v3';
 
+/** An axis-aligned box in world space, as the v2 viewer measured the splat. */
+type SceneBounds = {
+    center: [number, number, number];
+    halfExtents: [number, number, number];
+};
+
 /**
  * What migrating a v2 document needs besides the document: the asset urls the bootstrap passed
- * the viewer, which v2 kept outside the settings, and the duration of an animated GSAF sequence,
- * which is in the sequence's header. The output depends only on these and the document.
+ * the viewer, which v2 kept outside the settings, the duration of an animated GSAF sequence,
+ * which is in the sequence's header, and the splat's bounds, which the v2 viewer measured to
+ * place a camera and make up an animation when the document had none. The output depends only on
+ * these and the document.
  */
 type MigrationInputs = {
     /** The splat url. */
@@ -21,7 +32,37 @@ type MigrationInputs = {
      * still sequence, or when the content is not GSAF.
      */
     gsafDuration?: number;
+    /**
+     * The splat's bounds in world space (its aabb through the entity transform the v2 viewer
+     * gave its format). Without them, a document with no camera takes camera 0 from its first
+     * track's first key, and one with no started track starts no animation: the v2 viewer's
+     * framing camera and orbit or figure-8 animation need the bounds.
+     */
+    bounds?: SceneBounds;
 };
+
+// The fov the v2 viewer framed the scene with when the document had no camera
+const DEFAULT_FOV = 85;
+
+// The v2 viewer's framing camera: looking at the bounds' centre from (2, 1, 2), far enough back
+// for the bounds' half diagonal to fill the fov
+const frameCamera = ({ center, halfExtents }: SceneBounds, fov: number): Camera => {
+    const size = Math.hypot(...halfExtents);
+    const distance = size / Math.sin((fov / 180) * Math.PI * 0.5);
+    const k = distance / Math.hypot(2, 1, 2);
+    return {
+        node: 0,
+        position: [center[0] + 2 * k, center[1] + k, center[2] + 2 * k],
+        lookAt: [...center],
+        fov
+    };
+};
+
+// Whether a point is inside the bounds, edges included, as the engine's BoundingBox tests it
+const contains = ({ center, halfExtents }: SceneBounds, p: number[]) =>
+    p.every((v, i) => v >= center[i] - halfExtents[i] && v <= center[i] + halfExtents[i]);
+
+const point = (p: number[]) => ({ x: p[0], y: p[1], z: p[2] });
 
 // The name a url or filename ends in, lower case, without a query or fragment
 const fileName = (url: string) => {
@@ -41,8 +82,8 @@ const fileName = (url: string) => {
 const gsplatFormatOf = (url: string, filename?: string): GsplatFormat => {
     const name = filename ? filename.toLowerCase() : fileName(url);
     if (name === 'lod-meta.json') return 'streamed-sog';
-    // an unbundled SOG names its meta.json
-    if (name.endsWith('.sog') || name === 'meta.json') return 'sog';
+    // an unbundled SOG names its meta.json; v2 read any other .json as one too
+    if (name.endsWith('.sog') || name.endsWith('.json')) return 'sog';
     if (name.endsWith('.ply')) return 'ply';
     if (name.endsWith('.spz')) return 'spz';
     if (name.endsWith('.lcc2')) return 'lcc2';
@@ -51,13 +92,14 @@ const gsplatFormatOf = (url: string, filename?: string): GsplatFormat => {
 };
 
 // One v2 camera track as a v3 animation on camera 0. Times move from frames to seconds. A
-// repeating track whose last key lands exactly on its duration loops in v2 over one extra frame,
-// so the track's period (its duration) gains that frame, while the animation's clock keeps v2's
-// duration, where v2 wraps
+// repeating track whose last key lands exactly on its duration loops in v2 over one extra second
+// (`anim-state.ts` in v1.44.0), which only shapes the spline's end tangents, so the track's
+// period (its duration) gains that second, while the animation's clock keeps v2's duration,
+// where v2 wraps
 const migrateAnimTrack = (track: AnimTrackV2): Animation => {
     const { duration, frameRate, loopMode, smoothness, keyframes } = track;
     const times = keyframes.times.map((t) => t / frameRate);
-    const extra = loopMode === 'repeat' && times[times.length - 1] === duration ? 1 / frameRate : 0;
+    const extra = loopMode === 'repeat' && keyframes.times[keyframes.times.length - 1] / frameRate === duration ? 1 : 0;
     return {
         name: track.name,
         controllable: true,
@@ -95,7 +137,8 @@ const migrateAnimTrack = (track: AnimTrackV2): Animation => {
  * @returns The v3 document.
  */
 const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettingsV3 => {
-    const { contentUrl, contentFilename, skyboxUrl, collisionUrl, gsafDuration } = inputs;
+    const { contentUrl, contentFilename, skyboxUrl, collisionUrl, gsafDuration, bounds } = inputs;
+    const gsaf = !!contentUrl && gsplatFormatOf(contentUrl, contentFilename) === 'gsaf';
 
     const assets: Assets = {};
     const elements: Elements = {};
@@ -107,7 +150,8 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
         elements.splat = [{ node: 0, gsplat: 0, weight: 1 }];
     }
 
-    // cameras keep their indices; with none, the first key of the first track places camera 0
+    // cameras keep their indices. With none, the v2 viewer framed the bounds; without the
+    // bounds, the first key of the first track places camera 0
     const cameras: Camera[] = v2.cameras.map(({ initial }) => ({
         node: 0,
         position: [...initial.position],
@@ -115,7 +159,9 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
         fov: initial.fov
     }));
     const track0 = v2.animTracks[0];
-    if (cameras.length === 0 && track0 && track0.keyframes.times.length > 0) {
+    if (cameras.length === 0 && bounds) {
+        cameras.push(frameCamera(bounds, DEFAULT_FOV));
+    } else if (cameras.length === 0 && track0 && track0.keyframes.times.length > 0) {
         const { position, target, fov } = track0.keyframes.values;
         cameras.push({
             node: 0,
@@ -144,7 +190,8 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
 
     if (v2.soundUrl) {
         assets.audio = [{ url: v2.soundUrl }];
-        elements.sound = [{ audio: 0, gain: 1, loop: true, autoplay: true }];
+        // the v2 viewer played it once, from the first click
+        elements.sound = [{ audio: 0, gain: 1, loop: false, autoplay: true }];
     }
 
     if (collisionUrl) {
@@ -160,9 +207,9 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
     const animations = v2.animTracks.map(migrateAnimTrack);
 
     // an animated GSAF plays its sequence on a controllable animation of its own, after the
-    // camera tracks so their indices hold. The v2 viewer played the sequence and never the camera
-    // track, so the sequence is the one that starts
-    const sequence = !!contentUrl && gsplatFormatOf(contentUrl, contentFilename) === 'gsaf' && (gsafDuration ?? 0) > 0;
+    // camera tracks so their indices hold. The v2 viewer never animated the camera of GSAF
+    // content, still or animated, so only the sequence starts
+    const sequence = gsaf && (gsafDuration ?? 0) > 0;
     if (sequence) {
         animations.push({
             name: 'Sequence',
@@ -181,9 +228,33 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
         });
         start.animations = [animations.length - 1];
         start.timeline = animations.length - 1;
+    } else if (gsaf) {
+        // a still sequence: nothing starts
     } else if (v2.startMode === 'animTrack' && animations.length > 0) {
         start.animations = [0];
         start.timeline = 0;
+    } else if (bounds && cameras.length > 0) {
+        // Every other v2 scene animated from its first frame: a camera outside the bounds orbits
+        // its target, one inside traces a small figure-8 (v1.44.0 `camera-manager.ts`). The
+        // animation joins the document, after the authored tracks so their indices hold
+        const home = cameras[0];
+        const object = !contains(bounds, home.position);
+        const track = (object ? createRotateTrack : createFigure8Track)(
+            point(home.position),
+            point(home.lookAt),
+            home.fov
+        );
+        animations.push({ ...migrateAnimTrack(track), name: object ? 'Orbit' : 'Figure 8' });
+        start.animations = [animations.length - 1];
+        start.timeline = animations.length - 1;
+    }
+
+    // the v2 viewer offered only the animation it played: the others stay in the document, not
+    // controllable, so the timeline lists just that one. Still undecided without the bounds
+    if (start.timeline !== undefined || gsaf) {
+        animations.forEach((animation, i) => {
+            animation.controllable = i === start.timeline;
+        });
     }
 
     const result: ExperienceSettingsV3 = {
@@ -211,5 +282,5 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
     return result;
 };
 
-export type { MigrationInputs };
+export type { MigrationInputs, SceneBounds };
 export { gsplatFormatOf, migrateV2toV3 };

@@ -9,7 +9,7 @@ import type { CaptureResult } from './capture';
 import type { Localize } from './localization';
 import type { ViewerAssets, ViewerFlags } from './options';
 import type { Quality } from './quality';
-import type { Annotation, ExperienceSettings } from './settings';
+import type { Annotation, ExperienceSettings, SceneBounds } from './settings';
 
 /** Options for {@link ViewerHandle.applySettings}. */
 type ApplySettingsOptions = {
@@ -198,6 +198,12 @@ type ViewerHandle = {
     readonly annotations: readonly Readonly<Annotation>[];
     /** The settings last applied: what the viewer shows. */
     readonly settings: Readonly<ExperienceSettings>;
+    /**
+     * The splat's bounds in world space, once it has loaded; null before. Migrating a v1 or v2
+     * document takes them (`importSettings`'s `bounds` input) to place the camera and animation
+     * the v2 viewer made up.
+     */
+    readonly sceneBounds: Readonly<SceneBounds> | null;
     /** Each animation's name, whether it is controllable, and whether it is playing. */
     readonly animations: readonly { name?: string; controllable: boolean; playing: boolean }[];
     /**

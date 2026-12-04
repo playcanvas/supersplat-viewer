@@ -365,6 +365,8 @@ class CameraManager {
                         if (state.hasSequence || state.cameraMode === 'anim') {
                             state.animationPaused = !state.animationPaused;
                         } else {
+                            // from another mode: back to the animation, playing
+                            state.cameraMode = 'anim';
                             state.animationPaused = false;
                         }
                     }

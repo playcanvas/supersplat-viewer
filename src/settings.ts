@@ -1,6 +1,6 @@
 import { DEFAULT_CAMERA_FOV, defaultPostEffectSettings } from './schemas/defaults';
 import { migrateV2toV3 } from './schemas/migrate-v3';
-import type { MigrationInputs } from './schemas/migrate-v3';
+import type { MigrationInputs, SceneBounds } from './schemas/migrate-v3';
 import type { ExperienceSettings as V1, AnimTrack as AnimTrackV1 } from './schemas/v1';
 import { validateV1 } from './schemas/v1';
 import type { ExperienceSettings as V2, AnimTrack as AnimTrackV2 } from './schemas/v2';
@@ -235,7 +235,7 @@ export type {
     ExperienceSettingsV3,
     ExperienceSettingsV3 as ExperienceSettings
 } from './schemas/v3';
-export type { MigrationInputs };
+export type { MigrationInputs, SceneBounds };
 export type { AnimTrackLimits, AnnotationLimits, Bounds, NumericRange, PostEffectRanges } from './schemas/ranges';
 export type { CameraFit } from './schemas/defaults';
 export type { ValidateOptions };

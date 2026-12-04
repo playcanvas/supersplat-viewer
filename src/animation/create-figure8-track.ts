@@ -1,6 +1,7 @@
-import type { Vec3 } from 'playcanvas';
+import type { AnimTrack } from '../schemas/v2';
 
-import type { AnimTrack } from '../settings';
+// a point: the camera's position or target
+type Point = { x: number; y: number; z: number };
 
 /**
  * Creates a figure-8 (lemniscate / infinity sign) camera animation track.
@@ -17,8 +18,8 @@ import type { AnimTrack } from '../settings';
  * @returns The animation track object containing position and target keyframes.
  */
 const createFigure8Track = (
-    position: Vec3,
-    target: Vec3,
+    position: Point,
+    target: Point,
     fov: number,
     size = 1,
     keys = 24,

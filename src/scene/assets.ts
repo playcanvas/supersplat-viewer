@@ -86,7 +86,7 @@ const gsplatFileName = (url: string, format: GsplatFormat): string | null => {
         format === 'streamed-sog'
             ? lower === 'lod-meta.json'
             : format === 'sog'
-              ? lower.endsWith('.sog') || lower === 'meta.json'
+              ? lower.endsWith('.sog') || (lower.endsWith('.json') && lower !== 'lod-meta.json')
               : lower.endsWith(`.${format}`);
     return matches ? own : fallback;
 };
