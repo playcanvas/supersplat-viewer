@@ -626,7 +626,9 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
                 viewer.setEditView(position, target, fov, reach),
             camera,
             nodeEntity: (node: number | undefined) => viewer.graph.entity(node),
-            toWorld: (node: number | undefined, point: ArrayLike<number>) => viewer.graph.toWorld(node, point)
+            toWorld: (node: number | undefined, point: ArrayLike<number>) => viewer.graph.toWorld(node, point),
+            // the picker is made on load
+            pick: (x: number, y: number) => (viewer.picker ? viewer.picker.pick(x, y) : Promise.resolve(null))
         }
     });
 

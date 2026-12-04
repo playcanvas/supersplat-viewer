@@ -18,6 +18,7 @@ type AuthoringMethods = {
     camera: Entity;
     nodeEntity(node: number | undefined): Entity;
     toWorld(node: number | undefined, point: ArrayLike<number>): Vec3;
+    pick(x: number, y: number): Promise<Vec3 | null>;
 };
 
 /** What an editor draws its widgets with: the viewer's own engine objects. */
@@ -103,6 +104,17 @@ const getEditorScene = (viewer: ViewerHandle): EditorScene => {
 };
 
 /**
+ * The point of the scene's splats under a point of the view, found as the visitor's double-click
+ * finds it: where the splats in front add up to half opacity, so faint haze doesn't count.
+ *
+ * @param viewer - A loaded viewer.
+ * @param x - 0 to 1 across the view.
+ * @param y - 0 to 1 down the view.
+ * @returns The point, world space, or null where there are no splats (or before the scene loads).
+ */
+const pick = (viewer: ViewerHandle, x: number, y: number): Promise<Vec3 | null> => methods(viewer).pick(x, y);
+
+/**
  * A track's values at times on its own clock, as the viewer plays them: for drawing an animated
  * camera's path.
  *
@@ -126,4 +138,4 @@ const sampleTrack = (track: Track, times: readonly number[]): Record<string, num
 };
 
 export type { AuthoringMode, EditorScene };
-export { getEditorScene, getViewPose, sampleTrack, setEditView, setMode, setViewPose };
+export { getEditorScene, getViewPose, pick, sampleTrack, setEditView, setMode, setViewPose };
