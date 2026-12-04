@@ -14,6 +14,7 @@ import {
 import type { TextureHandler, AppBase } from 'playcanvas';
 
 import { App } from './app';
+import { AUTHORING } from './authoring-key';
 import { MeshCollision, loadVoxelCollision } from './collision';
 import type { Collision } from './collision';
 import { observe } from './core/observe';
@@ -24,7 +25,7 @@ import { persistPreferences, readPreferences } from './preferences';
 import { canvasPixelRatio, Quality, resolutionScaleFor } from './quality';
 import { assetBase, createAssetResolver, gsplatFileName } from './scene/assets';
 import { importSettings } from './settings';
-import type { MigrationInputs } from './settings';
+import type { CameraPose, MigrationInputs } from './settings';
 import type { Config, Global, State, ViewerHandle } from './types';
 import { initPoster, initUI } from './ui';
 import uiHtml from './ui.html';
@@ -605,6 +606,14 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
         endXR: () => viewer.endXR(),
         destroy: () => viewer.destroy()
     };
+    // the /authoring entry's methods, on a key a host page doesn't see
+    Object.defineProperty(handle, AUTHORING, {
+        value: {
+            getViewPose: (node?: number) => viewer.getViewPose(node),
+            setViewPose: (pose: CameraPose, node?: number, transition?: boolean) =>
+                viewer.setViewPose(pose, node, transition)
+        }
+    });
 
     // The built-in controls use the same handle returned to an embedding host.
     const disposeUI = config.ui

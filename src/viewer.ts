@@ -56,6 +56,7 @@ import { StochasticSplatRenderer } from './render/stochastic-splat-renderer';
 import type { AssetResolver } from './scene/assets';
 import { SceneGraph } from './scene/scene-graph';
 import type {
+    CameraPose,
     DynamicSkybox,
     ExperienceSettings,
     MigrationInputs,
@@ -1154,6 +1155,36 @@ class Viewer {
     resetCamera(): void {
         this.requireLoaded('resetCamera');
         this.global.events.fire('inputEvent', 'reset');
+    }
+
+    /** The view's pose: world space, or the local space of `node`. For authoring tools. */
+    getViewPose(node?: number): CameraPose {
+        this.requireLoaded('getViewPose');
+        const { camera } = this.cameraManager;
+        const position = camera.position.clone();
+        const lookAt = new Vec3();
+        camera.calcFocusPoint(lookAt);
+        if (node !== undefined) {
+            const inverse = new Mat4().copy(this.graph.entity(node).getWorldTransform()).invert();
+            inverse.transformPoint(position, position);
+            inverse.transformPoint(lookAt, lookAt);
+        }
+        return {
+            position: [position.x, position.y, position.z],
+            lookAt: [lookAt.x, lookAt.y, lookAt.z],
+            fov: camera.fov
+        };
+    }
+
+    /** Moves the view to a pose in world space, or in the local space of `node`. */
+    setViewPose(pose: CameraPose, node?: number, transition = true): void {
+        this.requireLoaded('setViewPose');
+        this.cameraManager.goto(
+            this.graph.toWorld(node, pose.position),
+            this.graph.toWorld(node, pose.lookAt),
+            pose.fov,
+            transition
+        );
     }
 
     toggleWalk(): void {

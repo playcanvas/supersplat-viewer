@@ -121,6 +121,12 @@ class CameraManager {
     /** Enters the animation camera, when an animation drives the view. */
     enterAnim: () => void;
 
+    /**
+     * Moves the view to a pose in world space, orbiting from there where the current camera
+     * offers orbit, without changing the current camera. For authoring tools.
+     */
+    goto: (position: Vec3, lookAt: Vec3, fov: number, transition?: boolean) => void;
+
     /** The modes the current camera offers. */
     readonly modes: () => readonly CameraMode[];
 
@@ -437,6 +443,21 @@ class CameraManager {
 
         this.enterAnim = () => {
             if (viewPose()) state.cameraMode = 'anim';
+        };
+
+        this.goto = (position: Vec3, lookAt: Vec3, fov: number, transition = true) => {
+            events.fire('orbitTarget:clear');
+            if (isOffered('orbit')) state.cameraMode = 'orbit';
+            tmpCamera.fov = fov;
+            tmpCamera.look(position, lookAt);
+            controllers.orbit.goto(tmpCamera);
+            if (transition) {
+                startTransition();
+            } else {
+                this.snap();
+                target.copy(tmpCamera);
+                this.camera.copy(tmpCamera);
+            }
         };
 
         this.setCamera = (camera: HomeCamera | null, transition = true) => {

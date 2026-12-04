@@ -263,6 +263,18 @@ const buildGsafDecoder = {
     plugins: [wasmDataUrlPlugin(), typescriptPlugin({ noEmit: true })]
 };
 
+// Tools that edit a scene (Studio): the view's pose and the like. The engine stays external
+const buildAuthoring = {
+    input: 'src/authoring.ts',
+    output: {
+        file: 'dist/authoring.js',
+        format: 'esm',
+        sourcemap: true
+    },
+    external: engineExternal,
+    plugins: [typescriptPlugin({ noEmit: true })]
+};
+
 const buildSettings = {
     input: 'src/settings.ts',
     output: {
@@ -303,6 +315,13 @@ const buildGsafDecoderTypes = {
     plugins: [dts()]
 };
 
+const buildAuthoringTypes = {
+    input: 'src/authoring.ts',
+    output: { file: 'dist/authoring.d.ts', format: 'es' },
+    external: engineExternal,
+    plugins: [dts()]
+};
+
 const buildSettingsTypes = {
     input: 'src/settings.ts',
     output: { file: 'dist/settings.d.ts', format: 'es' },
@@ -316,8 +335,10 @@ export default [
     buildViewer,
     buildGsafDecoder,
     buildSettings,
+    buildAuthoring,
     buildDistTypes,
     buildViewerTypes,
     buildGsafDecoderTypes,
-    buildSettingsTypes
+    buildSettingsTypes,
+    buildAuthoringTypes
 ];
