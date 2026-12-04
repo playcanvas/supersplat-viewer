@@ -1,7 +1,15 @@
 import {
+    Asset,
     BoundingBox,
     CameraFrame,
+    CLOUDTYPE_FLAT,
+    CLOUDTYPE_NONE,
+    CLOUDTYPE_VOLUMETRIC,
     Color,
+    DynamicSkyEffect,
+    FOG_EXP,
+    FOG_NONE,
+    Quat,
     RenderTarget,
     Mat4,
     MiniStats,
@@ -22,9 +30,12 @@ import {
     GSPLAT_RENDERER_RASTER_GPU_SORT,
     LAYERID_SKYBOX
 } from 'playcanvas';
-import type { CameraComponent, Entity, GraphicsDevice, GSplatComponent, Layer } from 'playcanvas';
+import type { CameraComponent, Entity, GraphicsDevice, GSplatComponent, Layer, Texture } from 'playcanvas';
 
+import { AnimationPlayer } from './animation/animation-player';
 import { CameraManager, isWalkAllowed } from './camera-manager';
+import type { AnnotationView, HomeCamera } from './camera-manager';
+import type { ViewPose } from './cameras/anim-controller';
 import type { Camera } from './cameras/camera';
 import { Capture } from './capture';
 import type { CaptureResult } from './capture';
@@ -42,7 +53,9 @@ import { Picker } from './picker';
 import type { ScenePicker } from './picker';
 import { FrameDepthPicker } from './picker-frame-depth';
 import { StochasticSplatRenderer } from './render/stochastic-splat-renderer';
-import type { ExperienceSettings, PostEffectSettings } from './settings';
+import type { AssetResolver } from './scene/assets';
+import { SceneGraph } from './scene/scene-graph';
+import type { DynamicSkybox, ExperienceSettings, PostEffects, Skybox, TrackTarget } from './settings';
 import type { CaptureOptions, Config, Global, XrMode } from './types';
 import { VoxelDebugOverlay } from './voxel-debug-overlay';
 import { initXr } from './xr';
@@ -59,17 +72,125 @@ const patchChunk = (source: string, search: string, replacement: string, name: s
     return source.replace(search, replacement);
 };
 
+// The splat output transform with fog. Fog is applied in linear space, as the engine's own chunk
+// does, but written out here rather than through the engine's `fogPS`: the stochastic renderer's
+// compose runs this chunk in a fragment shader, where `fogPS` has no depth-taking `addFog`. The
+// viewer only sets exponential fog (FOG_EXP), so that is the only kind handled. `depth` is the
+// linear view depth
+const fogDeclGlsl = `
+#if FOG != NONE && !defined(GSPLAT_NO_FOG)
+    #define SSE_FOG
+    uniform vec3 fog_color;
+    uniform float fog_density;
+#endif
+`;
+const fogDeclWgsl = `
+#if FOG != NONE && !defined(GSPLAT_NO_FOG)
+    #define SSE_FOG
+    uniform fog_color: vec3f;
+    uniform fog_density: f32;
+#endif
+`;
+
+// Under CameraFrame splats write gamma-space colour, which the frame's compose expects: decode,
+// fog, re-encode
 const gammaChunkGlsl = `
+#include "decodePS"
+${fogDeclGlsl}
 vec3 prepareOutputFromGamma(vec3 gammaColor, float depth) {
-    return gammaColor;
+    #ifdef SSE_FOG
+        vec3 linear = mix(fog_color, decodeGamma(gammaColor), clamp(exp(-depth * fog_density), 0.0, 1.0));
+        return pow(linear + 0.0000001, vec3(1.0 / 2.2));
+    #else
+        return gammaColor;
+    #endif
 }
 `;
 
 const gammaChunkWgsl = `
+#include "decodePS"
+${fogDeclWgsl}
 fn prepareOutputFromGamma(gammaColor: vec3f, depth: f32) -> vec3f {
-    return gammaColor;
+    #ifdef SSE_FOG
+        let fogged = clamp(exp(-depth * uniform.fog_density), 0.0, 1.0);
+        let linear = mix(uniform.fog_color, decodeGamma3(gammaColor), fogged);
+        return pow(linear + vec3f(0.0000001), vec3f(1.0 / 2.2));
+    #else
+        return gammaColor;
+    #endif
 }
 `;
+
+// Without CameraFrame, with fog: the engine's own transform (decode, fog, tonemap, gamma), its fog
+// written out as above
+const fogChunkGlsl = `
+#include "tonemappingPS"
+#include "decodePS"
+#include "gammaPS"
+${fogDeclGlsl}
+vec3 prepareOutputFromGamma(vec3 gammaColor, float depth) {
+    vec3 color = decodeGamma(gammaColor);
+    #ifdef SSE_FOG
+        color = mix(fog_color, color, clamp(exp(-depth * fog_density), 0.0, 1.0));
+    #endif
+    #if TONEMAP != NONE && !defined(GSPLAT_NO_TONEMAP)
+        color = toneMap(color);
+    #endif
+    return gammaCorrectOutput(color);
+}
+`;
+
+const fogChunkWgsl = `
+#include "tonemappingPS"
+#include "decodePS"
+#include "gammaPS"
+${fogDeclWgsl}
+fn prepareOutputFromGamma(gammaColor: vec3f, depth: f32) -> vec3f {
+    var color = decodeGamma3(gammaColor);
+    #ifdef SSE_FOG
+        color = mix(uniform.fog_color, color, clamp(exp(-depth * uniform.fog_density), 0.0, 1.0));
+    #endif
+    #if TONEMAP != NONE && !defined(GSPLAT_NO_TONEMAP)
+        color = toneMap(color);
+    #endif
+    return gammaCorrectOutput(color);
+}
+`;
+
+// Skybox contrast, for both skybox types: a power curve about linear mid grey, applied before
+// tonemapping. The engine has no contrast for either sky, so the viewer patches their chunks
+const SKY_CONTRAST_UNIFORM = 'sse_skyContrast';
+const skyContrastGlsl = `
+uniform float ${SKY_CONTRAST_UNIFORM};
+vec3 sseSkyContrast(vec3 c) {
+    return pow(max(c, vec3(0.0)) / 0.18, vec3(${SKY_CONTRAST_UNIFORM})) * 0.18;
+}
+`;
+const skyContrastWgsl = `
+uniform ${SKY_CONTRAST_UNIFORM}: f32;
+fn sseSkyContrast(c: vec3f) -> vec3f {
+    return pow(max(c, vec3f(0.0)) / 0.18, vec3f(uniform.${SKY_CONTRAST_UNIFORM})) * 0.18;
+}
+`;
+
+// The sun's position for a time of day, along a fixed arc: rising due east at 6, highest
+// (60 degrees) due south at 12, setting due west at 18, and as far below the horizon at midnight
+const sunPosition = (timeOfDay: number) => ({
+    azimuth: (timeOfDay / 24) * 360 - 180,
+    elevation: 60 * Math.sin(((timeOfDay - 6) / 12) * Math.PI)
+});
+
+const cloudTypes: Record<NonNullable<DynamicSkybox['clouds']>, string> = {
+    none: CLOUDTYPE_NONE,
+    flat: CLOUDTYPE_FLAT,
+    volumetric: CLOUDTYPE_VOLUMETRIC
+};
+
+// Skybox values an animation or a `set` writes, held over the authored ones
+type SkyValues = Partial<Record<'timeOfDay' | 'cloudCoverage' | 'rotation' | 'brightness' | 'contrast', number>>;
+
+// a document camera in world space: its node's transform carries its pose
+type ResolvedCamera = HomeCamera;
 
 const rendererTable: Record<Config['renderer'], number> = {
     webgl: GSPLAT_RENDERER_RASTER_CPU_SORT,
@@ -92,7 +213,7 @@ const tonemapTable: Record<string, number> = {
     neutral: TONEMAP_NEUTRAL
 };
 
-const applyPostEffectSettings = (cameraFrame: CameraFrame, settings: PostEffectSettings) => {
+const applyPostEffectSettings = (cameraFrame: CameraFrame, settings: PostEffects) => {
     if (settings.sharpness.enabled) {
         cameraFrame.rendering.sharpness = settings.sharpness.amount;
     } else {
@@ -136,7 +257,7 @@ const applyPostEffectSettings = (cameraFrame: CameraFrame, settings: PostEffectS
     }
 };
 
-const anyPostEffectEnabled = (settings: PostEffectSettings): boolean => {
+const anyPostEffectEnabled = (settings: PostEffects): boolean => {
     return (
         (settings.sharpness.enabled && settings.sharpness.amount > 0) ||
         (settings.bloom.enabled && settings.bloom.intensity > 0) ||
@@ -147,6 +268,18 @@ const anyPostEffectEnabled = (settings: PostEffectSettings): boolean => {
 };
 
 const vec = new Vec3();
+
+// post effects with every effect off, for the nofx flag when the dynamic sky still needs a frame
+const disabledPostEffects: PostEffects = {
+    sharpness: { enabled: false, amount: 0 },
+    bloom: { enabled: false, intensity: 0, blurLevel: 0 },
+    grading: { enabled: false, brightness: 1, contrast: 1, saturation: 1, tint: [1, 1, 1] },
+    vignette: { enabled: false, intensity: 0, inner: 0, outer: 1, curvature: 1 },
+    fringing: { enabled: false, intensity: 0 }
+};
+
+// the skybox wait before any skybox has been asked for
+const initialSkyboxReady: Promise<void> = Promise.resolve();
 
 // When post effects are on, the final compose blit must not convert linear to gamma, which
 // the engine decides from `isColorBufferSrgb` on the target. The backbuffer is not ours to
@@ -207,8 +340,44 @@ class Viewer {
     /** Set once {@link destroy} has run. Load continuations check it and bail. */
     destroyed = false;
 
-    /** An animated splat sequence the timeline plays, once loaded; null for other content. */
+    /** The document's nodes as entities; elements attach to them. */
+    graph: SceneGraph;
+
+    /** Plays the document's animations. */
+    player: AnimationPlayer;
+
+    /** The settings last applied. */
+    settings: ExperienceSettings;
+
+    /** An animated splat sequence, once loaded, which a splat `time` track drives; else null. */
     private sequence: GsafPlayer | null = null;
+
+    /** The splat's entity, once loaded. */
+    private splatEntity: Entity | null = null;
+
+    /** The dynamic sky, made the first time a document asks for it. */
+    private sky: DynamicSkyEffect | null = null;
+
+    /** Skybox textures by resolved url, so switching back and forth loads each once. */
+    private skyboxTextures = new Map<string, Promise<Texture | null>>();
+
+    /** The url of the image skybox shown, so a late load for another can be ignored. */
+    private skyboxUrl: string | null = null;
+
+    /** Skybox values animations write over the authored ones. */
+    private animatedSky: SkyValues = {};
+
+    /** A fog distance an animation writes over the authored one. */
+    private animatedFogDistance: number | null = null;
+
+    /** Resolves once the first image skybox has loaded or failed; the reveal waits for it. */
+    private skyboxReady: Promise<void> = initialSkyboxReady;
+
+    /** Maps document asset urls onto loadable urls. */
+    private resolveAsset: AssetResolver;
+
+    /** Re-migrates a v2 document once an animated sequence's duration is known. */
+    private remigrate: ((gsafDuration: number) => ExperienceSettings) | null;
 
     private disposers: (() => void)[] = [];
 
@@ -249,14 +418,17 @@ class Viewer {
 
     constructor(
         global: Global,
+        resolveAsset: AssetResolver,
         gsplatLoad: Promise<Entity>,
-        skyboxLoad: Promise<void> | undefined,
         collisionLoad: Promise<Collision> | undefined,
-        sequenceLoad: Promise<GsafPlayer> | null = null
+        sequenceLoad: Promise<GsafPlayer> | null = null,
+        remigrate: ((gsafDuration: number) => ExperienceSettings) | null = null
     ) {
         this.global = global;
+        this.resolveAsset = resolveAsset;
+        this.remigrate = remigrate;
 
-        const { app, settings, config, events, state, camera, renderer } = global;
+        const { app, config, events, state, camera, renderer } = global;
         const { graphicsDevice } = app;
 
         this.fullscreen = initFullscreen(global);
@@ -280,6 +452,29 @@ class Viewer {
             'skyboxPS',
             patchChunk(wgsl.get('skyboxPS'), 'mapRoughnessUv(uv, uniform.mipLevel)', 'uv', 'wgsl skyboxPS')
         );
+
+        // skybox contrast (background.skybox.contrast), 1 until a document says otherwise
+        glsl.set(
+            'skyboxPS',
+            skyContrastGlsl +
+                patchChunk(
+                    glsl.get('skyboxPS'),
+                    'processEnvironment(linear)',
+                    'processEnvironment(sseSkyContrast(linear))',
+                    'glsl skyboxPS contrast'
+                )
+        );
+        wgsl.set(
+            'skyboxPS',
+            skyContrastWgsl +
+                patchChunk(
+                    wgsl.get('skyboxPS'),
+                    'processEnvironment(linear)',
+                    'processEnvironment(sseSkyContrast(linear))',
+                    'wgsl skyboxPS contrast'
+                )
+        );
+        graphicsDevice.scope.resolve(SKY_CONTRAST_UNIFORM).setValue(1);
 
         this.origChunks = {
             glsl: {
@@ -307,8 +502,14 @@ class Viewer {
         // for development pages, as splatRenderer:ready
         events.once('firstFrame', () => events.fire('frameGate:ready', this.frameGate));
 
-        // configure the camera
-        this.configureCamera(settings);
+        // the scene graph and the animations, then the settings, through the path live edits take
+        this.graph = new SceneGraph(app);
+        this.onDestroy(() => this.graph.destroy());
+        this.player = new AnimationPlayer((target, name, value) => this.writeValue(target, name, value));
+        this.player.onEnd = (index) => {
+            if (index === state.timelineAnimation) state.animationPaused = true;
+        };
+        this.applySettings(global.settings, true);
 
         // The stochastic renderer, when the quality module says so (the Stochastic setting, or the
         // flag). Created before the first frame so it can switch the engine's own splat renderer
@@ -332,7 +533,7 @@ class Viewer {
         // reports the session while its 'end' handlers run
         const xrModeChanged = events.on('xrMode:changed', () => {
             if (this.destroyed) return;
-            this.configureCamera(settings);
+            this.configureCamera(this.settings);
         });
         this.onDestroy(() => xrModeChanged.off());
 
@@ -397,6 +598,15 @@ class Viewer {
 
         // handle application update
         app.on('update', (deltaTime) => {
+            // animations run on the timeline's clock, in every camera mode and in XR. A frame is
+            // needed whenever one advances
+            if (this.player.update(deltaTime)) {
+                app.renderNextFrame = true;
+            }
+            if (state.timelineAnimation !== null) {
+                state.animationTime = this.player.time(state.timelineAnimation);
+            }
+
             // in xr mode we leave the camera alone
             if (app.xr.active) {
                 return;
@@ -421,8 +631,11 @@ class Viewer {
 
         // update state on first frame
         events.on('firstFrame', () => {
-            // the vr flag's prompt waits over a still camera
-            state.animationPaused = config.noanim || config.vr;
+            // start.animations start together; the vr flag's prompt waits over a still camera
+            if (!(config.noanim || config.vr)) {
+                for (const index of this.settings.start?.animations ?? []) this.player.play(index);
+                this.syncTimeline();
+            }
             state.loaded = true;
 
             // the window.* hooks below are the standalone document's api for the thumbnail
@@ -560,26 +773,23 @@ class Viewer {
         }, ignoreLoadFailure);
 
         // wait for the model to load
-        Promise.all([gsplatLoad, skyboxLoad, sequenceLoad]).then((results) => {
+        Promise.all([gsplatLoad, this.skyboxReady, sequenceLoad]).then((results) => {
             // destroyed while loading: the app is gone, so there is nothing to wire up
             if (this.destroyed) return;
 
-            // A sequence's frames are the timeline, in every camera mode, and the camera has no
-            // animation of its own. The firstFrame handler starts it, as it would the camera's
+            // a sequence plays only through a splat `time` track; with none it shows its first
+            // frame. A v2 document gets its sequence's animation now its duration is known
             const sequence = results[2];
             if (sequence?.animated) {
                 this.sequence = sequence;
-                state.hasSequence = true;
-                state.hasAnimation = true;
-                state.animationDuration = sequence.duration;
-                sequence.paused = state.animationPaused;
-                events.on('animationPaused:changed', (paused: boolean) => {
-                    sequence.paused = paused;
-                });
-                app.on('update', () => {
-                    state.animationTime = sequence.time;
-                });
+                sequence.paused = true;
+                const next = this.remigrate?.(sequence.duration);
+                if (next) this.applySettings(next);
             }
+
+            // the splat joins its node
+            this.splatEntity = results[0];
+            this.placeSplat();
 
             const gsplatComponent = results[0].gsplat as GSplatComponent;
 
@@ -616,7 +826,41 @@ class Viewer {
             events.fire('picker:ready', this.picker);
             this.inputController = new InputController(global, this.picker);
 
-            this.cameraManager = new CameraManager(global, sceneBound, null, !sequence);
+            // the start animations take their first pose now, paused until the first frame; the
+            // camera starts in the view of the one driving it
+            for (const index of this.settings.start?.animations ?? []) {
+                this.player.play(index);
+                this.player.pause(index);
+            }
+            this.cameraManager = new CameraManager(
+                global,
+                sceneBound,
+                this.homeCamera(),
+                () => this.viewPose(),
+                this.player.view !== null
+            );
+            const interrupted = events.on('animation:interrupt', () => {
+                const { view } = this.player;
+                if (view === null) return;
+                this.player.pause(view);
+                if (view === state.timelineAnimation) state.animationPaused = true;
+            });
+            this.onDestroy(() => interrupted.off());
+            const pausedChanged = events.on('animationPaused:changed', (paused: boolean) => {
+                const index = state.timelineAnimation;
+                if (index === null || paused === this.player.isPaused(index)) return;
+                if (paused) {
+                    this.player.pause(index);
+                } else {
+                    this.player.play(index);
+                    if (this.player.drivesView(index)) this.cameraManager.enterAnim();
+                }
+                app.renderNextFrame = true;
+            });
+            this.onDestroy(() => pausedChanged.off());
+            const timelineChanged = events.on('timelineAnimation:changed', () => this.syncTimeline());
+            this.onDestroy(() => timelineChanged.off());
+            this.syncTimeline();
             applyCamera(this.cameraManager.camera);
 
             this.xr.setGrabTarget(results[0], !this.cameraManager.isObjectExperience);
@@ -857,15 +1101,75 @@ class Viewer {
 
     selectAnnotation(index: number | null): void {
         this.requireLoaded('selectAnnotation');
-        const { settings, state, app } = this.global;
+        const { state, app } = this.global;
+        const annotations = this.settings.elements?.annotation ?? [];
         if (index !== null) {
-            if (!Number.isInteger(index) || index < 0 || index >= settings.annotations.length) {
+            if (!Number.isInteger(index) || index < 0 || index >= annotations.length) {
                 throw new RangeError('selectAnnotation: index must be an integer in range or null');
             }
-            this.cameraManager.selectAnnotation(settings.annotations[index]);
+            const a = annotations[index];
+            const view: AnnotationView = { position: this.graph.toWorld(a.node, a.position) };
+            if (a.view) {
+                view.view = {
+                    position: this.graph.toWorld(a.node, a.view.position),
+                    target: this.graph.toWorld(a.node, a.view.lookAt),
+                    fov: a.view.fov
+                };
+            }
+            this.cameraManager.selectAnnotation(view);
         }
         state.selectedAnnotation = index;
         app.renderNextFrame = true;
+    }
+
+    /**
+     * Makes a camera current: the viewer moves to its pose and applies its constraints and mode.
+     *
+     * @param index - An index into `elements.camera`.
+     */
+    setCamera(index: number): void {
+        this.requireLoaded('setCamera');
+        const cameras = this.settings.elements?.camera ?? [];
+        if (!Number.isInteger(index) || index < 0 || index >= cameras.length) {
+            throw new RangeError('setCamera: index must be an integer in range');
+        }
+        this.currentCamera = index;
+        this.cameraManager.setCamera(this.resolveCamera(index));
+    }
+
+    /** Plays an animation, as a `playAnimation` action does; a controllable one is selected. */
+    playAnimation(index: number): void {
+        this.requireLoaded('playAnimation');
+        this.requireAnimation('playAnimation', index);
+        const { state } = this.global;
+        if (this.player.animation(index).controllable) state.timelineAnimation = index;
+        this.player.play(index);
+        if (this.player.drivesView(index)) this.cameraManager.enterAnim();
+        this.syncTimeline();
+        this.global.app.renderNextFrame = true;
+    }
+
+    /** Stops an animation; its values stay where they are. */
+    stopAnimation(index: number): void {
+        this.requireLoaded('stopAnimation');
+        this.requireAnimation('stopAnimation', index);
+        this.player.stop(index);
+        this.syncTimeline();
+    }
+
+    /** Each animation's name, whether it is controllable, and whether it is playing. */
+    get animations() {
+        return (this.settings.animations ?? []).map((animation, i) => ({
+            name: animation.name,
+            controllable: animation.controllable,
+            playing: this.player.isPlaying(i) && !this.player.isPaused(i)
+        }));
+    }
+
+    private requireAnimation(method: string, index: number) {
+        if (!Number.isInteger(index) || index < 0 || index >= this.player.count) {
+            throw new RangeError(`${method}: index must be an integer in range`);
+        }
     }
 
     setMoveInput(x: number, z: number): void {
@@ -907,20 +1211,19 @@ class Viewer {
     private seekTo(time: number): Promise<void> {
         this.requireLoaded('seek');
         const { state, app } = this.global;
-        if (!state.hasAnimation) {
+        if (!state.hasAnimation || state.timelineAnimation === null) {
             throw new Error('seek: no animation track');
         }
         if (!Number.isFinite(time)) {
             throw new Error('seek: time must be finite');
         }
         app.renderNextFrame = true;
-        if (this.sequence) {
-            const landed = this.sequence.seek(time);
-            state.animationTime = this.sequence.time;
-            return landed;
-        }
-        this.cameraManager.seek(time);
-        return Promise.resolve();
+        const index = state.timelineAnimation;
+        this.player.seek(index, time);
+        state.animationTime = this.player.time(index);
+        if (this.player.drivesView(index)) this.cameraManager.enterAnim();
+        // a sequence's frame lands once decoded
+        return this.sequence ? this.sequence.seek(this.sequence.time) : Promise.resolve();
     }
 
     /**
@@ -1074,6 +1377,8 @@ class Viewer {
             this.cameraFrame.destroy();
             this.cameraFrame = null;
         }
+        this.sky?.destroy();
+        this.sky = null;
 
         // configureCamera registers our device with the backbuffer srgb patch
         setBackBufferSrgb(app.graphicsDevice, false);
@@ -1114,20 +1419,271 @@ class Viewer {
         this.global.root.remove();
     }
 
+    /**
+     * Applies a settings document: compares it with the last one applied and updates what
+     * changed. Scene-wide sections re-apply whole; nodes and each element array are compared by
+     * index, and "changed" is a reference check, so hosts pass immutable updates. Startup calls it
+     * once, so loading and live editing share one path.
+     *
+     * @param next - A valid v3 document.
+     * @param first - Whether this is the startup call, which applies everything.
+     * @param remap - Tables whose entries moved, so their runtime state resets even though their
+     * length is unchanged.
+     */
+    applySettings(next: ExperienceSettings, first = false, remap: { animations?: boolean } = {}) {
+        const prev = first ? null : this.settings;
+        this.settings = next;
+        this.global.settings = next;
+        const { app } = this.global;
+
+        if (!prev || prev.rendering !== next.rendering || prev.background !== next.background) {
+            this.configureCamera(next);
+            this.applySkybox(next.background.skybox);
+        }
+
+        const nodesChanged = !prev || prev.nodes !== next.nodes;
+        if (nodesChanged) this.graph.setNodes(next.nodes);
+
+        const prevElements = prev?.elements;
+        const elements = next.elements;
+        if (nodesChanged || prevElements?.splat !== elements?.splat) this.placeSplat();
+
+        if (
+            prev &&
+            this.cameraManager &&
+            (nodesChanged || prevElements?.camera !== elements?.camera || prev.start?.camera !== next.start?.camera)
+        ) {
+            const cameras = elements?.camera ?? [];
+            const startChanged = prev.start?.camera !== next.start?.camera;
+            const reordered = (prevElements?.camera?.length ?? 0) !== cameras.length;
+            if (startChanged || reordered || this.currentCamera >= cameras.length) {
+                // a different camera becomes current: move to it
+                this.currentCamera = next.start?.camera ?? 0;
+                this.cameraManager.setCamera(this.resolveCamera(this.currentCamera));
+            } else {
+                // a property edit: the camera's constraints and reset pose update in place
+                this.cameraManager.updateCamera(this.resolveCamera(this.currentCamera));
+            }
+        }
+        if (first) this.currentCamera = next.start?.camera ?? 0;
+
+        if (!prev || prev.animations !== next.animations) {
+            const animations = next.animations ?? [];
+            const reset = !prev || remap.animations || (prev.animations?.length ?? 0) !== animations.length;
+            this.player.setAnimations(animations, reset);
+            this.syncTimeline(reset ? (next.start?.timeline ?? null) : undefined);
+        }
+
+        app.renderNextFrame = true;
+    }
+
+    /** The current camera's index in `elements.camera`. */
+    private currentCamera = 0;
+
+    // A document camera in world space, or null when the document has none
+    private resolveCamera(index: number): ResolvedCamera | null {
+        const camera = this.settings.elements?.camera?.[index];
+        if (!camera) return null;
+        return {
+            position: this.graph.toWorld(camera.node, camera.position),
+            target: this.graph.toWorld(camera.node, camera.lookAt),
+            fov: camera.fov,
+            constraints: camera.constraints,
+            scale: this.graph.worldScale(camera.node)
+        };
+    }
+
+    // The start camera: the home view and the reset target
+    private homeCamera() {
+        return this.resolveCamera(this.settings.start?.camera ?? 0);
+    }
+
+    // The animation driving the view, its pose carried into world space by its camera's node
+    private viewPose(): ViewPose | null {
+        const pose = this.player.viewPose;
+        if (!pose) return null;
+        const node = this.settings.elements?.camera?.[pose.camera]?.node;
+        return {
+            position: this.graph.toWorld(node, pose.position),
+            target: this.graph.toWorld(node, pose.lookAt),
+            fov: pose.fov
+        };
+    }
+
+    // Values an animation writes, other than the view's pose
+    private writeValue(target: TrackTarget, name: string, value: number[]) {
+        if ('splat' in target) {
+            if (target.splat !== 0) return;
+            if (name === 'time') {
+                this.sequence?.setTime(value[0]);
+            } else if (name === 'weight' && this.splatEntity) {
+                // until per-splat weights land (phase 7), a weight shows or hides the splat
+                this.splatEntity.enabled = value[0] > 0;
+            }
+        } else if ('setting' in target) {
+            if (target.setting === 'background.skybox') {
+                this.animatedSky[name as keyof SkyValues] = value[0];
+                this.applySkyValues(this.settings.background.skybox);
+            } else if (target.setting === 'rendering.fog' && name === 'distance') {
+                this.animatedFogDistance = value[0];
+                this.applyFog();
+            }
+        }
+        // camera fade, sound gain and effect strength land with their phases
+    }
+
+    // The splat entity under its node, at the weight the document gives it
+    private placeSplat() {
+        const entity = this.splatEntity;
+        const splat = this.settings.elements?.splat?.[0];
+        if (!entity || !splat) return;
+        const node = this.graph.entity(splat.node);
+        if (entity.parent !== node) {
+            // the format's own orientation stays on the splat's entity, below its node
+            entity.parent?.removeChild(entity);
+            node.addChild(entity);
+        }
+        entity.enabled = (splat.weight ?? 1) > 0;
+    }
+
+    // The timeline's selection and what the playback controls show for it. `select` picks the
+    // selection; undefined keeps it if it is still a controllable animation
+    private syncTimeline(select?: number | null) {
+        const { state } = this.global;
+        const animations = this.settings.animations ?? [];
+        const listed = animations
+            .map((animation, index) => ({ index, name: animation.name ?? '', controllable: animation.controllable }))
+            .filter((a) => a.controllable)
+            .map(({ index, name }) => ({ index, name }));
+        state.timelineAnimations = listed;
+        let index = select === undefined ? state.timelineAnimation : select;
+        if (index !== null && !animations[index]?.controllable) index = null;
+        state.timelineAnimation = index;
+        state.hasAnimation = index !== null;
+        // an animation that doesn't drive the view plays in every camera mode, as a sequence did
+        state.hasSequence = index !== null && !this.player.drivesView(index);
+        state.animationDuration = index === null ? 0 : animations[index].duration;
+        state.animationTime = index === null ? 0 : this.player.time(index);
+        state.animationPaused = index === null || this.player.isPaused(index);
+    }
+
+    // The background's skybox: an equirectangular image, the dynamic sky, or none
+    private applySkybox(skybox: Skybox | undefined) {
+        const { app, config } = this.global;
+        const { scene } = app;
+
+        if (skybox?.type === 'image') {
+            // the bootstrap's skybox url overrides the document's, when present
+            const asset = this.settings.assets.image?.[skybox.image];
+            const source = config.skyboxUrl ?? asset?.url;
+            if (source) {
+                const load = this.resolveAsset(source).then((url) => {
+                    this.skyboxUrl = url;
+                    let texture = this.skyboxTextures.get(url);
+                    if (!texture) {
+                        texture = this.loadSkybox(url);
+                        this.skyboxTextures.set(url, texture);
+                    }
+                    return texture.then((resource) => {
+                        if (this.destroyed || this.skyboxUrl !== url) return;
+                        scene.envAtlas = resource;
+                        app.renderNextFrame = true;
+                    });
+                });
+                // the reveal waits for the first skybox; a failure shows the background colour
+                if (this.skyboxReady === initialSkyboxReady) {
+                    this.skyboxReady = load.catch((): void => undefined);
+                }
+            }
+        } else {
+            this.skyboxUrl = null;
+            scene.envAtlas = null;
+        }
+        this.applySkyValues(skybox);
+    }
+
+    // Rotation, brightness, contrast and the dynamic sky's own values, with any animated over them
+    private applySkyValues(skybox: Skybox | undefined) {
+        const { app } = this.global;
+        const values = { ...skybox, ...this.animatedSky } as DynamicSkybox;
+        const rotation = values.rotation ?? 0;
+        const brightness = values.brightness ?? 1;
+        app.graphicsDevice.scope.resolve(SKY_CONTRAST_UNIFORM).setValue(values.contrast ?? 1);
+
+        if (skybox?.type === 'image') {
+            app.scene.skyboxRotation = new Quat().setFromEulerAngles(0, rotation, 0);
+            app.scene.skyboxIntensity = brightness;
+        } else if (skybox?.type === 'dynamic' && this.sky) {
+            const { sky } = this;
+            const sun = sunPosition(values.timeOfDay ?? 12);
+            sky.azimuth = sun.azimuth;
+            sky.elevation = sun.elevation;
+            sky.rotation = rotation;
+            sky.luminance = brightness;
+            sky.cloudType = cloudTypes[values.clouds ?? 'none'];
+            sky.cloudCoverage = values.cloudCoverage ?? 0.45;
+            this.cameraFrame?.update();
+        }
+        app.renderNextFrame = true;
+    }
+
+    // Exponential fog, 95% opaque at `distance` world units, or none
+    private applyFog() {
+        const { fog } = this.settings.rendering;
+        const sceneFog = this.global.app.scene.fog;
+        if (fog) {
+            const distance = this.animatedFogDistance ?? fog.distance;
+            sceneFog.type = FOG_EXP;
+            sceneFog.density = 3 / distance;
+            sceneFog.color = new Color(fog.color[0], fog.color[1], fog.color[2]);
+        } else {
+            sceneFog.type = FOG_NONE;
+        }
+        this.global.app.renderNextFrame = true;
+    }
+
+    private loadSkybox(url: string) {
+        const { app } = this.global;
+        return new Promise<Texture | null>((resolve) => {
+            const asset = new Asset(
+                'skybox',
+                'texture',
+                { url },
+                {
+                    type: 'rgbp',
+                    mipmaps: false,
+                    addressu: 'repeat',
+                    addressv: 'clamp'
+                }
+            );
+            asset.on('load', () => resolve(asset.resource as Texture));
+            // continue without a skybox if it fails (CORS, 404)
+            asset.on('error', (err) => {
+                console.warn('Failed to load skybox:', err);
+                resolve(null);
+            });
+            app.assets.add(asset);
+            app.assets.load(asset);
+        });
+    }
+
     // configure camera based on application mode and post process settings
     configureCamera(settings: ExperienceSettings) {
         const { global } = this;
         const { app, config, camera, state } = global;
-        const { postEffectSettings } = settings;
-        const { background } = settings;
+        const { rendering, background } = settings;
+        const postEffectSettings = rendering.postEffects;
 
         // hpr override takes precedence over settings.highPrecisionRendering
-        const highPrecisionRendering = config.hpr ?? settings.highPrecisionRendering;
+        const highPrecisionRendering = config.hpr ?? rendering.highPrecisionRendering;
 
         const postFxRequested = !config.nofx && (anyPostEffectEnabled(postEffectSettings) || highPrecisionRendering);
 
-        // CameraFrame has no XR path, so post effects are off for the session
-        const enableCameraFrame = state.xrMode === null && postFxRequested;
+        // the dynamic sky is a camera frame effect, so it needs one even with post effects off
+        const dynamicSky = background.skybox?.type === 'dynamic';
+
+        // CameraFrame has no XR path, so post effects and the dynamic sky are off for the session
+        const enableCameraFrame = state.xrMode === null && (postFxRequested || dynamicSky);
 
         if (enableCameraFrame) {
             // create instance
@@ -1137,14 +1693,50 @@ class Viewer {
 
             const { cameraFrame } = this;
             cameraFrame.enabled = true;
-            cameraFrame.rendering.toneMapping = tonemapTable[settings.tonemapping];
+            cameraFrame.rendering.toneMapping = tonemapTable[rendering.tonemapping];
             cameraFrame.rendering.renderFormats = highPrecisionRendering
                 ? [PIXELFORMAT_RGBA16F, PIXELFORMAT_RGBA32F]
                 : [];
-            applyPostEffectSettings(cameraFrame, postEffectSettings);
+            applyPostEffectSettings(cameraFrame, config.nofx ? disabledPostEffects : postEffectSettings);
+
+            if (dynamicSky) {
+                if (!this.sky) {
+                    this.sky = new DynamicSkyEffect(app.graphicsDevice);
+                    // clouds hold still, so on-demand rendering and captures stay deterministic, and
+                    // no haze: it would leave the splats unfogged
+                    this.sky.windSpeed = 0;
+                    this.sky.haze = false;
+                    // the sky's chunks are registered by its constructor: patch contrast in after
+                    const glsl = ShaderChunks.get(app.graphicsDevice, 'glsl');
+                    const wgsl = ShaderChunks.get(app.graphicsDevice, 'wgsl');
+                    glsl.set(
+                        'dynamicSkyPS',
+                        skyContrastGlsl +
+                            patchChunk(
+                                glsl.get('dynamicSkyPS'),
+                                'linear = min(linear, vec3(6000.0));',
+                                'linear = sseSkyContrast(min(linear, vec3(6000.0)));',
+                                'glsl dynamicSkyPS contrast'
+                            )
+                    );
+                    wgsl.set(
+                        'dynamicSkyPS',
+                        skyContrastWgsl +
+                            patchChunk(
+                                wgsl.get('dynamicSkyPS'),
+                                'linear = min(linear, vec3f(6000.0));',
+                                'linear = sseSkyContrast(min(linear, vec3f(6000.0)));',
+                                'wgsl dynamicSkyPS contrast'
+                            )
+                    );
+                }
+                if (!cameraFrame.effects.includes(this.sky)) cameraFrame.addEffect(this.sky);
+            } else if (this.sky && cameraFrame.effects.includes(this.sky)) {
+                cameraFrame.removeEffect(this.sky);
+            }
             cameraFrame.update();
 
-            // force gsplat shader to write gamma-space colors
+            // force gsplat shader to write gamma-space colors (fogged in linear space)
             ShaderChunks.get(app.graphicsDevice, 'glsl').set('gsplatOutputVS', gammaChunkGlsl);
             ShaderChunks.get(app.graphicsDevice, 'wgsl').set('gsplatOutputVS', gammaChunkWgsl);
 
@@ -1154,8 +1746,8 @@ class Viewer {
                 'skyboxPS',
                 patchChunk(
                     this.origChunks.glsl.skyboxPS,
-                    'gammaCorrectOutput(toneMap(processEnvironment(linear)))',
-                    'pow(toneMap(processEnvironment(linear)) + 0.0000001, vec3(1.0 / 2.2))',
+                    'gammaCorrectOutput(toneMap(processEnvironment(sseSkyContrast(linear))))',
+                    'pow(toneMap(processEnvironment(sseSkyContrast(linear))) + 0.0000001, vec3(1.0 / 2.2))',
                     'glsl skyboxPS gamma override'
                 )
             );
@@ -1163,8 +1755,8 @@ class Viewer {
                 'skyboxPS',
                 patchChunk(
                     this.origChunks.wgsl.skyboxPS,
-                    'gammaCorrectOutput(toneMap(processEnvironment(linear)))',
-                    'pow(toneMap(processEnvironment(linear)) + 0.0000001, vec3f(1.0 / 2.2))',
+                    'gammaCorrectOutput(toneMap(processEnvironment(sseSkyContrast(linear))))',
+                    'pow(toneMap(processEnvironment(sseSkyContrast(linear))) + 0.0000001, vec3f(1.0 / 2.2))',
                     'wgsl skyboxPS gamma override'
                 )
             );
@@ -1180,16 +1772,24 @@ class Viewer {
                 this.cameraFrame = null;
             }
 
-            // restore shader chunks to engine defaults
-            ShaderChunks.get(app.graphicsDevice, 'glsl').set('gsplatOutputVS', this.origChunks.glsl.gsplatOutputVS);
-            ShaderChunks.get(app.graphicsDevice, 'wgsl').set('gsplatOutputVS', this.origChunks.wgsl.gsplatOutputVS);
+            // restore shader chunks to engine defaults, or with fog the engine's transform with a
+            // fog the stochastic renderer's compose can run
+            const fog = !!rendering.fog;
+            ShaderChunks.get(app.graphicsDevice, 'glsl').set(
+                'gsplatOutputVS',
+                fog ? fogChunkGlsl : this.origChunks.glsl.gsplatOutputVS
+            );
+            ShaderChunks.get(app.graphicsDevice, 'wgsl').set(
+                'gsplatOutputVS',
+                fog ? fogChunkWgsl : this.origChunks.wgsl.gsplatOutputVS
+            );
             ShaderChunks.get(app.graphicsDevice, 'glsl').set('skyboxPS', this.origChunks.glsl.skyboxPS);
             ShaderChunks.get(app.graphicsDevice, 'wgsl').set('skyboxPS', this.origChunks.wgsl.skyboxPS);
 
             // restore original isColorBufferSrgb behavior
             setBackBufferSrgb(app.graphicsDevice, false);
 
-            camera.camera.toneMapping = tonemapTable[settings.tonemapping];
+            camera.camera.toneMapping = tonemapTable[rendering.tonemapping];
 
             // AR composites the scene over the passthrough view
             camera.camera.clearColor = state.xrMode === 'ar' ? new Color(0, 0, 0, 0) : new Color(background.color);
@@ -1198,6 +1798,8 @@ class Viewer {
         // the sky would cover AR's passthrough view entirely, so it is hidden for the session
         const skyLayer = app.scene.layers.getLayerById(LAYERID_SKYBOX);
         if (skyLayer) skyLayer.enabled = state.xrMode !== 'ar';
+
+        this.applyFog();
 
         // Mesh overlay bakes its vertex colors based on the current gamma
         // path; reapply when CameraFrame is created/destroyed (e.g. on XR

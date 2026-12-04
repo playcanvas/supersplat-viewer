@@ -14,8 +14,13 @@
  * `renderViewerHtml` — so the two surfaces cannot drift.
  */
 type ViewerAssets = {
-    /** Splat url. May be a `data:` uri, for a document with no sibling files. */
-    contentUrl: string;
+    /**
+     * Splat url. May be a `data:` uri, for a document with no sibling files. Required for v1 and
+     * v2 settings, which name no splat. For v3 settings, which name their own, it is a prefetch
+     * hint: a fetch of it started before the settings resolve is reused for the asset with this
+     * url, and ignored if none matches.
+     */
+    contentUrl?: string;
     /**
      * Filename describing {@link ViewerAssets.contentUrl}, e.g. `scene.sog`. The splat format
      * is chosen by the name's extension, so this is required when the url itself has no usable
@@ -24,9 +29,12 @@ type ViewerAssets = {
     contentFilename?: string;
     /** Poster image shown, blurred, while the splat loads. */
     posterUrl?: string;
-    /** Equirectangular skybox texture url. */
+    /** Equirectangular skybox texture url. For v3 settings, overrides the image skybox's url. */
     skyboxUrl?: string;
-    /** Collision data url, for walk mode. A `.glb` is treated as a mesh, otherwise voxels. */
+    /**
+     * Collision data url, for walk mode. A `.glb` is treated as a mesh, otherwise voxels. For v3
+     * settings, overrides the collision's url.
+     */
     collisionUrl?: string;
     /**
      * The gsaf decoder's wasm, fetched only when the content is a `.gsaf` file. Defaults to the
@@ -147,6 +155,21 @@ type CreateViewerOptions = ViewerAssets &
         poster?: HTMLImageElement;
         /** A fetch of {@link ViewerAssets.contentUrl} already in flight, for the same reason. */
         contents?: Promise<Response>;
+        /**
+         * The url a v3 document's relative asset urls resolve against, overriding its own
+         * `baseUrl`. Without either, they resolve against the directory the settings were fetched
+         * from. Inline v3 settings with relative urls need one of the two.
+         */
+        baseUrl?: string;
+        /**
+         * Maps a v3 asset path (relative to the settings' base) onto a url to load, so a host can
+         * back the viewer with something other than a web server, such as a folder on disk. The
+         * url must keep the path's folder layout, for instance a service worker serving the folder:
+         * the engine resolves a streamed SOG's chunk files against its `lod-meta.json` url and picks
+         * each file's parser by extension, so `blob:` urls don't work. Absolute and `data:` urls
+         * are not passed to it.
+         */
+        resolveFile?: (path: string) => string | Promise<string>;
         /**
          * Called when the toolbar's info button is pressed, instead of opening the viewer's own
          * info panel, so a host can show its own. Render it inside the container to keep it

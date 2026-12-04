@@ -1,9 +1,8 @@
-import { Vec3 } from 'playcanvas';
+import { Vec2, Vec3 } from 'playcanvas';
 import type { BoundingBox } from 'playcanvas';
 
-import { createFigure8Track } from './animation/create-figure8-track';
-import { createRotateTrack } from './animation/create-rotate-track';
 import { AnimController } from './cameras/anim-controller';
+import type { ViewPose } from './cameras/anim-controller';
 import { Camera } from './cameras/camera';
 import type { CameraFrame, CameraController } from './cameras/camera';
 import { FlyController } from './cameras/fly-controller';
@@ -15,8 +14,11 @@ import { WalkSource } from './cameras/walk-source';
 import type { Collision } from './collision';
 import { easeOut } from './core/math';
 import { DEFAULT_CAMERA_FOV } from './schemas/defaults';
-import type { Annotation } from './settings';
+import type { CameraConstraints } from './settings';
 import type { CameraMode, Global } from './types';
+
+// the modes a user can choose; the animation camera is not one
+type UserMode = Exclude<CameraMode, 'anim'>;
 
 const tmpCamera = new Camera();
 const tmpv = new Vec3();
@@ -73,6 +75,25 @@ const createCamera = (position: Vec3, target: Vec3, fov: number) => {
     return result;
 };
 
+/**
+ * A camera the user can be handed: a world-space pose, with what the user may do from it. Built
+ * from a document camera and its node's world transform.
+ */
+type HomeCamera = {
+    position: Vec3;
+    target: Vec3;
+    fov: number;
+    constraints?: CameraConstraints;
+    // the node's uniform world scale, which carries the orbit distance range into world units
+    scale: number;
+};
+
+/** An annotation to move to, in world space. */
+type AnnotationView = {
+    position: Vec3;
+    view?: { position: Vec3; target: Vec3; fov: number };
+};
+
 const createFrameCamera = (bbox: BoundingBox, fov: number) => {
     const sceneSize = bbox.halfExtents.length();
     const distance = sceneSize / Math.sin((fov / 180) * Math.PI * 0.5);
@@ -82,9 +103,26 @@ const createFrameCamera = (bbox: BoundingBox, fov: number) => {
 class CameraManager {
     update: (deltaTime: number, cameraFrame: CameraFrame) => void;
 
-    seek: (time: number) => void;
+    selectAnnotation: (annotation: AnnotationView) => void;
 
-    selectAnnotation: (annotation: Annotation) => void;
+    /**
+     * Makes a camera current: moves to its pose and applies its constraints and mode. With
+     * `transition` false the move is instant. Null frames the scene, for a document with no
+     * camera.
+     */
+    setCamera: (camera: HomeCamera | null, transition?: boolean) => void;
+
+    /**
+     * Changes the current camera's constraints and home pose without moving the camera, for a
+     * live edit of the camera that is current.
+     */
+    updateCamera: (camera: HomeCamera | null) => void;
+
+    /** Enters the animation camera, when an animation drives the view. */
+    enterAnim: () => void;
+
+    /** The modes the current camera offers. */
+    readonly modes: () => readonly CameraMode[];
 
     // Re-seed the active controller from the current camera pose and
     // cancel any in-progress transition lerp. Use after externally
@@ -112,49 +150,40 @@ class CameraManager {
     /**
      * @param global - The viewer's globals.
      * @param bbox - The scene bounds.
+     * @param home - The start camera, or null to frame the scene (a document with no camera).
+     * @param viewPose - The pose of the animation driving the view, in world space, or null when
+     * none does.
+     * @param startInAnim - Whether an animation drives the view from the start.
      * @param collision - Collision data, if it has already loaded.
-     * @param cameraAnimation - Whether the camera has an animation. Off for an animated splat
-     * sequence, whose frames the timeline plays instead; the timeline state is then the viewer's.
      */
-    constructor(global: Global, bbox: BoundingBox, collision: Collision | null = null, cameraAnimation = true) {
-        const { events, settings, state } = global;
+    constructor(
+        global: Global,
+        bbox: BoundingBox,
+        home: HomeCamera | null,
+        viewPose: () => ViewPose | null,
+        startInAnim: boolean,
+        collision: Collision | null = null
+    ) {
+        const { events, state } = global;
 
         let walkAllowed = isWalkAllowed(bbox, collision);
 
-        const camera0 = settings.cameras[0]?.initial;
-        const defaultFov = camera0?.fov ?? DEFAULT_CAMERA_FOV;
-        const frameCamera = createFrameCamera(bbox, defaultFov);
-        const resetCamera = camera0
-            ? createCamera(new Vec3(camera0.position), new Vec3(camera0.target), camera0.fov)
-            : frameCamera;
+        const frameCamera = createFrameCamera(bbox, home?.fov ?? DEFAULT_CAMERA_FOV);
+        const toCamera = (h: HomeCamera | null) => (h ? createCamera(h.position, h.target, h.fov) : frameCamera);
+        // the current camera: its pose is the reset target
+        let current = home;
+        const resetCamera = toCamera(home);
 
-        const getAnimTrack = (initial: Camera, isObjectExperience: boolean) => {
-            const { animTracks } = settings;
-
-            // extract the camera animation track from settings
-            if (animTracks?.length > 0 && settings.startMode === 'animTrack') {
-                // use the first animTrack
-                return animTracks[0];
-            } else if (isObjectExperience) {
-                // create basic rotation animation if no anim track is specified
-                initial.calcFocusPoint(tmpv);
-                return createRotateTrack(initial.position, tmpv, initial.fov);
-            }
-            // non-object experience: gentle figure-8 motion from inside the scene
-            initial.calcFocusPoint(tmpv);
-            return createFigure8Track(initial.position, tmpv, initial.fov);
-        };
-
-        // object experience starts outside the bounding box
+        // object experience starts outside the bounding box. Kept for XR's grab and the default
+        // mode of a camera that names none
         const isObjectExperience = !bbox.containsPoint(resetCamera.position);
         this.isObjectExperience = isObjectExperience;
-        const animTrack = cameraAnimation ? getAnimTrack(resetCamera, isObjectExperience) : null;
 
         const controllers = {
             orbit: new OrbitController(),
             fly: new FlyController(),
             walk: new WalkController(),
-            anim: animTrack ? new AnimController(animTrack) : null
+            anim: new AnimController(viewPose)
         };
 
         controllers.orbit.fov = resetCamera.fov;
@@ -176,19 +205,47 @@ class CameraManager {
             return controllers[cameraMode] as CameraController;
         };
 
-        // set the global animation flag
-        if (cameraAnimation) {
-            state.hasAnimation = !!controllers.anim;
-            state.animationDuration = controllers.anim ? controllers.anim.animState.cursor.duration : 0;
-        }
+        // the modes the current camera offers (constraints.modes), every mode by default
+        const allModes: UserMode[] = ['orbit', 'fly', 'walk'];
+        const offered = (): readonly UserMode[] => current?.constraints?.modes ?? allModes;
+        this.modes = offered;
+        const isOffered = (mode: CameraMode) => mode === 'anim' || offered().includes(mode);
+
+        // the mode a camera starts in: its own, else the viewer's choice for the scene
+        const defaultMode = (): CameraMode => {
+            const named = current?.constraints?.mode;
+            if (named) return named;
+            const preferred: CameraMode = isObjectExperience ? 'orbit' : walkAllowed ? 'walk' : 'fly';
+            return isOffered(preferred) ? preferred : offered()[0];
+        };
+
+        // Orbit limits from the current camera: pitch is elevation above the horizon (the
+        // engine's pitch is the negated look-down angle), yaw is either side of the camera's view
+        // and distance is in the camera node's units
+        const applyConstraints = () => {
+            const orbit = current?.constraints?.orbit;
+            const { controller } = controllers.orbit;
+            const pitch = orbit?.pitch;
+            controller.pitchRange = pitch ? new Vec2(-pitch[1], -pitch[0]) : new Vec2(-90, 90);
+            const yaw = orbit?.yaw;
+            const yaw0 = toCamera(current).angles.y;
+            controller.yawRange = yaw ? new Vec2(yaw0 + yaw[0], yaw0 + yaw[1]) : new Vec2(-Infinity, Infinity);
+            const distance = orbit?.distance;
+            const scale = current?.scale ?? 1;
+            controller.zoomRange = distance
+                ? new Vec2(distance[0] * scale, distance[1] * scale)
+                : new Vec2(0.01, Infinity);
+            controllers.orbit.pan = orbit?.pan ?? true;
+            state.cameraModes = [...offered()];
+        };
+        applyConstraints();
 
         // initialize camera mode and initial camera position
-        state.cameraMode = controllers.anim ? 'anim' : isObjectExperience ? 'orbit' : walkAllowed ? 'walk' : 'fly';
+        state.cameraMode = startInAnim ? 'anim' : defaultMode();
         this.camera.copy(resetCamera);
 
         const target = new Camera(this.camera); // the active controller updates this
         const from = new Camera(this.camera); // stores the previous camera state during transition
-        const defaultMode = (): CameraMode => (isObjectExperience ? 'orbit' : walkAllowed ? 'walk' : 'fly');
 
         // null until the first mode change, so the fallback tracks `walkAllowed` if collision
         // attaches before the user has moved
@@ -240,8 +297,7 @@ class CameraManager {
 
         // application update
         this.update = (deltaTime: number, frame: CameraFrame) => {
-            // use dt of 0 if animation is paused
-            const dt = state.cameraMode === 'anim' && state.animationPaused ? 0 : deltaTime;
+            const dt = deltaTime;
 
             // update transition timer
             const prevTransitionTimer = transitionTimer;
@@ -270,16 +326,6 @@ class CameraManager {
             }
             lastPosition.copy(this.camera.position);
 
-            // update animation timeline
-            if (state.cameraMode === 'anim') {
-                state.animationTime = controllers.anim.animState.cursor.value;
-
-                // a play-once animation pauses once it reaches the end of the track
-                if (!state.animationPaused && controllers.anim.animState.cursor.ended) {
-                    state.animationPaused = true;
-                }
-            }
-
             if (clearOrbitTargetOnTransitionEnd && prevTransitionTimer < 1 && transitionTimer === 1) {
                 clearOrbitTargetOnTransitionEnd = false;
                 events.fire('orbitTarget:clear');
@@ -307,20 +353,18 @@ class CameraManager {
                         controllers.fly.resetToSpawn(target);
                     } else {
                         events.fire('orbitTarget:clear');
-                        state.cameraMode = 'orbit';
+                        if (isOffered('orbit')) state.cameraMode = 'orbit';
                         controllers.orbit.goto(resetCamera);
                         startTransition();
                     }
                     break;
                 case 'playPause':
-                    if (!controllers.anim) {
-                        // a sequence plays in every camera mode
-                        if (state.hasAnimation) state.animationPaused = !state.animationPaused;
-                    } else if (state.hasAnimation) {
-                        if (state.cameraMode === 'anim') {
+                    // the timeline's animation: one driving the view plays in its camera, the
+                    // others in every mode
+                    if (state.hasAnimation) {
+                        if (state.hasSequence || state.cameraMode === 'anim') {
                             state.animationPaused = !state.animationPaused;
                         } else {
-                            state.cameraMode = 'anim';
                             state.animationPaused = false;
                         }
                     }
@@ -328,10 +372,11 @@ class CameraManager {
                 case 'requestFirstPerson':
                     // movement input from a non-first-person mode: walk where the scene allows
                     // it, fly otherwise, the same preference as the animation fallback
-                    state.cameraMode = walkAllowed ? 'walk' : 'fly';
+                    if (walkAllowed && isOffered('walk')) state.cameraMode = 'walk';
+                    else if (isOffered('fly')) state.cameraMode = 'fly';
                     break;
                 case 'toggleWalk':
-                    if (walkAllowed) {
+                    if (walkAllowed && isOffered('walk')) {
                         if (state.cameraMode === 'walk') {
                             state.cameraMode = preWalkMode;
                         } else {
@@ -345,13 +390,13 @@ class CameraManager {
                     }
                     break;
                 case 'cancel':
-                    if (state.cameraMode === 'anim') {
-                        state.cameraMode = fromMode ?? defaultMode();
-                    }
-                    break;
                 case 'interrupt':
+                    // the user takes the camera: the animation driving the view pauses, and the
+                    // current camera's mode applies from where the camera is
                     if (state.cameraMode === 'anim') {
-                        state.cameraMode = fromMode ?? defaultMode();
+                        events.fire('animation:interrupt');
+                        const back = current?.constraints?.mode ?? fromMode ?? defaultMode();
+                        state.cameraMode = isOffered(back) ? back : defaultMode();
                     }
                     break;
             }
@@ -359,12 +404,13 @@ class CameraManager {
 
         // handle camera mode switching
         events.on('cameraMode:changed', (value: CameraMode, prev: CameraMode) => {
-            // no animation to enter: a host's write is undone, and the undo has nothing to exit
-            if (!getController(value)) {
+            // a mode the current camera doesn't offer, or no animation to enter: a host's write is
+            // undone, and the undo has nothing to exit
+            if (!isOffered(value) || (value === 'anim' && !viewPose())) {
                 state.cameraMode = prev;
                 return;
             }
-            if (!getController(prev)) return;
+            if (prev === 'anim' && !viewPose() && value === prev) return;
 
             // Host state writes and the walk toggle must remember the same return mode.
             if (value === 'walk') {
@@ -387,27 +433,43 @@ class CameraManager {
             newController.onEnter(this.camera);
         });
 
-        // pressing play at (or within a frame of) the end of a play-once animation
-        // restarts it from the beginning (a scrub can park just short of the end)
-        events.on('animationPaused:changed', (paused: boolean) => {
-            const animState = controllers.anim?.animState;
-            if (!paused && animState) {
-                const { cursor } = animState;
-                if (cursor.loopMode === 'none' && cursor.duration - cursor.value < 1 / animState.frameRate) {
-                    cursor.value = 0;
-                }
+        this.enterAnim = () => {
+            if (viewPose()) state.cameraMode = 'anim';
+        };
+
+        this.setCamera = (camera: HomeCamera | null, transition = true) => {
+            current = camera;
+            resetCamera.copy(toCamera(camera));
+            applyConstraints();
+            events.fire('orbitTarget:clear');
+            if (state.cameraMode === 'anim') {
+                // an animation keeps the view; the camera's mode applies when the user takes over
+                return;
             }
-        });
+            const mode = defaultMode();
+            state.cameraMode = mode;
+            if (mode === 'orbit') {
+                controllers.orbit.goto(resetCamera);
+            } else {
+                // fly and walk start from the camera's pose
+                this.camera.copy(resetCamera);
+                getController(mode).onEnter(this.camera);
+            }
+            if (transition) {
+                startTransition();
+            } else {
+                this.snap();
+                if (mode === 'orbit') target.copy(resetCamera);
+                this.camera.copy(resetCamera);
+            }
+        };
 
-        this.seek = (time) => {
-            if (!controllers.anim) return;
-
-            // switch to animation camera if we're not already there
-            state.cameraMode = 'anim';
-
-            // set time
-            controllers.anim.animState.cursor.value = time;
-            state.animationTime = controllers.anim.animState.cursor.value;
+        this.updateCamera = (camera: HomeCamera | null) => {
+            current = camera;
+            resetCamera.copy(toCamera(camera));
+            applyConstraints();
+            // keep the mode inside what the camera now offers
+            if (!isOffered(state.cameraMode)) state.cameraMode = defaultMode();
         };
 
         // handle user picking in the scene
@@ -424,17 +486,19 @@ class CameraManager {
             clearOrbitTargetOnTransitionEnd = true;
         });
 
-        this.selectAnnotation = (annotation: Annotation) => {
+        this.selectAnnotation = (annotation: AnnotationView) => {
+            // without a view, the annotation shows in place
+            const initial = annotation.view;
+            if (!initial) return;
+
             events.fire('orbitTarget:clear');
 
             // switch to orbit camera on pick
-            state.cameraMode = 'orbit';
-
-            const { initial } = annotation.camera;
+            if (isOffered('orbit')) state.cameraMode = 'orbit';
 
             // construct camera
             tmpCamera.fov = initial.fov;
-            tmpCamera.look(new Vec3(initial.position), new Vec3(initial.target));
+            tmpCamera.look(initial.position, initial.target);
 
             // orbit at the annotation's depth along the view rather than about the authored
             // target, which is often a hair in front of the lens or far past the subject. The
@@ -442,10 +506,7 @@ class CameraManager {
             // behind the camera keeps the authored target
             tmpCamera.calcFocusPoint(tmpv);
             tmpv.sub(tmpCamera.position).normalize();
-            const depth = tmpv2
-                .set(...annotation.position)
-                .sub(tmpCamera.position)
-                .dot(tmpv);
+            const depth = tmpv2.copy(annotation.position).sub(tmpCamera.position).dot(tmpv);
             if (depth > 1e-3) {
                 tmpCamera.distance = depth;
             }
@@ -494,4 +555,5 @@ class CameraManager {
     }
 }
 
+export type { AnnotationView, HomeCamera };
 export { CameraManager, isWalkAllowed };

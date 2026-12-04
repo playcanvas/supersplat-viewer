@@ -43,7 +43,8 @@ class Annotations {
         root: HTMLElement,
         camera: Entity,
         getPicker: () => ScenePicker | undefined,
-        getCameraProgress: () => number
+        getCameraProgress: () => number,
+        nodeEntity?: (index: number) => Entity
     ) {
         const { app, state, events, annotations } = viewer;
         const parentDom = document.createElement('div');
@@ -70,8 +71,11 @@ class Annotations {
             script.label = (i + 1).toString();
             script.title = ann.title;
             script.text = ann.text;
-            entity.setPosition(ann.position[0], ann.position[1], ann.position[2]);
-            parent.addChild(entity);
+            // in its node's space, so the node's transform places it
+            const node = nodeEntity?.(ann.node) ?? parent;
+            node.addChild(entity);
+            if (node !== parent) parent.once('destroy', () => entity.destroy());
+            entity.setLocalPosition(ann.position[0], ann.position[1], ann.position[2]);
             scripts.push(script);
 
             script.on('select', () => viewer.selectAnnotation(i));

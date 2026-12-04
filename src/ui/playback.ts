@@ -12,6 +12,7 @@ const initPlayback = (
     const timeline = root.querySelector<HTMLElement>('.sse-timelineContainer');
     const handle = root.querySelector<HTMLElement>('.sse-handle');
     const time = root.querySelector<HTMLElement>('.sse-time');
+    const select = root.querySelector<HTMLSelectElement>('.sse-timelineSelect');
 
     const available = () => state.loaded && state.hasAnimation;
     // a sequence plays in every camera mode; the camera's animation only in its own
@@ -22,6 +23,24 @@ const initPlayback = (
         pause.classList.toggle('sse-hidden', !available() || !playing);
         timeline.classList.toggle('sse-hidden', !available() || !animating());
     };
+    // the dropdown lists the controllable animations by name, shown when there is a choice
+    const updateSelect = () => {
+        const list = state.timelineAnimations;
+        select.replaceChildren(
+            ...list.map(({ index, name }) => {
+                const option = document.createElement('option');
+                option.value = String(index);
+                option.textContent = name;
+                return option;
+            })
+        );
+        select.value = state.timelineAnimation === null ? '' : String(state.timelineAnimation);
+        select.classList.toggle('sse-hidden', !state.loaded || list.length < 2);
+    };
+    const onSelect = () => {
+        state.timelineAnimation = Number(select.value);
+    };
+
     const updateSlider = () => {
         const position = state.animationDuration > 0 ? (state.animationTime / state.animationDuration) * 100 : 0;
         handle.style.left = `${position}%`;
@@ -69,6 +88,7 @@ const initPlayback = (
         // Do not restore an old pause flag over a host's command during the drag.
     };
 
+    select.addEventListener('change', onSelect);
     play.addEventListener('click', onPlay);
     pause.addEventListener('click', onPause);
     timeline.addEventListener('pointerdown', onPointerDown);
@@ -83,13 +103,18 @@ const initPlayback = (
         events.on('cameraMode:changed', updateControls),
         events.on('animationPaused:changed', updateControls),
         events.on('animationTime:changed', updateSlider),
-        events.on('animationDuration:changed', updateSlider)
+        events.on('animationDuration:changed', updateSlider),
+        events.on('loaded:changed', updateSelect),
+        events.on('timelineAnimation:changed', updateSelect),
+        events.on('timelineAnimations:changed', updateSelect)
     ];
     updateControls();
     updateSlider();
+    updateSelect();
 
     return () => {
         for (const subscription of subscriptions) subscription.off();
+        select.removeEventListener('change', onSelect);
         play.removeEventListener('click', onPlay);
         pause.removeEventListener('click', onPause);
         timeline.removeEventListener('pointerdown', onPointerDown);

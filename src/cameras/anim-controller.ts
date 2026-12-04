@@ -1,33 +1,46 @@
+import type { Vec3 } from 'playcanvas';
+
 import type { Camera, CameraFrame, CameraController } from './camera';
 import { drainInputFrame } from './camera-utils';
-import { AnimState } from '../animation/anim-state';
-import type { AnimTrack } from '../settings';
 
+/** The pose of the animation driving the view, in world space. */
+type ViewPose = {
+    position: Vec3;
+    target: Vec3;
+    fov: number;
+};
+
+/**
+ * The camera of the animation driving the view. The animation player owns the clock and the
+ * curves; this follows the pose it reports.
+ */
 class AnimController implements CameraController {
-    animState: AnimState;
+    private pose: () => ViewPose | null;
 
-    constructor(animTrack: AnimTrack) {
-        this.animState = AnimState.fromTrack(animTrack);
-        this.animState.update(0);
+    constructor(pose: () => ViewPose | null) {
+        this.pose = pose;
     }
 
     onEnter(camera: Camera): void {
-        camera.look(this.animState.position, this.animState.target);
-        camera.fov = this.animState.fov;
+        this.follow(camera);
     }
 
-    update(deltaTime: number, inputFrame: CameraFrame, camera: Camera) {
-        this.animState.update(deltaTime);
-
-        camera.look(this.animState.position, this.animState.target);
-        camera.fov = this.animState.fov;
-
+    update(_deltaTime: number, inputFrame: CameraFrame, camera: Camera) {
+        this.follow(camera);
         drainInputFrame(inputFrame);
     }
 
     onExit(_camera: Camera) {
         // no cleanup needed
     }
+
+    private follow(camera: Camera) {
+        const pose = this.pose();
+        if (!pose) return;
+        camera.look(pose.position, pose.target);
+        camera.fov = pose.fov;
+    }
 }
 
+export type { ViewPose };
 export { AnimController };

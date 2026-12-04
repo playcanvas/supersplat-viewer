@@ -589,6 +589,21 @@
             display: flex;
             gap: 8px;
 
+            .sse-timelineSelect {
+                height: 32px;
+                max-width: 160px;
+                margin-left: 4px;
+                padding: 0 6px;
+                font: inherit;
+                font-size: 13px;
+                color: var(--sse-text-light);
+                background-color: color-mix(in srgb, var(--sse-bkg-dark) 70%, transparent);
+                border: none;
+                border-radius: 6px;
+                cursor: pointer;
+                pointer-events: auto;
+            }
+
             // the gap falls on both sides of the spacer: take one back, so the groups either side
             // sit one gap apart once the spacer has collapsed
             > .sse-spacer {

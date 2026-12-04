@@ -15,9 +15,14 @@ const initCameraControls = (
         orbit.classList.toggle('sse-active', state.cameraMode === 'orbit');
         fly.classList.toggle('sse-active', state.cameraMode === 'fly');
         walk.classList.toggle('sse-active', state.cameraMode === 'walk');
-        walk.classList.toggle('sse-hidden', !state.walkAllowed);
-        fly.classList.toggle('sse-middle', state.walkAllowed);
-        fly.classList.toggle('sse-right', !state.walkAllowed);
+        // the modes the current camera offers
+        const offered = state.cameraModes;
+        const showWalk = state.walkAllowed && offered.includes('walk');
+        orbit.classList.toggle('sse-hidden', !offered.includes('orbit'));
+        fly.classList.toggle('sse-hidden', !offered.includes('fly'));
+        walk.classList.toggle('sse-hidden', !showWalk);
+        fly.classList.toggle('sse-middle', showWalk);
+        fly.classList.toggle('sse-right', !showWalk);
         for (const button of [orbit, fly, walk, reset, frame]) {
             button.disabled = !state.loaded;
         }
@@ -41,6 +46,7 @@ const initCameraControls = (
     const subscriptions = [
         events.on('cameraMode:changed', update),
         events.on('walkAllowed:changed', update),
+        events.on('cameraModes:changed', update),
         events.on('loaded:changed', update)
     ];
     update();

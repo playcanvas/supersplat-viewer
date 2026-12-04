@@ -11,6 +11,16 @@ import type { ViewerAssets, ViewerFlags } from './options';
 import type { Quality } from './quality';
 import type { Annotation, ExperienceSettings } from './settings';
 
+/** Options for {@link ViewerHandle.applySettings}. */
+type ApplySettingsOptions = {
+    /**
+     * Tables whose entries moved rather than changed, so their runtime state resets though the
+     * table's length is the same. Without it, a table whose length changes resets every entry,
+     * and other changes are property edits.
+     */
+    remap?: { animations?: boolean };
+};
+
 type CameraMode = 'orbit' | 'anim' | 'fly' | 'walk';
 
 type InputMode = 'desktop' | 'touch';
@@ -69,6 +79,11 @@ type State = {
     /** The active camera controller. `anim` is the authored camera animation. */
     cameraMode: CameraMode;
     /**
+     * The camera modes the current camera offers (its `constraints.modes`), every mode by
+     * default. Writing `cameraMode` to another is refused.
+     */
+    cameraModes: Exclude<CameraMode, 'anim'>[];
+    /**
      * Whether there is an animation for the timeline to play: the authored camera animation, or
      * the frames of an animated splat sequence ({@link ViewerState.hasSequence}).
      */
@@ -108,6 +123,14 @@ type State = {
     controlsHidden: boolean;
     /** Shows the annotation hotspots. Persisted in local storage. */
     showAnnotations: boolean;
+    /**
+     * The controllable animation the timeline shows, an index into the settings' `animations`, or
+     * null for none. The playback controls, {@link ViewerHandle.seek}, `animationPaused` and
+     * `animationTime` act on it. Selecting one starts or stops nothing.
+     */
+    timelineAnimation: number | null;
+    /** The controllable animations, in settings order, as the timeline's dropdown lists them. */
+    timelineAnimations: { index: number; name: string }[];
     /** Selected annotation's zero-based index in `annotations`, or null. Read-only: use `selectAnnotation`. */
     selectedAnnotation: number | null;
     /** Mouse-look and joystick movement rather than click-to-navigate. Persisted. */
@@ -140,6 +163,7 @@ type WritableStateKey =
     | 'gamingControls'
     | 'iceCream'
     | 'animationPaused'
+    | 'timelineAnimation'
     | 'collisionOverlayEnabled'
     | 'controlsHidden'
     | 'inputEnabled';
@@ -170,8 +194,32 @@ type ViewerHandle = {
     readonly state: ViewerState;
     /** Fires `<key>:changed` with `(value, previous)` for every key of {@link ViewerState}. */
     readonly events: EventHandler;
-    /** Annotation data in settings order, available on creation. Editing entries is unsupported. */
+    /** Annotation data in settings order, as last applied. Positions are in their node's space. */
     readonly annotations: readonly Readonly<Annotation>[];
+    /** The settings last applied: what the viewer shows. */
+    readonly settings: Readonly<ExperienceSettings>;
+    /** Each animation's name, whether it is controllable, and whether it is playing. */
+    readonly animations: readonly { name?: string; controllable: boolean; playing: boolean }[];
+    /**
+     * Apply a v3 settings document. The viewer compares it with the last one applied and updates
+     * what changed, keeping runtime state (playback, values set at runtime) across property
+     * edits. Sections are compared by reference, so pass immutable updates: a new object for
+     * every section that changed, the old one for every section that didn't. Validate untrusted
+     * documents first with `validateSettings`.
+     */
+    applySettings(next: ExperienceSettings, options?: ApplySettingsOptions): void;
+    /**
+     * Make a camera current, by its index in the settings' `elements.camera` or its name: the
+     * viewer moves to its pose and applies its constraints and mode. Requires `state.loaded`.
+     */
+    setCamera(camera: number | string): void;
+    /**
+     * Play an animation by index or name. A paused one resumes; a stopped one restarts. Playing a
+     * controllable animation selects it in the timeline. Requires `state.loaded`.
+     */
+    playAnimation(animation: number | string): void;
+    /** Stop an animation by index or name; its values stay where they are. Requires `state.loaded`. */
+    stopAnimation(animation: number | string): void;
     /**
      * Render the scene, with post effects, into an offscreen supersampled target and return it
      * downsampled to the requested size, as base64. Waits for the first frame, and rejects if
@@ -265,6 +313,7 @@ type Global = {
 };
 
 export {
+    ApplySettingsOptions,
     CameraMode,
     InputMode,
     XrMode,

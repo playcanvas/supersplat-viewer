@@ -1,8 +1,12 @@
 import { DEFAULT_CAMERA_FOV, defaultPostEffectSettings } from './schemas/defaults';
+import { migrateV2toV3 } from './schemas/migrate-v3';
+import type { MigrationInputs } from './schemas/migrate-v3';
 import type { ExperienceSettings as V1, AnimTrack as AnimTrackV1 } from './schemas/v1';
 import { validateV1 } from './schemas/v1';
 import type { ExperienceSettings as V2, AnimTrack as AnimTrackV2 } from './schemas/v2';
 import { validateV2 } from './schemas/v2';
+import type { ExperienceSettingsV3 as V3 } from './schemas/v3';
+import { validateV3 } from './schemas/v3';
 import { validateLimitsV1, validateLimitsV2 } from './schemas/validate-limits';
 import { assertObject } from './schemas/validate-utils';
 
@@ -93,30 +97,30 @@ const migrateV2 = (v1: V1): V2 => {
 };
 
 /**
- * Migrate settings of any supported version to the latest schema.
+ * Migrate settings of any supported version to the latest schema, v3.
  *
  * Assumes valid input — call {@link validateSettings} first if the source is untrusted. Does
- * not mutate the object passed in.
+ * not mutate the object passed in. A v3 document is returned as it is.
  *
  * @param settings - Parsed contents of a settings file.
+ * @param inputs - What migrating a v1 or v2 document needs besides the document: the asset urls
+ * the bootstrap passed the viewer, and an animated GSAF sequence's duration. Ignored for v3.
  * @returns The settings at the latest version.
  * @throws If the version is not supported.
  */
-const importSettings = (settings: unknown): V2 => {
-    let result: V2;
-
+const importSettings = (settings: unknown, inputs: MigrationInputs = {}): V3 => {
     const version = (settings as { version?: unknown }).version;
     if (version === undefined) {
-        // v1 -> v2
-        result = migrateV2(migrateV1(settings as V1));
-    } else if (version === 2) {
-        // already v2
-        result = settings as V2;
-    } else {
-        throw new Error(`Unsupported experience settings version: ${version}`);
+        // v1 -> v2 -> v3
+        return migrateV2toV3(migrateV2(migrateV1(settings as V1)), inputs);
     }
-
-    return result;
+    if (version === 2) {
+        return migrateV2toV3(settings as V2, inputs);
+    }
+    if (version === 3) {
+        return settings as V3;
+    }
+    throw new Error(`Unsupported experience settings version: ${version}`);
 };
 
 /** Options for {@link validateSettings}. */
@@ -127,6 +131,13 @@ type ValidateOptions = {
      * writing new settings should turn this on.
      */
     limits?: boolean;
+    /**
+     * For v3: also reject anything this viewer doesn't support (splat formats, element types,
+     * effect types, volume shapes, track and action targets and values, events and actions).
+     * Shape validation accepts unknown names so new features are additive; producers run the
+     * strict check before publishing, so an older viewer can't silently drop a newer feature.
+     */
+    strict?: boolean;
 };
 
 /**
@@ -167,6 +178,8 @@ const validateSettings = (settings: unknown, options: ValidateOptions = {}): voi
         if (options.limits) {
             validateLimitsV2(settings as V2);
         }
+    } else if (version === 3) {
+        validateV3(settings, { strict: options.strict });
     } else if (typeof version !== 'number') {
         throw new Error(`settings.version must be a number, got ${typeof version}`);
     } else {
@@ -174,7 +187,55 @@ const validateSettings = (settings: unknown, options: ValidateOptions = {}): voi
     }
 };
 
-export type { AnimTrack, Camera, Annotation, CameraPose, PostEffectSettings, ExperienceSettings } from './schemas/v2';
+export type {
+    AnimTrack,
+    Camera as CameraV2,
+    Annotation as AnnotationV2,
+    CameraPose as CameraPoseV2,
+    PostEffectSettings,
+    ExperienceSettings as ExperienceSettingsV2
+} from './schemas/v2';
+export type {
+    Vec3,
+    Named,
+    GsplatFormat,
+    GsplatAsset,
+    Transform,
+    CameraPose,
+    Asset,
+    Assets,
+    SceneNode,
+    Action,
+    Events,
+    Elements,
+    Splat,
+    CameraMode,
+    Range,
+    OrbitConstraints,
+    CameraConstraints,
+    Camera,
+    Sound,
+    Collision,
+    Volume,
+    Effect,
+    Trigger,
+    Annotation,
+    TrackTarget,
+    Track,
+    Marker,
+    Animation,
+    PostEffects,
+    Fog,
+    Rendering,
+    SkyboxControls,
+    ImageSkybox,
+    DynamicSkybox,
+    Skybox,
+    Start,
+    ExperienceSettingsV3,
+    ExperienceSettingsV3 as ExperienceSettings
+} from './schemas/v3';
+export type { MigrationInputs };
 export type { AnimTrackLimits, AnnotationLimits, Bounds, NumericRange, PostEffectRanges } from './schemas/ranges';
 export type { CameraFit } from './schemas/defaults';
 export type { ValidateOptions };
@@ -193,5 +254,8 @@ export {
     defaultPostEffectSettings,
     defaultSettings
 } from './schemas/defaults';
+
+export { gsplatFormatOf } from './schemas/migrate-v3';
+export { validateV3 } from './schemas/v3';
 
 export { importSettings, validateSettings };

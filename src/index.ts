@@ -11,7 +11,7 @@ import {
     revision as engineRevision,
     version as engineVersion
 } from 'playcanvas';
-import type { Texture, TextureHandler, AppBase } from 'playcanvas';
+import type { TextureHandler, AppBase } from 'playcanvas';
 
 import { App } from './app';
 import { MeshCollision, loadVoxelCollision } from './collision';
@@ -22,7 +22,9 @@ import { initLocalization } from './localization';
 import type { CreateViewerOptions } from './options';
 import { persistPreferences, readPreferences } from './preferences';
 import { canvasPixelRatio, Quality, resolutionScaleFor } from './quality';
+import { assetBase, createAssetResolver, gsplatFileName } from './scene/assets';
 import { importSettings } from './settings';
+import type { MigrationInputs } from './settings';
 import type { Config, Global, State, ViewerHandle } from './types';
 import { initPoster, initUI } from './ui';
 import uiHtml from './ui.html';
@@ -56,14 +58,21 @@ const isPrefetchable = (contentUrl: string, contentFilename?: string | null) => 
 const isGsaf = (contentUrl: string, contentFilename?: string | null) =>
     contentName(contentUrl, contentFilename)?.toLowerCase().endsWith('.gsaf');
 
+// A splat file to load: its url, the name whose extension picks the engine's parser, and a fetch
+// already in flight
+type GsplatSource = {
+    url: string;
+    filename: string;
+    contents?: Promise<Response>;
+};
+
 const loadGsplat = async (
     app: AppBase,
-    config: Config,
+    source: GsplatSource,
     progressCallback: (progress: number) => void,
     cancelled: () => boolean
 ) => {
-    const { contents, contentUrl, contentFilename } = config;
-    const filename = contentName(contentUrl, contentFilename);
+    const { contents, url: contentUrl, filename } = source;
     const name = filename.toLowerCase();
     const data = name === 'meta.json' ? await (await contents).json() : undefined;
     // The spz parser reads `asset.file.contents` only as an ArrayBuffer, so a fetch the caller
@@ -108,36 +117,6 @@ const loadGsplat = async (
                 watermark = progress;
                 progressCallback(Math.trunc(watermark));
             }
-        });
-
-        asset.on('error', (err) => {
-            console.log(err);
-            reject(err);
-        });
-
-        app.assets.add(asset);
-        app.assets.load(asset);
-    });
-};
-
-const loadSkybox = (app: AppBase, url: string) => {
-    return new Promise<Asset>((resolve, reject) => {
-        const asset = new Asset(
-            'skybox',
-            'texture',
-            {
-                url
-            },
-            {
-                type: 'rgbp',
-                mipmaps: false,
-                addressu: 'repeat',
-                addressv: 'clamp'
-            }
-        );
-
-        asset.on('load', () => {
-            resolve(asset);
         });
 
         asset.on('error', (err) => {
@@ -307,7 +286,9 @@ const resolveConfig = (options: CreateViewerOptions): Config => ({
     poster: options.poster ?? (options.posterUrl ? createImage(options.posterUrl) : undefined),
     contents:
         options.contents ??
-        (isPrefetchable(options.contentUrl, options.contentFilename) ? fetch(options.contentUrl) : undefined),
+        (options.contentUrl && isPrefetchable(options.contentUrl, options.contentFilename)
+            ? fetch(options.contentUrl)
+            : undefined),
     renderer: options.renderer ?? 'webgpu',
     ui: options.ui ?? true,
     reticle: options.reticle ?? false,
@@ -322,14 +303,18 @@ const resolveConfig = (options: CreateViewerOptions): Config => ({
     stochastic: options.stochastic ?? false,
     // the direct source reads the engine's own splat files, not the container a gsaf sequence
     // plays through; the work buffer source reads whatever the engine copied
-    splatSource: isGsaf(options.contentUrl, options.contentFilename) ? 'workbuffer' : (options.splatSource ?? 'direct'),
+    splatSource:
+        options.contentUrl && isGsaf(options.contentUrl, options.contentFilename)
+            ? 'workbuffer'
+            : (options.splatSource ?? 'direct'),
     // The stochastic renderer's temporal passes assume splats move only with the camera: an
     // animated sequence would ghost in the accumulation, and the occlusion cull, which forgets the
     // previous frame's depth only when a node goes away, would test a frame against the one before
     // it, which keeps its allocation. An explicit variant still overrides both
-    variant: isGsaf(options.contentUrl, options.contentFilename)
-        ? `taa:off,cull:off,${options.variant ?? ''}`
-        : (options.variant ?? ''),
+    variant:
+        options.contentUrl && isGsaf(options.contentUrl, options.contentFilename)
+            ? `taa:off,cull:off,${options.variant ?? ''}`
+            : (options.variant ?? ''),
     budget: options.budget,
     framesInFlight: options.framesInFlight ?? 2,
     heatmap: options.heatmap ?? false,
@@ -368,8 +353,38 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
     }
 
     // resolve settings after showing the poster, including a fetch started by the document
-    const settingsJson =
-        typeof options.settings === 'string' ? await (await fetch(options.settings)).json() : await options.settings;
+    const settingsUrl = typeof options.settings === 'string' ? new URL(options.settings, location.href).href : null;
+    const settingsJson = settingsUrl ? await (await fetch(settingsUrl)).json() : await options.settings;
+
+    // v1 and v2 name no assets: the bootstrap's urls go into the migrated document, and they are
+    // relative to the page, as they always were. A v3 document's are relative to its base
+    const native = (settingsJson as { version?: unknown }).version === 3;
+    const inputs: MigrationInputs = {
+        contentUrl: config.contentUrl,
+        contentFilename: config.contentFilename,
+        skyboxUrl: config.skyboxUrl,
+        collisionUrl: config.collisionUrl
+    };
+    const settings = importSettings(settingsJson, inputs);
+    let base = location.href;
+    if (native) {
+        const found = assetBase(settingsUrl, settings.baseUrl, options.baseUrl);
+        if (!found && !options.resolveFile) {
+            console.warn(
+                'createViewer: inline v3 settings with no baseUrl; relative asset urls resolve against the page'
+            );
+        }
+        base = found ?? location.href;
+    }
+    const resolveAsset = createAssetResolver(
+        base,
+        native ? options.resolveFile : undefined,
+        options.baseUrl ? undefined : settings.baseUrl
+    );
+    // a v2 document's sequence animation needs the sequence's duration, known once it loads
+    const remigrate = native
+        ? null
+        : (gsafDuration: number) => importSettings(settingsJson, { ...inputs, gsafDuration });
 
     const preferences = readPreferences(platform.mobile);
 
@@ -393,8 +408,11 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
         progress: 0,
         inputMode: platform.mobile ? 'touch' : 'desktop',
         cameraMode: 'orbit',
+        cameraModes: ['orbit', 'fly', 'walk'],
         hasAnimation: false,
         hasSequence: false,
+        timelineAnimation: null,
+        timelineAnimations: [],
         animationDuration: 0,
         animationTime: 0,
         animationPaused: true,
@@ -419,7 +437,7 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
 
     const global: Global = {
         app,
-        settings: importSettings(settingsJson),
+        settings,
         config,
         state,
         events,
@@ -442,65 +460,85 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
     // this before touching the app
     let destroyed = false;
 
-    // Load model: a gsaf sequence plays through its own player, which the viewer's timeline drives
+    // The splat: the document's first splat element (phase 5 shows one). A fetch the page started
+    // for the bootstrap's content url is reused when it is this asset's
     const onProgress = (progress: number) => {
         state.progress = progress;
     };
     // aborted by the viewer's destroy, which lets a gsaf load release its worker mid-wait
     const loading = new AbortController();
-    const sequenceLoad = isGsaf(config.contentUrl, config.contentFilename)
-        ? loadGsaf(
-              app,
-              config.contents ?? fetch(config.contentUrl),
-              config.gsafDecoderUrl,
-              onProgress,
-              loading.signal
-          ).catch((err: Error) => {
-              if (!destroyed) console.log(err);
-              throw err;
+    const splat = settings.elements?.splat?.[0];
+    const gsplatAsset = splat ? settings.assets.gsplat?.[splat.gsplat] : undefined;
+    const filename = gsplatAsset ? gsplatFileName(gsplatAsset.url, gsplatAsset.format) : null;
+    const source: Promise<GsplatSource> = gsplatAsset
+        ? resolveAsset(gsplatAsset.url).then((url) => {
+              if (!filename) throw new Error(`splat format '${gsplatAsset.format}' is not supported by this viewer`);
+              const prefetched =
+                  config.contentUrl && new URL(config.contentUrl, location.href).href === url
+                      ? config.contents
+                      : undefined;
+              return { url, filename, contents: prefetched };
           })
+        : Promise.reject(new Error('the settings name no splat'));
+    const sequence = gsplatAsset?.format === 'gsaf';
+    const sequenceLoad = sequence
+        ? source
+              .then((src) =>
+                  loadGsaf(app, src.contents ?? fetch(src.url), config.gsafDecoderUrl, onProgress, loading.signal)
+              )
+              .catch((err: Error) => {
+                  if (!destroyed) console.log(err);
+                  throw err;
+              })
         : null;
     const gsplatLoad = sequenceLoad
         ? sequenceLoad.then((player) => player.entity)
-        : loadGsplat(app, config, onProgress, () => destroyed);
+        : source.then((src) => loadGsplat(app, src, onProgress, () => destroyed));
+    gsplatLoad.catch((err: Error) => {
+        if (!destroyed) console.warn('Failed to load the splat:', err.message);
+    });
 
-    // Load skybox (continue without if it fails — e.g. CORS, 404)
-    const skyboxLoad =
-        config.skyboxUrl &&
-        loadSkybox(app, config.skyboxUrl)
-            .then((asset) => {
-                app.scene.envAtlas = asset.resource as Texture;
-            })
-            .catch((err: Error) => {
-                console.warn('Failed to load skybox:', err);
-            });
-
-    // Load collision data (type determined by file extension)
+    // Collision: the document's, or the bootstrap's url for a v3 document that gives one. The
+    // table it names says mesh or voxels; a bootstrap url says it by extension
     let collisionLoad: Promise<Collision> | undefined;
-    if (config.collisionUrl) {
-        const ext = new URL(config.collisionUrl, location.href).pathname.split('.').pop()?.toLowerCase();
-        if (ext === 'glb') {
-            collisionLoad = MeshCollision.fromGlb(app, config.collisionUrl).catch((err: Error): null => {
-                console.warn('Failed to load mesh collision:', err);
-                return null;
-            });
-        } else {
-            collisionLoad = loadVoxelCollision(config.collisionUrl).catch((err: Error): null => {
-                console.warn('Failed to load voxel data:', err);
-                return null;
-            });
-        }
+    const collision = settings.elements?.collision?.[0];
+    const collisionAsset = collision
+        ? 'mesh' in collision
+            ? settings.assets.mesh?.[collision.mesh]
+            : settings.assets.voxel?.[collision.voxel]
+        : undefined;
+    const collisionSource = native && config.collisionUrl ? config.collisionUrl : collisionAsset?.url;
+    if (collisionSource) {
+        const mesh =
+            native && config.collisionUrl
+                ? new URL(config.collisionUrl, location.href).pathname.toLowerCase().endsWith('.glb')
+                : 'mesh' in collision;
+        collisionLoad = resolveAsset(collisionSource).then((url) =>
+            (mesh ? MeshCollision.fromGlb(app, url) : (loadVoxelCollision(url) as Promise<Collision>)).catch(
+                (err: Error): null => {
+                    console.warn(`Failed to load ${mesh ? 'mesh collision' : 'voxel data'}:`, err);
+                    return null;
+                }
+            )
+        );
     }
 
-    // Load and play sound
+    // Sound: the first non-spatial one (phase 8 adds spatial and several). `autoplay` starts it
+    // at the first user gesture
     let disposeAudio: (() => void) | undefined;
-    if (global.settings.soundUrl) {
-        const sound = new Audio(global.settings.soundUrl);
-        sound.crossOrigin = 'anonymous';
+    const soundElement = settings.elements?.sound?.find((s) => s.distance === undefined);
+    const audioAsset = soundElement ? settings.assets.audio?.[soundElement.audio] : undefined;
+    if (soundElement && audioAsset && soundElement.autoplay) {
+        let sound: HTMLAudioElement | null = null;
+        void resolveAsset(audioAsset.url).then((url) => {
+            if (destroyed) return;
+            sound = new Audio(url);
+            sound.crossOrigin = 'anonymous';
+            sound.loop = soundElement.loop;
+            sound.volume = soundElement.gain;
+        });
         const unlock = () => {
-            if (sound) {
-                sound.play();
-            }
+            void sound?.play();
         };
         root.addEventListener('click', unlock, {
             capture: true,
@@ -508,19 +546,47 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
         });
         disposeAudio = () => {
             root.removeEventListener('click', unlock, { capture: true });
-            sound.pause();
+            sound?.pause();
         };
     }
 
     // Create the viewer
-    const viewer = new Viewer(global, gsplatLoad, skyboxLoad, collisionLoad, sequenceLoad);
+    const viewer = new Viewer(global, resolveAsset, gsplatLoad, collisionLoad, sequenceLoad, remigrate);
     viewer.onDestroy(persistPreferences(events));
     viewer.onDestroy(() => quality.destroy());
+    // methods taking an index also take a name, which must match exactly one entry
+    const byName = (method: string, list: readonly { name?: string }[], key: number | string) => {
+        if (typeof key === 'number') return key;
+        const matches = list.flatMap((entry, i) => (entry.name === key ? [i] : []));
+        if (matches.length !== 1) {
+            throw new Error(
+                `${method}: '${key}' names ${matches.length === 0 ? 'no entry' : `${matches.length} entries`}`
+            );
+        }
+        return matches[0];
+    };
     const handle: ViewerHandle = {
         app,
         state,
         events,
-        annotations: global.settings.annotations,
+        get annotations() {
+            return viewer.settings.elements?.annotation ?? [];
+        },
+        get settings() {
+            return viewer.settings;
+        },
+        get animations() {
+            return viewer.animations;
+        },
+        applySettings: (next, applyOptions) => {
+            if (viewer.destroyed) throw new Error('applySettings: the viewer has been destroyed');
+            viewer.applySettings(next, false, applyOptions?.remap);
+        },
+        setCamera: (camera) => viewer.setCamera(byName('setCamera', viewer.settings.elements?.camera ?? [], camera)),
+        playAnimation: (animation) =>
+            viewer.playAnimation(byName('playAnimation', viewer.settings.animations ?? [], animation)),
+        stopAnimation: (animation) =>
+            viewer.stopAnimation(byName('stopAnimation', viewer.settings.animations ?? [], animation)),
         captureFrame: (captureOptions) => viewer.captureFrame(captureOptions),
         seek: (time) => viewer.seek(time),
         frameScene: () => viewer.frameScene(),
@@ -541,7 +607,8 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
               global,
               handle,
               () => viewer.picker,
-              () => viewer.cameraManager?.transitionProgress() ?? 1
+              () => viewer.cameraManager?.transitionProgress() ?? 1,
+              (index) => viewer.graph.entity(index)
           )
         : null;
     viewer.onDestroy(() => {
@@ -563,5 +630,5 @@ console.log(`SuperSplat Viewer v${appVersion} | Engine v${engineVersion} (${engi
 
 export type { CaptureResult } from './capture';
 export type { CreateViewerOptions, ViewerAssets, ViewerFlags } from './options';
-export type { CaptureOptions, QualityLevel, ViewerHandle, ViewerState, XrMode } from './types';
+export type { ApplySettingsOptions, CaptureOptions, QualityLevel, ViewerHandle, ViewerState, XrMode } from './types';
 export { createViewer };

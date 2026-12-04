@@ -202,9 +202,10 @@ fn fragmentMain(input: FragmentInput) -> FragmentOutput {
         return output;
     #endif
 
-    // un-premultiply for the output transform, then premultiply for the blend
+    // un-premultiply for the output transform, then premultiply for the blend. Fog takes the
+    // pixel's linear view depth, as the engine's splat shader takes each splat's
     let gamma = color.rgb / color.a;
-    let rgb = prepareOutputFromGamma(gamma, 0.0);
+    let rgb = prepareOutputFromGamma(gamma, viewDepthOf(depth));
     output.color = vec4f(rgb * color.a, color.a);
     output.fragDepth = cameraDepthOf(depth);
     return output;

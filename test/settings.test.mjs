@@ -242,15 +242,15 @@ describe('importSettings', () => {
         ]
     });
 
-    it('migrates v1 to v2 and passes v2 through', () => {
+    it('migrates v1 through v2 to v3, and passes v3 through', () => {
         const migrated = importSettings(v1());
-        assert.strictEqual(migrated.version, 2);
-        assert.strictEqual(migrated.startMode, 'animTrack');
+        assert.strictEqual(migrated.version, 3);
+        // startAnim 'animTrack' starts the first track's animation and shows it in the timeline
+        assert.deepStrictEqual(migrated.start, { camera: 0, animations: [0], timeline: 0 });
         assert.deepStrictEqual(migrated.background.color, [0.2, 0.2, 0.2]);
-        assert.strictEqual(migrated.cameras[0].initial.fov, 60);
+        assert.strictEqual(migrated.elements.camera[0].fov, 60);
 
-        const already = defaultSettings();
-        assert.strictEqual(importSettings(already), already);
+        assert.strictEqual(importSettings(migrated), migrated);
     });
 
     it('does not mutate the object it is given', () => {
@@ -268,7 +268,7 @@ describe('importSettings', () => {
         // regression: the migration used to invent bloom.intensity = 1, outside the authoring
         // range, so limit validation failed for every v1 input regardless of its own contents
         const migrated = importSettings(v1());
-        assert.deepStrictEqual(migrated.postEffectSettings, defaultPostEffectSettings());
+        assert.deepStrictEqual(migrated.rendering.postEffects, defaultPostEffectSettings());
         assert.doesNotThrow(() => validateSettings(v1(), { limits: true }));
     });
 
@@ -279,7 +279,7 @@ describe('importSettings', () => {
     });
 
     it('keeps tonemapping at none, since it applies unconditionally', () => {
-        assert.strictEqual(importSettings(v1()).tonemapping, 'none');
+        assert.strictEqual(importSettings(v1()).rendering.tonemapping, 'none');
     });
 
     it('checks v1 fields the migration would coerce, before it coerces them', () => {
@@ -321,8 +321,11 @@ describe('importSettings', () => {
         const doc = { ...v1(), camera: { position: [1, 2, 3], target: [0, 0, 0], startAnim: 'animTrack' } };
         const migrated = importSettings(doc);
 
-        assert.strictEqual(migrated.cameras[0].initial.fov, DEFAULT_CAMERA_FOV);
-        assert.deepStrictEqual(migrated.animTracks[0].keyframes.values.fov, [DEFAULT_CAMERA_FOV, DEFAULT_CAMERA_FOV]);
+        assert.strictEqual(migrated.elements.camera[0].fov, DEFAULT_CAMERA_FOV);
+        assert.deepStrictEqual(migrated.animations[0].tracks[0].keyframes.values.fov, [
+            DEFAULT_CAMERA_FOV,
+            DEFAULT_CAMERA_FOV
+        ]);
     });
 
     it('marks limit failures that come from migrated rather than authored values', () => {

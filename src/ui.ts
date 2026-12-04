@@ -1,5 +1,5 @@
 import { version as engineVersion } from 'playcanvas';
-import type { EventHandler } from 'playcanvas';
+import type { Entity, EventHandler } from 'playcanvas';
 
 import { version as appVersion } from '../package.json';
 
@@ -66,7 +66,8 @@ const initUI = (
     global: Global,
     viewer: ViewerHandle,
     getPicker: () => Picker | undefined,
-    getCameraProgress: () => number
+    getCameraProgress: () => number,
+    nodeEntity?: (index: number) => Entity
 ) => {
     const { root, localize } = global;
     const { events, state } = viewer;
@@ -544,7 +545,7 @@ const initUI = (
 
     disposers.push(initAnnotationControls(viewer, root));
     if (viewer.annotations.length > 0) {
-        const annotations = new Annotations(viewer, root, global.camera, getPicker, getCameraProgress);
+        const annotations = new Annotations(viewer, root, global.camera, getPicker, getCameraProgress, nodeEntity);
         disposers.push(() => annotations.destroy());
     }
 

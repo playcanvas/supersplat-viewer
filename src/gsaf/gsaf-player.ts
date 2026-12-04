@@ -146,6 +146,19 @@ class GsafPlayer {
         return landed;
     }
 
+    /**
+     * Moves the playhead without waiting for its frame, as a splat `time` track does each update.
+     * The decoder keeps going forward cheaply; going back replays from the last keyframe.
+     *
+     * @param time - The time in seconds, wrapped into the sequence.
+     */
+    setTime(time: number) {
+        if (!this.animated || this.failure) return;
+        const wrapped = time % this.duration;
+        this._time = wrapped < 0 ? wrapped + this.duration : wrapped;
+        this.pump();
+    }
+
     private settle(err?: Error) {
         const { waiters } = this;
         this.waiters = [];

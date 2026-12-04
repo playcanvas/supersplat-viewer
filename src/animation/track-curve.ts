@@ -1,0 +1,153 @@
+import { CubicSpline } from '../core/spline';
+import type { Track } from '../settings';
+
+type LoopMode = 'none' | 'repeat' | 'pingpong';
+
+/**
+ * Maps a time onto a loop of `duration` seconds: `none` holds at the end, `repeat` wraps and
+ * `pingpong` runs forward then backward. The animation's clock and each track use it, in turn.
+ *
+ * @param time - Seconds, 0 or more.
+ * @param duration - The loop's length in seconds.
+ * @param loopMode - How the loop continues past its end.
+ * @returns The time within the loop.
+ */
+const loopTime = (time: number, duration: number, loopMode: LoopMode) => {
+    if (duration <= 0) return 0;
+    switch (loopMode) {
+        case 'repeat': {
+            const t = time % duration;
+            return t < 0 ? t + duration : t;
+        }
+        case 'pingpong': {
+            const t = Math.abs(time) % (duration * 2);
+            return t > duration ? duration * 2 - t : t;
+        }
+        default:
+            return Math.max(0, Math.min(duration, time));
+    }
+};
+
+// The keys between two cuts, with their values flattened one key after another
+type Segment = {
+    times: number[];
+    points: number[];
+    spline: CubicSpline | null;
+};
+
+/**
+ * A v3 track's whole curve: its keys, interpolation and loop mode. Evaluates every value the
+ * track writes at a time on its animation's clock. Two keys at the same time are a cut: the curve
+ * splits there, the first key ending one segment and the second starting the next.
+ */
+class TrackCurve {
+    /** The value names, in the order {@link evaluate} writes them. */
+    readonly names: string[];
+
+    /** How many numbers each value has per key, in the order of {@link names}. */
+    readonly sizes: number[];
+
+    readonly duration: number;
+
+    readonly loopMode: LoopMode;
+
+    private interpolation: Track['interpolation'];
+
+    private segments: Segment[] = [];
+
+    private dim: number;
+
+    private scratch: number[] = [];
+
+    constructor(track: Track) {
+        const { times, values } = track.keyframes;
+        this.duration = track.duration;
+        this.loopMode = track.loopMode;
+        this.interpolation = track.interpolation;
+        this.names = Object.keys(values);
+        this.sizes = this.names.map((name) => values[name].length / times.length);
+        this.dim = this.sizes.reduce((a, b) => a + b, 0);
+
+        // each key's numbers, every value's in turn
+        const keyPoints = (i: number) =>
+            this.names.flatMap((name, n) => values[name].slice(i * this.sizes[n], (i + 1) * this.sizes[n]));
+
+        let start = 0;
+        for (let i = 1; i <= times.length; i++) {
+            if (i === times.length || times[i] === times[i - 1]) {
+                const segTimes = times.slice(start, i);
+                const segPoints: number[] = [];
+                for (let k = start; k < i; k++) segPoints.push(...keyPoints(k));
+                this.segments.push({ times: segTimes, points: segPoints, spline: null });
+                start = i;
+            }
+        }
+
+        // a repeating track with no cut closes into a loop over its duration
+        const looping = this.loopMode === 'repeat' && this.segments.length === 1;
+        const smoothness = track.smoothness ?? 1;
+        for (const segment of this.segments) {
+            if (segment.times.length < 2) continue;
+            if (this.interpolation === 'spline') {
+                segment.spline = looping
+                    ? CubicSpline.fromPointsLooping(this.duration, segment.times, segment.points, smoothness)
+                    : CubicSpline.fromPoints(segment.times, segment.points, smoothness);
+            } else if (this.interpolation === 'linear' && looping) {
+                // the last key runs on to the first, a duration later
+                segment.times = [...segment.times, segment.times[0] + this.duration];
+                segment.points = [...segment.points, ...segment.points.slice(0, this.dim)];
+            }
+        }
+    }
+
+    /**
+     * Evaluates the track at a time on its animation's clock.
+     *
+     * @param clockTime - Seconds on the animation's clock.
+     * @param result - Receives each value's numbers, in the order of {@link names}.
+     * @returns The result.
+     */
+    evaluate(clockTime: number, result: number[]) {
+        const t = loopTime(clockTime, this.duration, this.loopMode);
+
+        // the segment holding t: the last one starting at or before it
+        let segment = this.segments[0];
+        for (let i = 1; i < this.segments.length && this.segments[i].times[0] <= t; i++) {
+            segment = this.segments[i];
+        }
+
+        const { times, points, spline } = segment;
+        const { dim } = this;
+        result.length = dim;
+        const last = times.length - 1;
+        const copyKey = (k: number) => {
+            for (let d = 0; d < dim; d++) result[d] = points[k * dim + d];
+        };
+
+        if (spline) {
+            // clamps at its ends itself, and a looping one runs on past the outer keys
+            spline.evaluate(t, this.scratch);
+            for (let d = 0; d < dim; d++) result[d] = this.scratch[d];
+        } else if (t <= times[0] || last === 0) {
+            copyKey(0);
+        } else if (t >= times[last]) {
+            copyKey(last);
+        } else {
+            let k = 0;
+            while (t >= times[k + 1]) k++;
+            if (this.interpolation === 'step') {
+                copyKey(k);
+            } else {
+                const f = (t - times[k]) / (times[k + 1] - times[k]);
+                for (let d = 0; d < dim; d++) {
+                    const a = points[k * dim + d];
+                    result[d] = a + (points[(k + 1) * dim + d] - a) * f;
+                }
+            }
+        }
+        return result;
+    }
+}
+
+export type { LoopMode };
+export { TrackCurve, loopTime };
