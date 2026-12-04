@@ -1,0 +1,310 @@
+// Scratch checks for the draft v3 schema (src/schemas/v3.ts) and the spec's example. Not part of
+// the build or the test suite: v3 isn't exported from dist yet. Run from the viewer root with
+//   ../monorepo/node_modules/.bin/tsx scratch/v3-check.ts
+// Prints one line per case; any line starting FAIL is a regression.
+
+import { readFileSync } from 'node:fs';
+import { validateV3 } from '../src/schemas/v3';
+
+const T = { duration: 10, loopMode: 'none', interpolation: 'linear' };
+const pose = { position: [0, 1, 0], lookAt: [0, 1, -1], fov: 60 };
+const track = { ...T, target: { camera: 0 }, interpolation: 'spline', smoothness: 1,
+    keyframes: { times: [0, 10], values: { position: [0, 1, 0, 1, 1, 0], lookAt: [0, 1, -1, 1, 1, -1], fov: [60, 60] } } };
+const pe = { sharpness: { enabled: false, amount: 0.04 }, bloom: { enabled: false, intensity: 0.1, blurLevel: 3 },
+    grading: { enabled: false, brightness: 1, contrast: 1, saturation: 1, tint: [1, 1, 1] },
+    vignette: { enabled: false, intensity: 0.62, inner: 0.3, outer: 0.75, curvature: 1 }, fringing: { enabled: false, intensity: 100 } };
+
+// nodes: 0 scene (top-level), 1 garden, 2 entrance; splats 0 summer, 1 winter (both on node 1); camera 0 on node 2
+const base = (): any => ({
+    version: 3,
+    baseUrl: '.',
+    assets: {
+        gsplat: [{ name: 'Summer', url: 'summer/lod-meta.json', format: 'streamed-sog' }, { url: 'winter/lod-meta.json', format: 'streamed-sog' }],
+        image: [{ url: 'skybox.webp' }],
+        audio: [{ url: 'ambience.mp3' }, { url: 'water.mp3' }],
+        mesh: [{ url: 'scene.glb' }],
+        voxel: [{ url: 'scene.voxel.json' }]
+    },
+    rendering: { tonemapping: 'linear', highPrecisionRendering: false, postEffects: pe },
+    background: { color: [0, 0, 0], skybox: { type: 'image', image: 0 } },
+    nodes: [
+        { name: 'Scene', transform: { rotation: [0, 45, 0] }, children: [1, 2] },
+        { name: 'Garden' },
+        { name: 'Entrance' }
+    ],
+    elements: {
+        splat: [{ node: 1, gsplat: 0, weight: 1 }, { node: 1, gsplat: 1, weight: 0 }],
+        camera: [{ node: 2, ...pose, constraints: { modes: ['orbit', 'walk'], mode: 'walk' } }],
+        sound: [{ audio: 0, gain: 0.4, loop: true, autoplay: true },
+            { node: 1, audio: 1, distance: 20, gain: 1, loop: true, autoplay: false }],
+        collision: [{ node: 1, voxel: 0 }],
+        volume: [{ node: 1, shape: 'box', size: [2, 5, 2] }, { node: 1, shape: 'sphere', radius: 3 }],
+        effect: [{ volume: 0, type: 'leaves', strength: 0.5, splats: [0] }, { volume: 0, type: 'grass' }],
+        trigger: [{ volume: 1, on: {
+            enter: [{ action: 'playSound', sound: 1 }, { action: 'set', target: { splat: 1 }, values: { weight: 1 }, duration: 0.5 }],
+            exit: [{ action: 'stopSound', sound: 1 }],
+            click: [{ action: 'selectAnnotation', annotation: 0 }]
+        } }],
+        annotation: [{ node: 0, position: [0, 1, -3], title: 'Doorway', text: '…', view: pose,
+            link: { scene: 'abc123' }, on: { select: [{ action: 'custom', name: 'open-booking' }] } }]
+    },
+    animations: [{ name: 'Tour', controllable: true, duration: 10, loopMode: 'repeat', tracks: [track],
+        markers: [{ time: 3, actions: [{ action: 'set', target: { splat: 1 }, values: { weight: 1 } }] }],
+        on: { end: [{ action: 'setCamera', camera: 0 }], interrupt: [] } }],
+    start: { camera: 0, animations: [0], timeline: 0 }
+});
+
+let failures = 0;
+const report = (ok: boolean, line: string) => {
+    if (!ok) failures++;
+    console.log(`${ok ? 'ok   ' : 'FAIL '} ${line}`);
+};
+const expectOk = (name: string, s: unknown, strict = false) => {
+    try {
+        validateV3(s, { strict });
+        report(true, name);
+    } catch (e) {
+        report(false, `${name}: ${(e as Error).message}`);
+    }
+};
+const expectErr = (name: string, s: unknown) => {
+    try {
+        validateV3(s);
+        report(false, `${name}: accepted`);
+    } catch (e) {
+        report(true, `${name}: ${(e as Error).message}`);
+    }
+};
+// accepted by shape validation, rejected by the strict check
+const expectStrictErr = (name: string, s: unknown) => {
+    try {
+        validateV3(s);
+    } catch (e) {
+        report(false, `strict: ${name}: rejected without strict: ${(e as Error).message}`);
+        return;
+    }
+    try {
+        validateV3(s, { strict: true });
+        report(false, `strict: ${name}: accepted`);
+    } catch (e) {
+        report(true, `strict: ${name}: ${(e as Error).message}`);
+    }
+};
+const mod = (f: (s: any) => void) => {
+    const s = base();
+    f(s);
+    return s;
+};
+const el = (s: any) => s.elements;
+const minimal = (nodes: unknown[]) => ({ version: 3, assets: {}, rendering: base().rendering, background: { color: [0, 0, 0] }, nodes });
+
+// --- structure ---
+expectOk('full example', base());
+expectOk('full example, strict', base(), true);
+expectOk('minimal: one node', minimal([{}]));
+expectOk('no nodes', minimal([]));
+expectErr('child out of range', mod((s) => { s.nodes[0].children.push(9); }));
+expectErr('node with two parents', mod((s) => { s.nodes[1].children = [2]; }));
+expectErr('cycle through the top node', mod((s) => { s.nodes[2].children = [0]; }));
+expectErr('node is its own child', mod((s) => { s.nodes[1].children = [1]; }));
+expectErr('cycle beside a top-level node', mod((s) => { s.nodes.push({ children: [4] }, { children: [3] }); }));
+expectOk('second top-level node', mod((s) => { s.nodes.push({ name: 'Extra', children: [4] }, {}); el(s).splat[0].node = 4; }));
+expectOk('stray root field ignored', mod((s) => { s.root = 9; }));
+expectOk('unknown element type ignored', mod((s) => { el(s).light = [{ node: 1 }]; }));
+expectErr('version 2', mod((s) => { s.version = 2; }));
+
+// --- names ---
+expectOk('element names (repeats allowed)', mod((s) => { el(s).splat[0].name = 'a'; el(s).splat[1].name = 'a'; el(s).camera[0].name = 'Entrance'; el(s).volume[0].name = 'tree'; }));
+expectErr('element name not a string', mod((s) => { el(s).sound[0].name = 3; }));
+expectErr('asset name not a string', mod((s) => { s.assets.image[0].name = 3; }));
+expectErr('node name not a string', mod((s) => { s.nodes[1].name = 3; }));
+
+// --- assets ---
+expectErr('gsplat asset without format', mod((s) => { delete s.assets.gsplat[0].format; }));
+expectOk('unknown gsplat format accepted', mod((s) => { s.assets.gsplat[0].format = 'nerf'; }));
+expectStrictErr('unknown gsplat format', mod((s) => { s.assets.gsplat[0].format = 'nerf'; }));
+expectErr('asset without url', mod((s) => { delete s.assets.audio[0].url; }));
+expectErr('image skybox out of range', mod((s) => { s.background.skybox.image = 1; }));
+
+// --- elements ---
+expectErr('splat node out of range', mod((s) => { el(s).splat[0].node = 5; }));
+expectErr('splat gsplat out of range', mod((s) => { el(s).splat[0].gsplat = 5; }));
+expectErr('fractional index', mod((s) => { el(s).splat[0].gsplat = 0.5; }));
+expectErr('splat with old asset key', mod((s) => { el(s).splat[0].asset = el(s).splat[0].gsplat; delete el(s).splat[0].gsplat; }));
+expectErr('splat weight > 1', mod((s) => { el(s).splat[0].weight = 2; }));
+expectErr('camera without node', mod((s) => { delete el(s).camera[0].node; }));
+expectErr('camera pose with old target key', mod((s) => { el(s).camera[0].target = [0, 0, 0]; delete el(s).camera[0].lookAt; }));
+expectErr('camera modes without mode', mod((s) => { delete el(s).camera[0].constraints.mode; }));
+expectErr('camera mode not among modes', mod((s) => { el(s).camera[0].constraints.mode = 'fly'; }));
+expectErr('camera mode unknown', mod((s) => { el(s).camera[0].constraints.mode = 'swim'; }));
+expectOk('camera mode without modes', mod((s) => { el(s).camera[0].constraints = { mode: 'fly' }; }));
+expectOk('camera without constraints', mod((s) => { delete el(s).camera[0].constraints; }));
+expectErr('empty modes', mod((s) => { el(s).camera[0].constraints.modes = []; }));
+expectErr('repeated mode', mod((s) => { el(s).camera[0].constraints.modes = ['walk', 'walk']; }));
+expectErr('orbit distance min 0', mod((s) => { el(s).camera[0].constraints.orbit = { distance: [0, 5] }; }));
+expectErr('orbit pitch min > max', mod((s) => { el(s).camera[0].constraints.orbit = { pitch: [10, 5] }; }));
+expectErr('spatial sound (distance) without node', mod((s) => { delete el(s).sound[1].node; }));
+expectOk('sound without distance is non-spatial', mod((s) => { delete el(s).sound[1].distance; }));
+expectOk('non-spatial sound with a node', mod((s) => { el(s).sound[0].node = 1; }));
+expectErr('sound audio out of range', mod((s) => { el(s).sound[0].audio = 2; }));
+expectErr('sound gain > 1', mod((s) => { el(s).sound[0].gain = 2; }));
+expectErr('sound without gain', mod((s) => { delete el(s).sound[0].gain; }));
+expectErr('two collisions', mod((s) => { el(s).collision.push({ node: 2, mesh: 0 }); }));
+expectErr('collision with both tables', mod((s) => { el(s).collision[0].mesh = 0; }));
+expectErr('collision voxel out of range', mod((s) => { el(s).collision[0].voxel = 3; }));
+expectErr('tilted collision', mod((s) => { s.nodes[0].transform.rotation = [10, 0, 0]; }));
+expectOk('tilted volume', mod((s) => { s.nodes[0].transform.rotation = [10, 0, 0]; el(s).collision = []; }));
+expectErr('box with zero size', mod((s) => { el(s).volume[0].size = [2, 0, 2]; }));
+expectErr('sphere without radius', mod((s) => { delete el(s).volume[1].radius; }));
+expectOk('unknown volume shape accepted', mod((s) => { el(s).volume.push({ node: 1, shape: 'cylinder', radius: 1, height: 2 }); }));
+expectStrictErr('unknown volume shape', mod((s) => { el(s).volume.push({ node: 1, shape: 'cylinder', radius: 1, height: 2 }); }));
+expectErr('effect volume out of range', mod((s) => { el(s).effect[0].volume = 4; }));
+expectErr('effect splat out of range', mod((s) => { el(s).effect[0].splats = [7]; }));
+expectErr('effect strength > 1', mod((s) => { el(s).effect[0].strength = 2; }));
+expectOk('unknown effect type accepted', mod((s) => { el(s).effect[1].type = 'smoke'; }));
+expectStrictErr('unknown effect type', mod((s) => { el(s).effect[1].type = 'smoke'; }));
+expectErr('trigger without on', mod((s) => { delete el(s).trigger[0].on; }));
+expectErr('trigger volume out of range', mod((s) => { el(s).trigger[0].volume = 2; }));
+expectErr('annotation node out of range', mod((s) => { el(s).annotation[0].node = 7; }));
+expectOk('annotation without view', mod((s) => { delete el(s).annotation[0].view; }));
+expectErr('annotation link as a URL string', mod((s) => { el(s).annotation[0].link = 'https://example.com'; }));
+expectErr('annotation link with empty scene', mod((s) => { el(s).annotation[0].link = { scene: '' }; }));
+
+// --- rendering and background ---
+expectOk('fog distance', mod((s) => { s.rendering.fog = { color: [1, 1, 1], distance: 40 }; }));
+expectErr('fog zero distance', mod((s) => { s.rendering.fog = { color: [1, 1, 1], distance: 0 }; }));
+expectErr('fog intensity (old shape)', mod((s) => { s.rendering.fog = { color: [1, 1, 1], intensity: 0.3 }; }));
+expectOk('dynamic skybox', mod((s) => { s.background.skybox = { type: 'dynamic', timeOfDay: 16.5, clouds: 'volumetric', cloudCoverage: 0.45, rotation: 10 }; }));
+expectErr('dynamic skybox timeOfDay 25', mod((s) => { s.background.skybox = { type: 'dynamic', timeOfDay: 25 }; }));
+expectErr('bad tonemapping', mod((s) => { s.rendering.tonemapping = 'agx'; }));
+
+// --- actions and events ---
+const setOn = (a: unknown) => mod((s) => { el(s).trigger[0].on.enter = [a]; });
+expectErr('playSound out of range', mod((s) => { el(s).trigger[0].on.enter[0].sound = 3; }));
+expectErr('set splat out of range', mod((s) => { el(s).trigger[0].on.enter[1].target = { splat: 4 }; }));
+expectErr('set weight > 1', mod((s) => { el(s).trigger[0].on.enter[1].values = { weight: 2 }; }));
+expectErr('set weight as array', mod((s) => { el(s).trigger[0].on.enter[1].values = { weight: [1] }; }));
+expectErr('set negative duration', mod((s) => { el(s).trigger[0].on.enter[1].duration = -1; }));
+expectErr('set with no values', mod((s) => { el(s).trigger[0].on.enter[1].values = {}; }));
+expectErr('set without target', mod((s) => { delete el(s).trigger[0].on.enter[1].target; }));
+expectOk('set sound gain (fade)', setOn({ action: 'set', target: { sound: 0 }, values: { gain: 0 }, duration: 2 }));
+expectErr('set sound out of range', setOn({ action: 'set', target: { sound: 5 }, values: { gain: 0 } }));
+expectOk('set effect strength', setOn({ action: 'set', target: { effect: 1 }, values: { strength: 0.2 } }));
+expectOk('set camera position (array) and fade', setOn({ action: 'set', target: { camera: 0 }, values: { position: [1, 2, 3], fade: 1 } }));
+expectErr('set camera position with 2 numbers', setOn({ action: 'set', target: { camera: 0 }, values: { position: [1, 2] } }));
+expectOk('set setting timeOfDay', setOn({ action: 'set', target: { setting: 'background.skybox' }, values: { timeOfDay: 20 } }));
+expectOk('set splat time', setOn({ action: 'set', target: { splat: 0 }, values: { time: 2.5 } }));
+expectStrictErr('set with unknown value', setOn({ action: 'set', target: { sound: 0 }, values: { pitch: 2 } }));
+expectOk('setWeight is not v3 (ignored)', setOn({ action: 'setWeight', splat: 99, weight: 5 }));
+expectErr('selectAnnotation out of range', mod((s) => { el(s).trigger[0].on.click[0].annotation = 3; }));
+expectOk('openScene', setOn({ action: 'openScene', scene: 'abc123' }));
+expectErr('openScene without scene', setOn({ action: 'openScene' }));
+expectOk('openLink is not v3 (ignored)', setOn({ action: 'openLink', url: 'https://x' }));
+expectErr('playAnimation out of range', setOn({ action: 'playAnimation', animation: 2 }));
+expectErr('marker set target out of range', mod((s) => { s.animations[0].markers[0].actions[0].target = { splat: 9 }; }));
+expectErr('marker past the end', mod((s) => { s.animations[0].markers[0].time = 11; }));
+expectErr('on.end setCamera out of range', mod((s) => { s.animations[0].on.end[0].camera = 1; }));
+expectErr('custom without name', mod((s) => { el(s).annotation[0].on.select[0] = { action: 'custom' }; }));
+expectOk('unknown action and event ignored', mod((s) => { el(s).trigger[0].on.enter.push({ action: 'shake', strength: 3 }); el(s).trigger[0].on.gaze = [{ action: 'whatever' }]; }));
+expectStrictErr('unknown action', mod((s) => { el(s).trigger[0].on.enter.push({ action: 'shake' }); }));
+expectStrictErr('unknown event', mod((s) => { el(s).trigger[0].on.gaze = []; }));
+expectStrictErr('unknown action in a marker', mod((s) => { s.animations[0].markers[0].actions.push({ action: 'shake' }); }));
+expectErr('action without a name', mod((s) => { el(s).trigger[0].on.enter.push({ sound: 0 }); }));
+expectOk('buttons are not part of v3 (ignored)', mod((s) => { s.buttons = [{ label: 'x' }]; }));
+
+// --- tracks (all times in seconds) ---
+const withTimes = (kfTimes: number[]) => mod((s) => {
+    const n = kfTimes.length;
+    const d = Math.max(...kfTimes, 1);
+    s.animations[0].duration = d;
+    s.animations[0].tracks[0] = { ...track, duration: d, keyframes: { times: kfTimes, values: { position: new Array(n * 3).fill(0), lookAt: new Array(n * 3).fill(0), fov: new Array(n).fill(60) } } };
+});
+expectOk('cut', withTimes([0, 5, 10, 10, 15, 20]));
+expectErr('decreasing times', withTimes([0, 10, 5]));
+expectErr('three keys at one time', withTimes([0, 10, 10, 10, 20]));
+expectErr('cut at last key', withTimes([0, 10, 10]));
+const withTracks = (tracks: unknown[]) => mod((s) => { s.animations[0].tracks = [track, ...tracks]; });
+const fade = { ...T, target: { camera: 0 }, keyframes: { times: [4.5, 5, 5.5], values: { fade: [0, 1, 0] } } };
+expectOk('camera + fade + weight + time + gain + strength + setting tracks', withTracks([fade,
+    { ...T, target: { splat: 1 }, keyframes: { times: [0, 10], values: { weight: [0, 1] } } },
+    { ...T, target: { splat: 0 }, loopMode: 'repeat', duration: 6, keyframes: { times: [0, 6], values: { time: [0, 6] } } },
+    { ...T, target: { sound: 1 }, keyframes: { times: [0, 10], values: { gain: [0, 1] } } },
+    { ...T, target: { effect: 0 }, duration: 2, loopMode: 'repeat', interpolation: 'step', keyframes: { times: [0, 1], values: { strength: [0, 1] } } },
+    { ...T, target: { setting: 'background.skybox' }, keyframes: { times: [0, 10], values: { timeOfDay: [17, 20] } } },
+    { ...T, target: { setting: 'rendering.fog' }, keyframes: { times: [0, 10], values: { distance: [40, 10] } } }]), true);
+expectOk('reserved node target accepted', withTracks([{ ...T, target: { node: 1 }, keyframes: { times: [0], values: { 'transform.position': [0, 0, 0] } } }]));
+expectStrictErr('reserved node target', withTracks([{ ...T, target: { node: 1 }, keyframes: { times: [0], values: { 'transform.position': [0, 0, 0] } } }]));
+expectOk('unknown target kind accepted', withTracks([{ ...fade, target: { light: 0 } }]));
+expectStrictErr('unknown target kind', withTracks([{ ...fade, target: { light: 0 } }]));
+expectStrictErr('unknown value on a known target', withTracks([{ ...T, target: { splat: 0 }, keyframes: { times: [0], values: { opacity: [1] } } }]));
+expectStrictErr('unknown setting', withTracks([{ ...T, target: { setting: 'rendering.bloom' }, keyframes: { times: [0], values: { intensity: [1] } } }]));
+expectErr('target with two kinds', withTracks([{ ...fade, target: { camera: 0, splat: 0 } }]));
+expectErr('camera target out of range', withTracks([{ ...fade, target: { camera: 2 } }]));
+expectErr('effect target out of range', withTracks([{ ...T, target: { effect: 5 }, keyframes: { times: [0], values: { strength: [1] } } }]));
+expectErr('sound track out of range', withTracks([{ ...T, target: { sound: 7 }, keyframes: { times: [0], values: { gain: [1] } } }]));
+expectErr('two camera poses in one animation', mod((s) => { el(s).camera.push({ node: 2, ...pose }); s.animations[0].tracks.push({ ...track, target: { camera: 1 } }); }));
+expectErr('weight with 3 values per key', withTracks([{ ...T, target: { splat: 0 }, keyframes: { times: [0], values: { weight: [0, 1, 0] } } }]));
+expectErr('weight key > 1', withTracks([{ ...T, target: { splat: 0 }, keyframes: { times: [0], values: { weight: [1.5] } } }]));
+expectErr('skybox setting value with 2 per key', withTracks([{ ...T, target: { setting: 'background.skybox' }, keyframes: { times: [0], values: { timeOfDay: [1, 2] } } }]));
+expectErr('position without lookAt', withTracks([{ ...track, target: { camera: 0 }, keyframes: { times: [0], values: { position: [0, 0, 0] } } }]));
+const bare = (k: string) => {
+    const t: any = { ...fade };
+    delete t[k];
+    return t;
+};
+expectErr('track without duration', withTracks([bare('duration')]));
+expectErr('track without loopMode', withTracks([bare('loopMode')]));
+expectErr('track without interpolation', withTracks([bare('interpolation')]));
+expectErr('track zero duration', withTracks([{ ...fade, duration: 0 }]));
+expectErr('track bad loopMode', withTracks([{ ...fade, loopMode: 'bounce' }]));
+expectErr('bad interpolation', withTracks([{ ...fade, interpolation: 'cubic' }]));
+expectErr('key past the track duration', withTracks([{ ...fade, duration: 5 }]));
+expectErr('negative key time', withTracks([{ ...fade, keyframes: { times: [-1, 0], values: { fade: [0, 1] } } }]));
+
+// --- animations ---
+const anim = (a: unknown) => mod((s) => { s.animations[0] = a; });
+const loop20 = { ...T, target: { splat: 0 }, duration: 20, loopMode: 'repeat', keyframes: { times: [0, 20], values: { weight: [0, 1] } } };
+const short5 = { ...T, target: { splat: 1 }, duration: 5, keyframes: { times: [0, 5], values: { weight: [0, 1] } } };
+const A = { name: 'A', controllable: true };
+expectOk('animation with explicit timing', anim({ ...A, duration: 20, loopMode: 'repeat', tracks: [short5, loop20], markers: [{ time: 15, actions: [] }] }));
+expectErr('animation without duration', anim({ ...A, loopMode: 'repeat', tracks: [loop20] }));
+expectErr('animation without loopMode', anim({ ...A, duration: 20, tracks: [loop20] }));
+expectErr('animation zero duration', anim({ ...A, duration: 0, loopMode: 'none', tracks: [] }));
+expectErr('animation bad loopMode', anim({ ...A, duration: 20, loopMode: 'bounce', tracks: [loop20] }));
+expectErr('marker past the animation duration', anim({ ...A, duration: 5, loopMode: 'none', tracks: [short5], markers: [{ time: 6, actions: [] }] }));
+expectOk('animation clock longer than its tracks', anim({ ...A, duration: 30, loopMode: 'pingpong', tracks: [loop20], markers: [{ time: 25, actions: [] }] }));
+expectOk('markers-only animation', anim({ ...A, duration: 3, loopMode: 'none', tracks: [], markers: [{ time: 1, actions: [{ action: 'custom', name: 'x' }] }] }));
+expectErr('two tracks write the same value', anim({ ...A, duration: 20, loopMode: 'none', tracks: [loop20, { ...loop20, duration: 10, keyframes: { times: [0], values: { weight: [1] } } }] }));
+expectOk('pose and fade tracks on one camera', withTracks([fade]));
+expectErr('animation without controllable', anim({ name: 'A', duration: 20, loopMode: 'none', tracks: [loop20] }));
+expectErr('controllable animation without name', anim({ controllable: true, duration: 20, loopMode: 'none', tracks: [loop20] }));
+expectOk('background animation without name', mod((s) => { s.animations[0] = { controllable: false, duration: 20, loopMode: 'repeat', tracks: [loop20] }; delete s.start.timeline; }));
+
+// --- start ---
+expectErr('start.camera out of range', mod((s) => { s.start.camera = 1; }));
+expectErr('splats without start.camera', mod((s) => { delete s.start.camera; }));
+expectOk('no splats, no start', mod((s) => { el(s).splat = []; el(s).effect.forEach((e: any) => delete e.splats); s.animations = []; delete s.start; el(s).trigger[0].on.enter = []; }));
+expectErr('start.animations out of range', mod((s) => { s.start.animations = [0, 1]; }));
+expectErr('start.animations repeats', mod((s) => { s.start.animations = [0, 0]; }));
+expectOk('two animations start together', mod((s) => { s.animations.push({ name: 'Walk', controllable: true, duration: 6, loopMode: 'repeat', tracks: [{ ...T, target: { splat: 0 }, duration: 6, loopMode: 'repeat', keyframes: { times: [0, 6], values: { time: [0, 6] } } }] }); s.start.animations = [1, 0]; }));
+expectErr('start.timeline out of range', mod((s) => { s.start.timeline = 1; }));
+expectErr('start.timeline not controllable', mod((s) => { s.animations[0].controllable = false; }));
+expectOk('timeline on an animation not started', mod((s) => { s.start.animations = []; }));
+expectOk('no timeline', mod((s) => { delete s.start.timeline; }));
+expectOk('old start.animation and start.mode are ignored', mod((s) => { s.start = { camera: 0, animation: 0, mode: 'fly' }; }));
+
+// --- the spec's example ---
+const md = readFileSync(new URL('../docs/experience-settings-v3.md', import.meta.url), 'utf8');
+const open = md.indexOf('```jsonc', md.indexOf('## 2. Format')) + 8;
+const block = md.slice(open, md.indexOf('```', open));
+// six camera keys: fill the elided arrays, then strip comments and trailing commas
+const src = block
+    .replace(/"position": \[ \/\* … \*\/ \]/, `"position": ${JSON.stringify(new Array(18).fill(0))}`)
+    .replace(/"lookAt": \[ \/\* … \*\/ \]/, `"lookAt": ${JSON.stringify(new Array(18).fill(0))}`)
+    .replace(/"fov": \[ \/\* … \*\/ \]/, `"fov": ${JSON.stringify(new Array(6).fill(60))}`)
+    .replace(/(^|\s)\/\/.*$/gm, '$1')
+    .replace(/,(\s*[}\]])/g, '$1');
+expectOk('spec example, strict', JSON.parse(src), true);
+
+console.log(failures ? `\n${failures} FAILED` : '\nall passed');
+process.exitCode = failures ? 1 : 0;

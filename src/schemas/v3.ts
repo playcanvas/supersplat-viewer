@@ -1,0 +1,1363 @@
+import {
+    assertObject,
+    assertNumber,
+    assertString,
+    assertBoolean,
+    assertEnum,
+    assertArray,
+    assertNumberArray,
+    assertTuple3
+} from './validate-utils';
+
+// Draft of the v3 settings format described in docs/experience-settings-v3.md. Not wired into
+// importSettings or validateSettings yet.
+//
+// Everything is referenced by its index in its array, as in glTF; names are optional (`Named`).
+// Nodes give spatial layout and grouping. Elements (splat, camera, sound, collision, volume, effect,
+// trigger, annotation) are grouped by type under `elements`, as assets are, each entry naming the
+// node (or volume) that places it. A reference's key names its table: `sound: 1` is
+// `elements.sound[1]`, `gsplat: 0` is `assets.gsplat[0]`. Assets are the shared data elements use.
+
+type Vec3 = [number, number, number];
+
+/**
+ * Assets, nodes, elements and animations may have a `name`, for display and for hosts addressing
+ * them by name. Names need not be unique; a host lookup by name must match exactly one entry.
+ */
+type Named = {
+    name?: string;
+};
+
+/**
+ * A node's transform relative to its parent. Every field is optional. Rotation is Euler angles
+ * in degrees, in the engine's order. Scale is uniform: non-uniform scale distorts gaussians and
+ * breaks sphere collision queries.
+ */
+type Transform = {
+    position?: Vec3;
+    rotation?: Vec3;
+    scale?: number;
+};
+
+/** A camera position, look-at point and vertical field of view in degrees, in its node's local space. */
+type CameraPose = {
+    position: Vec3;
+    lookAt: Vec3;
+    fov: number;
+};
+
+// --- assets ---
+
+/** An asset file. `url` is absolute, a `data:` URI, or relative to the settings' `baseUrl`. */
+type Asset = Named & {
+    url: string;
+};
+
+/** A gaussian splat format. The viewer never infers it from the url. */
+type GsplatFormat = 'sog' | 'streamed-sog' | 'ply' | 'spz' | 'lcc2' | 'gsaf';
+
+/** A gaussian splat asset, naming its format. Unknown formats are not loaded, so new ones are additive. */
+type GsplatAsset = Asset & {
+    format: GsplatFormat;
+};
+
+/**
+ * Assets grouped by what the data is, not what it is used for, so one asset can serve several
+ * elements. An asset is referenced by its index in its table. Assets nothing references are
+ * not loaded.
+ */
+type Assets = {
+    /** Gaussian splats. A streamed SOG's `url` names its `lod-meta.json`. */
+    gsplat?: GsplatAsset[];
+    /** Images. An equirectangular image serves as the skybox. */
+    image?: Asset[];
+    audio?: Asset[];
+    /** Meshes (`.glb`). */
+    mesh?: Asset[];
+    /** Voxel grids. `url` names the `.voxel.json`; the `.bin` sits beside it with the same stem. */
+    voxel?: Asset[];
+};
+
+// --- scene hierarchy ---
+
+/**
+ * A node: spatial layout and grouping only. `children` are indices into `nodes`. Elements name
+ * the node that places them.
+ */
+type SceneNode = Named & {
+    transform?: Transform;
+    children?: number[];
+};
+
+// --- animation targets ---
+
+/**
+ * What a track animates or a `set` action changes: a camera, a splat, a sound, an effect, or a
+ * scene-wide setting named by its path in the document (for example `background.skybox` or
+ * `rendering.fog`). `node` is reserved for node transforms. Each is an index into the array its
+ * key names.
+ */
+type TrackTarget =
+    | { camera: number }
+    | { splat: number }
+    | { sound: number }
+    | { effect: number }
+    | { node: number }
+    | { setting: string };
+
+// --- events and actions ---
+
+/**
+ * Something the viewer does when an event fires. Each target is an index into the array named by
+ * its key. Unknown actions are ignored, so new ones are additive.
+ */
+type Action =
+    | { action: 'playAnimation'; animation: number }
+    | { action: 'stopAnimation'; animation: number }
+    | { action: 'playSound'; sound: number }
+    | { action: 'stopSound'; sound: number }
+    /**
+     * Sets values on a target, as a track would, moving to them over `duration` seconds (default
+     * 0). A single-number value is a number, a multi-number value an array:
+     * `{ action: 'set', target: { splat: 1 }, values: { weight: 1 }, duration: 0.5 }`.
+     */
+    | { action: 'set'; target: TrackTarget; values: Record<string, number | number[]>; duration?: number }
+    /** Makes a camera the current one: the viewer moves to its pose and takes its constraints. */
+    | { action: 'setCamera'; camera: number }
+    | { action: 'selectAnnotation'; annotation: number }
+    /**
+     * Opens another scene, named by an id the host resolves to a URL (the `sceneUrl` option).
+     * Without a resolver it does nothing but notify the host.
+     */
+    | { action: 'openScene'; scene: string }
+    /** Does nothing in the viewer except notify the host, which can wire `name` to anything. */
+    | { action: 'custom'; name: string };
+
+/**
+ * A source's events: event name to the actions it runs, in order. Each source defines its event
+ * names; unknown names are ignored.
+ */
+type Events<E extends string> = Partial<Record<E, Action[]>>;
+
+// --- elements ---
+
+/**
+ * A gaussian splat placed at `node`: `gsplat` indexes `assets.gsplat`. `weight` (0..1, default 1)
+ * expresses switching, layering and blending.
+ */
+type Splat = Named & {
+    node: number;
+    gsplat: number;
+    weight?: number;
+};
+
+/** A camera mode the user can choose. Animation playback is not a user mode. */
+type CameraMode = 'orbit' | 'fly' | 'walk';
+
+/** A `[min, max]` range. */
+type Range = [number, number];
+
+/** Limits on orbit mode. Absent fields are unrestricted. */
+type OrbitConstraints = {
+    /** The camera's elevation above the world horizon, in degrees. */
+    pitch?: Range;
+    /** Degrees either side of this camera's view direction. */
+    yaw?: Range;
+    /** Distance from the focus point, in the camera node's units. `min` is greater than 0. */
+    distance?: Range;
+    /** Whether the user can move the focus point. Default true. */
+    pan?: boolean;
+};
+
+/**
+ * What the user may do from a camera. They apply whenever this camera becomes the current one
+ * (`start.camera` or `setCamera`); annotation views and animations keep the current constraints.
+ * Fly and walk limits are a follow-on and will sit beside `orbit`.
+ */
+type CameraConstraints = {
+    /** Camera modes offered to the user. Default: all. */
+    modes?: CameraMode[];
+    /**
+     * The mode the viewer switches to when this camera becomes current; one of `modes`. Required
+     * when `modes` is set. Absent with no `modes`: the active mode is kept.
+     */
+    mode?: CameraMode;
+    orbit?: OrbitConstraints;
+};
+
+/** A camera placed at `node`, with its pose in the node's local space. */
+type Camera = Named &
+    CameraPose & {
+        node: number;
+        constraints?: CameraConstraints;
+    };
+
+/**
+ * A sound: `audio` indexes `assets.audio`. A sound with a `distance` is spatial: it sits at its
+ * `node` (then required) and is heard up to `distance` away, in the node's units; the viewer picks
+ * the falloff. Without a `distance` it is non-spatial. `gain` is its loudness, 0..1, and
+ * animatable. `autoplay` starts at the first user gesture.
+ */
+type Sound = Named & {
+    node?: number;
+    audio: number;
+    gain: number;
+    loop: boolean;
+    autoplay: boolean;
+    distance?: number;
+};
+
+/**
+ * Collision for walk mode and navigation, from a mesh or voxel asset, naming the table it indexes.
+ * At most one per document for now, and its node's world transform may only rotate about the
+ * vertical axis.
+ */
+type Collision = Named & { node: number } & ({ mesh: number } | { voxel: number });
+
+/** A region in its node's local space, used by effects and triggers. It may rotate freely. */
+type Volume = Named & { node: number } & ({ shape: 'box'; size: Vec3 } | { shape: 'sphere'; radius: number });
+
+/**
+ * A built-in effect animating the gaussians whose centres are inside `volume`. Unknown types are
+ * ignored, so new effects are additive. Per-type parameters are defined after the effects
+ * performance spike; unknown fields are ignored, so adding them is backward compatible.
+ */
+type Effect = Named & {
+    volume: number;
+    type: 'leaves' | 'grass' | 'water' | 'flag';
+    /** 0..1, default 1. Animatable. */
+    strength?: number;
+    /** Splats (indices into `elements.splat`) it applies to. Absent: every splat it overlaps. */
+    splats?: number[];
+};
+
+/**
+ * Runs actions when the viewer camera enters or leaves `volume`, or when the user clicks and the
+ * pick hit lands inside it.
+ */
+type Trigger = Named & {
+    volume: number;
+    on: Events<'enter' | 'exit' | 'click'>;
+};
+
+/**
+ * A point of interest, with an optional view used to frame it, in the local space of `node`.
+ * Selecting it moves the camera to `view`, if it has one, and runs `on.select`.
+ */
+type Annotation = Named & {
+    node: number;
+    position: Vec3;
+    title: string;
+    text: string;
+    view?: CameraPose;
+    /**
+     * A link to another scene, shown in the annotation's panel for the user to follow. `scene` is
+     * an id the host resolves to a URL; without a resolver the link is hidden. The format holds no
+     * URLs, so links can't point outside what the host allows.
+     */
+    link?: { scene: string };
+    on?: Events<'select' | 'deselect'>;
+};
+
+// --- animation ---
+
+/**
+ * Keyframed values on one target. Value names are relative to the target (`position`, `lookAt`,
+ * `fov`, `fade` on a camera; `weight` and `time` on a splat; `gain` on a sound; `strength` on an effect;
+ * `timeOfDay` on `background.skybox`); the viewer ignores targets and values it doesn't know. All
+ * times are in seconds, as in glTF. Keyframe times are non-decreasing and within `duration`; two
+ * keys at the same time are a cut, an instant jump. A track is self-contained: its `duration`,
+ * `loopMode` and `interpolation` define its whole curve, so it means the same in any animation.
+ * It maps its animation's clock time onto its own time: `none` holds the last value after
+ * `duration`, `repeat` wraps every `duration` (closing the curve into a loop), `pingpong` bounces.
+ */
+type Track = {
+    target: TrackTarget;
+    /** Seconds. */
+    duration: number;
+    loopMode: 'none' | 'repeat' | 'pingpong';
+    interpolation: 'step' | 'linear' | 'spline';
+    /** Spline only. Default 1. */
+    smoothness?: number;
+    keyframes: {
+        times: number[];
+        values: Record<string, number[]>;
+    };
+};
+
+/** Actions fired when an animation's clock passes `time` (seconds). */
+type Marker = {
+    time: number;
+    actions: Action[];
+};
+
+/**
+ * Tracks played together on one clock. `duration` (seconds) and `loopMode` drive that clock; each
+ * track maps clock time onto its own curve. No two tracks write the same value on the same target.
+ * `end` fires when a non-looping animation finishes; `interrupt` when the user takes the camera
+ * from it.
+ */
+type Animation = Named & {
+    /**
+     * Whether the user controls it from the timeline: controllable animations are listed in the
+     * timeline's dropdown by `name` (then required); others run in the background, controlled only
+     * through events and the API.
+     */
+    controllable: boolean;
+    duration: number;
+    loopMode: 'none' | 'repeat' | 'pingpong';
+    tracks: Track[];
+    markers?: Marker[];
+    on?: Events<'end' | 'interrupt'>;
+};
+
+// --- presentation ---
+
+/** Post-processing applied to the rendered image. Each effect is independently toggled. */
+type PostEffects = {
+    sharpness: {
+        enabled: boolean;
+        amount: number;
+    };
+    bloom: {
+        enabled: boolean;
+        intensity: number;
+        blurLevel: number;
+    };
+    grading: {
+        enabled: boolean;
+        brightness: number;
+        contrast: number;
+        saturation: number;
+        tint: Vec3;
+    };
+    vignette: {
+        enabled: boolean;
+        intensity: number;
+        inner: number;
+        outer: number;
+        curvature: number;
+    };
+    fringing: {
+        enabled: boolean;
+        intensity: number;
+    };
+};
+
+/**
+ * Fog. The viewer builds a simple exponential fog from these. It depends only on `distance`, so
+ * adding or moving splats never changes it.
+ */
+type Fog = {
+    /** sRGB. */
+    color: Vec3;
+    /** World units at which the fog is nearly opaque (95%). Animatable. */
+    distance: number;
+};
+
+/** How the scene is presented. */
+type Rendering = {
+    tonemapping: 'none' | 'linear' | 'filmic' | 'hejl' | 'aces' | 'aces2' | 'neutral';
+    highPrecisionRendering: boolean;
+    postEffects: PostEffects;
+    /** Absent means no fog. */
+    fog?: Fog;
+};
+
+/** Controls shared by both skybox types. */
+type SkyboxControls = {
+    /** Degrees about the vertical axis, relative to the world. Default 0. */
+    rotation?: number;
+    /** Default 1. */
+    brightness?: number;
+    /** Default 1. */
+    contrast?: number;
+};
+
+/** A skybox from an equirectangular image asset. */
+type ImageSkybox = SkyboxControls & {
+    type: 'image';
+    /** An index into `assets.image`. */
+    image: number;
+};
+
+/** The engine's dynamic sky: an atmosphere lit by the sun, with stars, the moon and clouds. */
+type DynamicSkybox = SkyboxControls & {
+    type: 'dynamic';
+    /** Hours, 0 to 24, mapped onto the sun's position. Default 12. */
+    timeOfDay?: number;
+    /** Default 'none'. */
+    clouds?: 'none' | 'flat' | 'volumetric';
+    /** 0 (clear) to 1 (overcast). Default 0.45. */
+    cloudCoverage?: number;
+};
+
+type Skybox = ImageSkybox | DynamicSkybox;
+
+/**
+ * What the viewer starts on. The runtime carries out each of `animations` as a `playAnimation`
+ * action when the scene starts.
+ */
+type Start = {
+    /**
+     * An index into `elements.camera`: the home view, its constraints and mode, and the reset
+     * target. Required when the scene has a splat, so the opening view never depends on bounds.
+     */
+    camera?: number;
+    /** Indices into `animations`, started together on load; order doesn't matter. */
+    animations?: number[];
+    /** The controllable animation the timeline shows first. Absent: the timeline starts hidden. */
+    timeline?: number;
+};
+
+/**
+ * What is in the scene, grouped by type, each entry naming the node that places it. Unknown types
+ * are ignored, so new element types are additive.
+ */
+type Elements = {
+    splat?: Splat[];
+    camera?: Camera[];
+    sound?: Sound[];
+    /** At most one for now. */
+    collision?: Collision[];
+    volume?: Volume[];
+    effect?: Effect[];
+    trigger?: Trigger[];
+    annotation?: Annotation[];
+};
+
+/** A published experience, v3: what is in the scene and how it is presented. */
+type ExperienceSettingsV3 = {
+    version: 3;
+    baseUrl?: string;
+    assets: Assets;
+    rendering: Rendering;
+    background: {
+        color: Vec3;
+        skybox?: Skybox;
+    };
+    /** The scene hierarchy. Nodes no other node lists as a child are top-level. */
+    nodes: SceneNode[];
+    elements?: Elements;
+    animations?: Animation[];
+    start?: Start;
+};
+
+const TONEMAPPING = ['none', 'linear', 'filmic', 'hejl', 'aces', 'aces2', 'neutral'] as const;
+const LOOP_MODES = ['none', 'repeat', 'pingpong'] as const;
+const INTERPOLATIONS = ['step', 'linear', 'spline'] as const;
+const CAMERA_MODES = ['orbit', 'fly', 'walk'] as const;
+const SKYBOX_TYPES = ['image', 'dynamic'] as const;
+const CLOUD_TYPES = ['none', 'flat', 'volumetric'] as const;
+const ASSET_TYPES = ['gsplat', 'image', 'audio', 'mesh', 'voxel'] as const;
+const TARGET_KINDS = ['camera', 'splat', 'sound', 'effect', 'node', 'setting'] as const;
+
+// Values the viewer animates or sets per target kind, with the numbers per key
+const TARGET_VALUES: Record<string, Map<string, number>> = {
+    camera: new Map([
+        ['position', 3],
+        ['lookAt', 3],
+        ['fov', 1],
+        ['fade', 1]
+    ]),
+    splat: new Map([
+        ['weight', 1],
+        ['time', 1]
+    ]),
+    sound: new Map([['gain', 1]]),
+    effect: new Map([['strength', 1]])
+};
+// Values the viewer animates or sets on each scene-wide setting, one number per key
+const SETTING_VALUES: Record<string, Map<string, number>> = {
+    'background.skybox': new Map([
+        ['timeOfDay', 1],
+        ['cloudCoverage', 1],
+        ['rotation', 1],
+        ['brightness', 1],
+        ['contrast', 1]
+    ]),
+    'rendering.fog': new Map([['distance', 1]])
+};
+// Known values that run from 0 to 1
+const UNIT_VALUES = new Set(['fade', 'weight', 'gain', 'strength', 'cloudCoverage']);
+
+// What this viewer supports, for the strict check. Shape validation accepts unknown names so new
+// features are additive; publishing checks against these so an older viewer can't silently drop one
+const ELEMENT_TYPES = ['splat', 'camera', 'sound', 'collision', 'volume', 'effect', 'trigger', 'annotation'];
+const EFFECT_TYPES = ['leaves', 'grass', 'water', 'flag'];
+const VOLUME_SHAPES = ['box', 'sphere'];
+const GSPLAT_FORMATS = ['sog', 'streamed-sog', 'ply', 'spz', 'lcc2', 'gsaf'];
+const ACTIONS = [
+    'playAnimation',
+    'stopAnimation',
+    'playSound',
+    'stopSound',
+    'set',
+    'setCamera',
+    'selectAnnotation',
+    'openScene',
+    'custom'
+];
+const SUPPORTED_TARGET_KINDS = ['camera', 'splat', 'sound', 'effect', 'setting'];
+const TRIGGER_EVENTS = ['enter', 'exit', 'click'];
+const ANNOTATION_EVENTS = ['select', 'deselect'];
+const ANIMATION_EVENTS = ['end', 'interrupt'];
+const CAMERA_POSE_VALUES = ['position', 'lookAt', 'fov'];
+
+type AssetType = (typeof ASSET_TYPES)[number];
+
+// --- shape helpers ---
+
+// An index into an array: a whole number, 0 or more. Range checks happen with the references.
+const assertIndex = (value: unknown, path: string): number => {
+    const n = assertNumber(value, path);
+    if (!Number.isInteger(n) || n < 0) {
+        throw new Error(`${path} must be an index (a whole number, 0 or more)`);
+    }
+    return n;
+};
+
+const assertPositive = (value: unknown, path: string): number => {
+    const n = assertNumber(value, path);
+    if (n <= 0) {
+        throw new Error(`${path} must be greater than 0`);
+    }
+    return n;
+};
+
+const assertUnit = (value: unknown, path: string): number => {
+    const n = assertNumber(value, path);
+    if (n < 0 || n > 1) {
+        throw new Error(`${path} must be between 0 and 1`);
+    }
+    return n;
+};
+
+// A scene id: a non-empty string the host resolves to a URL
+const assertSceneId = (value: unknown, path: string): string => {
+    const id = assertString(value, path);
+    if (id.length === 0) {
+        throw new Error(`${path} must not be empty`);
+    }
+    return id;
+};
+
+const validateName = (obj: Record<string, unknown>, path: string) => {
+    if (obj.name !== undefined) assertString(obj.name, `${path}.name`);
+};
+
+const validateList = (data: unknown, path: string, validate: (item: unknown, path: string) => unknown) => {
+    if (data === undefined) return;
+    const list = assertArray(data, path);
+    list.forEach((item: unknown, i: number) => validate(item, `${path}[${i}]`));
+};
+
+// --- shape validation ---
+
+const validateTransform = (data: unknown, path: string): Transform => {
+    const obj = assertObject(data, path);
+    if (obj.position !== undefined) assertTuple3(obj.position, `${path}.position`);
+    if (obj.rotation !== undefined) assertTuple3(obj.rotation, `${path}.rotation`);
+    if (obj.scale !== undefined) assertPositive(obj.scale, `${path}.scale`);
+    return data as Transform;
+};
+
+const validateCameraPose = (data: unknown, path: string): CameraPose => {
+    const obj = assertObject(data, path);
+    assertTuple3(obj.position, `${path}.position`);
+    assertTuple3(obj.lookAt, `${path}.lookAt`);
+    assertNumber(obj.fov, `${path}.fov`);
+    return data as CameraPose;
+};
+
+// A target names one known kind. A target with none of them is a kind the viewer doesn't know:
+// accepted, and the track or action ignored, so new kinds are additive
+const validateTrackTarget = (data: unknown, path: string): TrackTarget => {
+    const obj = assertObject(data, path);
+    const kinds = TARGET_KINDS.filter((k) => obj[k] !== undefined);
+    if (kinds.length > 1) {
+        throw new Error(`${path} must have only one of ${TARGET_KINDS.join(', ')}`);
+    }
+    if (kinds[0] === 'setting') assertString(obj.setting, `${path}.setting`);
+    else if (kinds.length === 1) assertIndex(obj[kinds[0]], `${path}.${kinds[0]}`);
+    return data as TrackTarget;
+};
+
+// The known values for a target's kind, if any
+const knownValues = (target: TrackTarget) =>
+    'setting' in target ? SETTING_VALUES[target.setting] : TARGET_VALUES[Object.keys(target)[0]];
+
+// Values that run from 0 to 1 stay in range
+const checkUnitValue = (name: string, numbers: number[], path: string) => {
+    if (UNIT_VALUES.has(name) && numbers.some((n) => n < 0 || n > 1)) {
+        throw new Error(`${path} must be between 0 and 1`);
+    }
+};
+
+const validateRange = (data: unknown, path: string): Range => {
+    const arr = assertNumberArray(data, path);
+    if (arr.length !== 2) {
+        throw new Error(`${path} must have exactly 2 elements`);
+    }
+    if (arr[0] > arr[1]) {
+        throw new Error(`${path} must be [min, max] with min <= max`);
+    }
+    return arr as Range;
+};
+
+const validateCameraConstraints = (data: unknown, path: string): CameraConstraints => {
+    const obj = assertObject(data, path);
+    if (obj.modes !== undefined) {
+        const modes = assertArray(obj.modes, `${path}.modes`);
+        if (modes.length === 0) {
+            throw new Error(`${path}.modes must offer at least one mode`);
+        }
+        modes.forEach((m: unknown, i: number) => assertEnum(m, CAMERA_MODES, `${path}.modes[${i}]`));
+        if (new Set(modes).size !== modes.length) {
+            throw new Error(`${path}.modes must not repeat a mode`);
+        }
+        if (obj.mode === undefined) {
+            throw new Error(`${path}.mode is required when modes is set`);
+        }
+    }
+    if (obj.mode !== undefined) {
+        const mode = assertEnum(obj.mode, CAMERA_MODES, `${path}.mode`);
+        if (Array.isArray(obj.modes) && !obj.modes.includes(mode)) {
+            throw new Error(`${path}.mode '${mode}' must be one of modes (${obj.modes.join(', ')})`);
+        }
+    }
+    if (obj.orbit !== undefined) {
+        const orbit = assertObject(obj.orbit, `${path}.orbit`);
+        if (orbit.pitch !== undefined) validateRange(orbit.pitch, `${path}.orbit.pitch`);
+        if (orbit.yaw !== undefined) validateRange(orbit.yaw, `${path}.orbit.yaw`);
+        if (orbit.distance !== undefined) {
+            const distance = validateRange(orbit.distance, `${path}.orbit.distance`);
+            if (distance[0] <= 0) {
+                throw new Error(`${path}.orbit.distance minimum must be greater than 0`);
+            }
+        }
+        if (orbit.pan !== undefined) assertBoolean(orbit.pan, `${path}.orbit.pan`);
+    }
+    return data as CameraConstraints;
+};
+
+const validateAsset = (data: unknown, path: string): Asset => {
+    const obj = assertObject(data, path);
+    validateName(obj, path);
+    assertString(obj.url, `${path}.url`);
+    return data as Asset;
+};
+
+// Unknown formats are accepted and not loaded, so new ones are additive
+const validateGsplatAsset = (data: unknown, path: string): GsplatAsset => {
+    validateAsset(data, path);
+    assertString((data as Record<string, unknown>).format, `${path}.format`);
+    return data as GsplatAsset;
+};
+
+const validateAssets = (data: unknown, path: string): Assets => {
+    const obj = assertObject(data, path);
+    ASSET_TYPES.forEach((type) =>
+        validateList(obj[type], `${path}.${type}`, type === 'gsplat' ? validateGsplatAsset : validateAsset)
+    );
+    return data as Assets;
+};
+
+const validateNode = (data: unknown, path: string): SceneNode => {
+    const obj = assertObject(data, path);
+    validateName(obj, path);
+    if (obj.transform !== undefined) validateTransform(obj.transform, `${path}.transform`);
+    validateList(obj.children, `${path}.children`, assertIndex);
+    return data as SceneNode;
+};
+
+// Known actions are checked; unknown ones are ignored, so new actions are additive
+const validateAction = (data: unknown, path: string): Action => {
+    const obj = assertObject(data, path);
+    const action = assertString(obj.action, `${path}.action`);
+    switch (action) {
+        case 'playAnimation':
+        case 'stopAnimation':
+            assertIndex(obj.animation, `${path}.animation`);
+            break;
+        case 'playSound':
+        case 'stopSound':
+            assertIndex(obj.sound, `${path}.sound`);
+            break;
+        case 'set': {
+            const target = validateTrackTarget(obj.target, `${path}.target`);
+            const known = knownValues(target);
+            const values = assertObject(obj.values, `${path}.values`);
+            if (Object.keys(values).length === 0) {
+                throw new Error(`${path}.values must set at least one value`);
+            }
+            // a single-number value is a number, a multi-number value an array
+            Object.entries(values).forEach(([name, value]) => {
+                const vp = `${path}.values.${name}`;
+                const perKey = known?.get(name);
+                const numbers = typeof value === 'number' ? [value] : assertNumberArray(value, vp);
+                if (
+                    perKey !== undefined
+                        ? perKey === 1
+                            ? typeof value !== 'number'
+                            : numbers.length !== perKey
+                        : numbers.length === 0
+                ) {
+                    throw new Error(
+                        `${vp} must be ${perKey === undefined || perKey === 1 ? 'a number' : `${perKey} numbers`}`
+                    );
+                }
+                checkUnitValue(name, numbers, vp);
+            });
+            if (obj.duration !== undefined && assertNumber(obj.duration, `${path}.duration`) < 0) {
+                throw new Error(`${path}.duration must not be negative`);
+            }
+            break;
+        }
+        case 'setCamera':
+            assertIndex(obj.camera, `${path}.camera`);
+            break;
+        case 'selectAnnotation':
+            assertIndex(obj.annotation, `${path}.annotation`);
+            break;
+        case 'openScene':
+            assertSceneId(obj.scene, `${path}.scene`);
+            break;
+        case 'custom':
+            assertString(obj.name, `${path}.name`);
+            break;
+    }
+    return data as Action;
+};
+
+const validateActions = (data: unknown, path: string) => {
+    assertArray(data, path);
+    validateList(data, path, validateAction);
+};
+
+// A source's `on` map: known event names are checked, unknown ones ignored
+const validateEvents = (data: unknown, path: string, names: readonly string[]) => {
+    const obj = assertObject(data, path);
+    names.forEach((name) => {
+        if (obj[name] !== undefined) validateActions(obj[name], `${path}.${name}`);
+    });
+};
+
+const validateSplat = (data: unknown, path: string): Splat => {
+    const obj = assertObject(data, path);
+    validateName(obj, path);
+    assertIndex(obj.node, `${path}.node`);
+    assertIndex(obj.gsplat, `${path}.gsplat`);
+    if (obj.weight !== undefined) assertUnit(obj.weight, `${path}.weight`);
+    return data as Splat;
+};
+
+const validateCamera = (data: unknown, path: string): Camera => {
+    const obj = assertObject(data, path);
+    validateName(obj, path);
+    assertIndex(obj.node, `${path}.node`);
+    validateCameraPose(obj, path);
+    if (obj.constraints !== undefined) validateCameraConstraints(obj.constraints, `${path}.constraints`);
+    return data as Camera;
+};
+
+const validateSound = (data: unknown, path: string): Sound => {
+    const obj = assertObject(data, path);
+    validateName(obj, path);
+    if (obj.node !== undefined) assertIndex(obj.node, `${path}.node`);
+    assertIndex(obj.audio, `${path}.audio`);
+    assertUnit(obj.gain, `${path}.gain`);
+    assertBoolean(obj.loop, `${path}.loop`);
+    assertBoolean(obj.autoplay, `${path}.autoplay`);
+    // a distance makes the sound spatial, placed at its node
+    if (obj.distance !== undefined) {
+        assertPositive(obj.distance, `${path}.distance`);
+        assertIndex(obj.node, `${path}.node`);
+    }
+    return data as Sound;
+};
+
+const validateCollision = (data: unknown, path: string): Collision => {
+    const obj = assertObject(data, path);
+    validateName(obj, path);
+    assertIndex(obj.node, `${path}.node`);
+    if ((obj.mesh === undefined) === (obj.voxel === undefined)) {
+        throw new Error(`${path} must have exactly one of mesh or voxel`);
+    }
+    if (obj.mesh !== undefined) assertIndex(obj.mesh, `${path}.mesh`);
+    if (obj.voxel !== undefined) assertIndex(obj.voxel, `${path}.voxel`);
+    return data as Collision;
+};
+
+// Unknown shapes are accepted and ignored by the viewer, along with the effects and triggers that
+// use them, so new shapes are additive
+const validateVolume = (data: unknown, path: string): Volume => {
+    const obj = assertObject(data, path);
+    validateName(obj, path);
+    assertIndex(obj.node, `${path}.node`);
+    const shape = assertString(obj.shape, `${path}.shape`);
+    if (shape === 'box') {
+        const size = assertTuple3(obj.size, `${path}.size`);
+        if (size.some((v) => v <= 0)) {
+            throw new Error(`${path}.size must be greater than 0 on every axis`);
+        }
+    } else if (shape === 'sphere') {
+        assertPositive(obj.radius, `${path}.radius`);
+    }
+    return data as Volume;
+};
+
+// Unknown effect types are ignored, so only the shared settings are checked
+const validateEffect = (data: unknown, path: string): Effect => {
+    const obj = assertObject(data, path);
+    validateName(obj, path);
+    assertIndex(obj.volume, `${path}.volume`);
+    assertString(obj.type, `${path}.type`);
+    if (obj.strength !== undefined) assertUnit(obj.strength, `${path}.strength`);
+    validateList(obj.splats, `${path}.splats`, assertIndex);
+    return data as Effect;
+};
+
+const validateTrigger = (data: unknown, path: string): Trigger => {
+    const obj = assertObject(data, path);
+    validateName(obj, path);
+    assertIndex(obj.volume, `${path}.volume`);
+    validateEvents(obj.on, `${path}.on`, TRIGGER_EVENTS);
+    return data as Trigger;
+};
+
+const validateAnnotation = (data: unknown, path: string): Annotation => {
+    const obj = assertObject(data, path);
+    validateName(obj, path);
+    assertIndex(obj.node, `${path}.node`);
+    assertTuple3(obj.position, `${path}.position`);
+    assertString(obj.title, `${path}.title`);
+    assertString(obj.text, `${path}.text`);
+    if (obj.view !== undefined) validateCameraPose(obj.view, `${path}.view`);
+    if (obj.link !== undefined) {
+        const link = assertObject(obj.link, `${path}.link`);
+        assertSceneId(link.scene, `${path}.link.scene`);
+    }
+    if (obj.on !== undefined) validateEvents(obj.on, `${path}.on`, ANNOTATION_EVENTS);
+    return data as Annotation;
+};
+
+const validateTrack = (data: unknown, path: string): Track => {
+    const obj = assertObject(data, path);
+    const target = validateTrackTarget(obj.target, `${path}.target`);
+    const duration = assertPositive(obj.duration, `${path}.duration`);
+    assertEnum(obj.loopMode, LOOP_MODES, `${path}.loopMode`);
+    assertEnum(obj.interpolation, INTERPOLATIONS, `${path}.interpolation`);
+    if (obj.smoothness !== undefined) assertNumber(obj.smoothness, `${path}.smoothness`);
+
+    const kf = assertObject(obj.keyframes, `${path}.keyframes`);
+    const times = assertNumberArray(kf.times, `${path}.keyframes.times`);
+    if (times.length === 0) {
+        throw new Error(`${path}.keyframes.times must have at least one key`);
+    }
+
+    // Each value has a fixed count of numbers per key: known for the target's values, any whole
+    // multiple of the key count for values the viewer doesn't know
+    const known = knownValues(target);
+    const vals = assertObject(kf.values, `${path}.keyframes.values`);
+    Object.entries(vals).forEach(([name, value]) => {
+        const vp = `${path}.keyframes.values.${name}`;
+        const numbers = assertNumberArray(value, vp);
+        const perKey = known?.get(name);
+        if (
+            perKey !== undefined
+                ? numbers.length !== times.length * perKey
+                : numbers.length === 0 || numbers.length % times.length !== 0
+        ) {
+            throw new Error(`${vp} must have ${perKey ?? 'a whole number of'} value(s) per key`);
+        }
+        checkUnitValue(name, numbers, vp);
+    });
+    if ('camera' in target && (vals.position === undefined) !== (vals.lookAt === undefined)) {
+        throw new Error(`${path}.keyframes.values must have position and lookAt together`);
+    }
+
+    // Times are within the track and non-decreasing; a repeated time is a cut, with at least one
+    // key either side
+    if (times[0] < 0 || times[times.length - 1] > duration) {
+        throw new Error(`${path}.keyframes.times must be between 0 and the track's duration`);
+    }
+    const cuts = new Set<number>();
+    for (let i = 1; i < times.length; i++) {
+        if (times[i] < times[i - 1]) {
+            throw new Error(`${path}.keyframes.times must be non-decreasing`);
+        }
+        if (times[i] === times[i - 1]) {
+            if (cuts.has(times[i])) {
+                throw new Error(`${path}.keyframes.times has more than two keys at ${times[i]}`);
+            }
+            if (i === 1 || i === times.length - 1) {
+                throw new Error(`${path}.keyframes.times has a cut at ${times[i]} with no key before or after it`);
+            }
+            cuts.add(times[i]);
+        }
+    }
+
+    return data as Track;
+};
+
+const validateAnimation = (data: unknown, path: string): Animation => {
+    const obj = assertObject(data, path);
+    validateName(obj, path);
+    if (assertBoolean(obj.controllable, `${path}.controllable`) && obj.name === undefined) {
+        throw new Error(`${path}.name is required for a controllable animation, as its timeline label`);
+    }
+    const duration = assertPositive(obj.duration, `${path}.duration`);
+    assertEnum(obj.loopMode, LOOP_MODES, `${path}.loopMode`);
+    assertArray(obj.tracks, `${path}.tracks`);
+    validateList(obj.tracks, `${path}.tracks`, validateTrack);
+
+    // tracks start together, so two writing the same value can't be ordered: reject them
+    const written = new Map<string, number>();
+    (obj.tracks as Track[]).forEach((track, j) => {
+        Object.keys(track.keyframes.values).forEach((name) => {
+            const key = `${JSON.stringify(track.target)} ${name}`;
+            if (written.has(key)) {
+                throw new Error(
+                    `${path}.tracks[${j}] writes ${name} on the same target as tracks[${written.get(key)}]`
+                );
+            }
+            written.set(key, j);
+        });
+    });
+
+    validateList(obj.markers, `${path}.markers`, (m, mp) => {
+        const marker = assertObject(m, mp);
+        const time = assertNumber(marker.time, `${mp}.time`);
+        if (time < 0 || time > duration) {
+            throw new Error(`${mp}.time must be between 0 and the animation's duration`);
+        }
+        validateActions(marker.actions, `${mp}.actions`);
+    });
+    if (obj.on !== undefined) validateEvents(obj.on, `${path}.on`, ANIMATION_EVENTS);
+    return data as Animation;
+};
+
+// Unknown element types are ignored, so new ones are additive
+const validateElements = (data: unknown, path: string): Elements => {
+    const obj = assertObject(data, path);
+    validateList(obj.splat, `${path}.splat`, validateSplat);
+    validateList(obj.camera, `${path}.camera`, validateCamera);
+    validateList(obj.sound, `${path}.sound`, validateSound);
+    validateList(obj.collision, `${path}.collision`, validateCollision);
+    validateList(obj.volume, `${path}.volume`, validateVolume);
+    validateList(obj.effect, `${path}.effect`, validateEffect);
+    validateList(obj.trigger, `${path}.trigger`, validateTrigger);
+    validateList(obj.annotation, `${path}.annotation`, validateAnnotation);
+    return data as Elements;
+};
+
+const validatePostEffects = (data: unknown, path: string): PostEffects => {
+    const obj = assertObject(data, path);
+
+    const sh = assertObject(obj.sharpness, `${path}.sharpness`);
+    assertBoolean(sh.enabled, `${path}.sharpness.enabled`);
+    assertNumber(sh.amount, `${path}.sharpness.amount`);
+
+    const bl = assertObject(obj.bloom, `${path}.bloom`);
+    assertBoolean(bl.enabled, `${path}.bloom.enabled`);
+    assertNumber(bl.intensity, `${path}.bloom.intensity`);
+    assertNumber(bl.blurLevel, `${path}.bloom.blurLevel`);
+
+    const gr = assertObject(obj.grading, `${path}.grading`);
+    assertBoolean(gr.enabled, `${path}.grading.enabled`);
+    assertNumber(gr.brightness, `${path}.grading.brightness`);
+    assertNumber(gr.contrast, `${path}.grading.contrast`);
+    assertNumber(gr.saturation, `${path}.grading.saturation`);
+    assertTuple3(gr.tint, `${path}.grading.tint`);
+
+    const vi = assertObject(obj.vignette, `${path}.vignette`);
+    assertBoolean(vi.enabled, `${path}.vignette.enabled`);
+    assertNumber(vi.intensity, `${path}.vignette.intensity`);
+    assertNumber(vi.inner, `${path}.vignette.inner`);
+    assertNumber(vi.outer, `${path}.vignette.outer`);
+    assertNumber(vi.curvature, `${path}.vignette.curvature`);
+
+    const fr = assertObject(obj.fringing, `${path}.fringing`);
+    assertBoolean(fr.enabled, `${path}.fringing.enabled`);
+    assertNumber(fr.intensity, `${path}.fringing.intensity`);
+
+    return data as PostEffects;
+};
+
+const validateFog = (data: unknown, path: string): Fog => {
+    const obj = assertObject(data, path);
+    assertTuple3(obj.color, `${path}.color`);
+    assertPositive(obj.distance, `${path}.distance`);
+    return data as Fog;
+};
+
+const validateRendering = (data: unknown, path: string): Rendering => {
+    const obj = assertObject(data, path);
+    assertEnum(obj.tonemapping, TONEMAPPING, `${path}.tonemapping`);
+    assertBoolean(obj.highPrecisionRendering, `${path}.highPrecisionRendering`);
+    validatePostEffects(obj.postEffects, `${path}.postEffects`);
+    if (obj.fog !== undefined) validateFog(obj.fog, `${path}.fog`);
+    return data as Rendering;
+};
+
+const validateSkybox = (data: unknown, path: string): Skybox => {
+    const obj = assertObject(data, path);
+    const type = assertEnum(obj.type, SKYBOX_TYPES, `${path}.type`);
+    if (obj.rotation !== undefined) assertNumber(obj.rotation, `${path}.rotation`);
+    if (obj.brightness !== undefined) assertNumber(obj.brightness, `${path}.brightness`);
+    if (obj.contrast !== undefined) assertNumber(obj.contrast, `${path}.contrast`);
+    if (type === 'image') {
+        assertIndex(obj.image, `${path}.image`);
+    } else {
+        if (obj.timeOfDay !== undefined) {
+            const hours = assertNumber(obj.timeOfDay, `${path}.timeOfDay`);
+            if (hours < 0 || hours > 24) {
+                throw new Error(`${path}.timeOfDay must be between 0 and 24`);
+            }
+        }
+        if (obj.clouds !== undefined) assertEnum(obj.clouds, CLOUD_TYPES, `${path}.clouds`);
+        if (obj.cloudCoverage !== undefined) assertUnit(obj.cloudCoverage, `${path}.cloudCoverage`);
+    }
+    return data as Skybox;
+};
+
+const validateStart = (data: unknown, path: string): Start => {
+    const obj = assertObject(data, path);
+    if (obj.camera !== undefined) assertIndex(obj.camera, `${path}.camera`);
+    validateList(obj.animations, `${path}.animations`, assertIndex);
+    if (obj.timeline !== undefined) assertIndex(obj.timeline, `${path}.timeline`);
+    return data as Start;
+};
+
+// --- cross-reference validation ---
+
+/**
+ * Checks the rules that span the document: every index in range of the array it names, the nodes
+ * forming trees (each node with at most one parent, no cycles), at most one collision and only under rotations about the vertical
+ * axis, action targets, and the animation rules. Runs after shape validation, so the input is
+ * well formed.
+ */
+const validateReferences = (settings: ExperienceSettingsV3) => {
+    const { nodes, animations = [] } = settings;
+    const {
+        splat: splats = [],
+        camera: cameras = [],
+        sound: sounds = [],
+        collision: collisions = [],
+        volume: volumes = [],
+        effect: effects = [],
+        trigger: triggers = [],
+        annotation: annotations = []
+    } = settings.elements ?? {};
+
+    const checkIndex = (index: number, count: number, array: string, path: string) => {
+        if (index >= count) {
+            throw new Error(`${path} must index ${array} (${count} entries), got ${index}`);
+        }
+    };
+    const checkAsset = (index: number, type: AssetType, path: string) => {
+        checkIndex(index, settings.assets[type]?.length ?? 0, `assets.${type}`, path);
+    };
+    const checkNode = (index: number, path: string) => checkIndex(index, nodes.length, 'nodes', path);
+
+    // the nodes form trees: every node has at most one parent, and nodes with none are top-level.
+    // Every node must be reachable from a top-level node, which rules out cycles
+    const parent = new Array<number>(nodes.length).fill(-1);
+    nodes.forEach((node, i) => {
+        (node.children ?? []).forEach((child, j) => {
+            const cp = `settings.nodes[${i}].children[${j}]`;
+            checkNode(child, cp);
+            if (parent[child] !== -1) {
+                throw new Error(`${cp}: node ${child} already has parent ${parent[child]}`);
+            }
+            parent[child] = i;
+        });
+    });
+
+    // `upright[i]`: every transform from the top-level node down to node i only rotates about the
+    // vertical axis, which is all the viewer's capsule query supports for collision
+    const upright = new Array<boolean>(nodes.length).fill(false);
+    const reached = new Array<boolean>(nodes.length).fill(false);
+    const visit = (index: number, parentUpright: boolean) => {
+        reached[index] = true;
+        const r = nodes[index].transform?.rotation;
+        upright[index] = parentUpright && (!r || (r[0] === 0 && r[2] === 0));
+        (nodes[index].children ?? []).forEach((child) => visit(child, upright[index]));
+    };
+    nodes.forEach((_, i) => {
+        if (parent[i] === -1) visit(i, true);
+    });
+    const looped = reached.indexOf(false);
+    if (looped !== -1) {
+        throw new Error(
+            `settings.nodes[${looped}] is in a cycle: following its parents never reaches a top-level node`
+        );
+    }
+
+    // elements: their node and assets
+    splats.forEach((s, i) => {
+        checkNode(s.node, `settings.elements.splat[${i}].node`);
+        checkAsset(s.gsplat, 'gsplat', `settings.elements.splat[${i}].gsplat`);
+    });
+    cameras.forEach((c, i) => checkNode(c.node, `settings.elements.camera[${i}].node`));
+    sounds.forEach((s, i) => {
+        if (s.node !== undefined) checkNode(s.node, `settings.elements.sound[${i}].node`);
+        checkAsset(s.audio, 'audio', `settings.elements.sound[${i}].audio`);
+    });
+    if (collisions.length > 1) {
+        throw new Error('settings.elements.collision: only one collision is supported');
+    }
+    collisions.forEach((c, i) => {
+        const cp = `settings.elements.collision[${i}]`;
+        checkNode(c.node, `${cp}.node`);
+        if ('mesh' in c) checkAsset(c.mesh, 'mesh', `${cp}.mesh`);
+        else checkAsset(c.voxel, 'voxel', `${cp}.voxel`);
+        if (!upright[c.node]) {
+            throw new Error(`${cp}: collision may only be rotated about the vertical axis`);
+        }
+    });
+    volumes.forEach((v, i) => checkNode(v.node, `settings.elements.volume[${i}].node`));
+    effects.forEach((e, i) => {
+        checkIndex(e.volume, volumes.length, 'elements.volume', `settings.elements.effect[${i}].volume`);
+        (e.splats ?? []).forEach((s, j) =>
+            checkIndex(s, splats.length, 'elements.splat', `settings.elements.effect[${i}].splats[${j}]`)
+        );
+    });
+    triggers.forEach((t, i) =>
+        checkIndex(t.volume, volumes.length, 'elements.volume', `settings.elements.trigger[${i}].volume`)
+    );
+    annotations.forEach((a, i) => checkNode(a.node, `settings.elements.annotation[${i}].node`));
+
+    const skybox = settings.background.skybox;
+    if (skybox?.type === 'image') {
+        checkAsset(skybox.image, 'image', 'settings.background.skybox.image');
+    }
+
+    // track and set targets
+    const checkTarget = (t: TrackTarget, path: string) => {
+        if ('camera' in t) checkIndex(t.camera, cameras.length, 'elements.camera', `${path}.camera`);
+        else if ('splat' in t) checkIndex(t.splat, splats.length, 'elements.splat', `${path}.splat`);
+        else if ('sound' in t) checkIndex(t.sound, sounds.length, 'elements.sound', `${path}.sound`);
+        else if ('effect' in t) checkIndex(t.effect, effects.length, 'elements.effect', `${path}.effect`);
+        else if ('node' in t) checkNode(t.node, `${path}.node`);
+    };
+
+    // action targets
+    const checkActions = (list: Action[] | undefined, path: string) => {
+        (list ?? []).forEach((a, i) => {
+            const ap = `${path}[${i}]`;
+            switch (a.action) {
+                case 'playAnimation':
+                case 'stopAnimation':
+                    checkIndex(a.animation, animations.length, 'animations', `${ap}.animation`);
+                    break;
+                case 'playSound':
+                case 'stopSound':
+                    checkIndex(a.sound, sounds.length, 'elements.sound', `${ap}.sound`);
+                    break;
+                case 'set':
+                    checkTarget(a.target, `${ap}.target`);
+                    break;
+                case 'setCamera':
+                    checkIndex(a.camera, cameras.length, 'elements.camera', `${ap}.camera`);
+                    break;
+                case 'selectAnnotation':
+                    checkIndex(a.annotation, annotations.length, 'elements.annotation', `${ap}.annotation`);
+                    break;
+            }
+        });
+    };
+    const checkEvents = (on: Events<string> | undefined, path: string) => {
+        Object.entries(on ?? {}).forEach(([name, list]) => checkActions(list, `${path}.${name}`));
+    };
+    triggers.forEach((t, i) => checkEvents(t.on, `settings.elements.trigger[${i}].on`));
+    annotations.forEach((a, i) => checkEvents(a.on, `settings.elements.annotation[${i}].on`));
+
+    // animations: targets resolve, and one camera's pose per animation, because the viewer looks
+    // through one camera at a time
+    animations.forEach((animation, i) => {
+        const ap = `settings.animations[${i}]`;
+        let poseCamera: number | null = null;
+        animation.tracks.forEach((track, j) => {
+            const t = track.target;
+            checkTarget(t, `${ap}.tracks[${j}].target`);
+            if (
+                'camera' in t &&
+                Object.keys(track.keyframes.values).some((name) => CAMERA_POSE_VALUES.includes(name))
+            ) {
+                if (poseCamera !== null && poseCamera !== t.camera) {
+                    throw new Error(
+                        `${ap}.tracks[${j}] animates the pose of camera ${t.camera}, but this animation already animates camera ${poseCamera}`
+                    );
+                }
+                poseCamera = t.camera;
+            }
+        });
+        (animation.markers ?? []).forEach((m, j) => checkActions(m.actions, `${ap}.markers[${j}].actions`));
+        checkEvents(animation.on, `${ap}.on`);
+    });
+
+    const start = settings.start;
+    if (start?.camera !== undefined)
+        checkIndex(start.camera, cameras.length, 'elements.camera', 'settings.start.camera');
+    (start?.animations ?? []).forEach((a, i) =>
+        checkIndex(a, animations.length, 'animations', `settings.start.animations[${i}]`)
+    );
+    if (start?.animations && new Set(start.animations).size !== start.animations.length) {
+        throw new Error('settings.start.animations must not repeat an animation');
+    }
+    if (start?.timeline !== undefined) {
+        checkIndex(start.timeline, animations.length, 'animations', 'settings.start.timeline');
+        if (!animations[start.timeline].controllable) {
+            throw new Error(`settings.start.timeline: animation ${start.timeline} is not controllable`);
+        }
+    }
+    if (splats.length > 0 && start?.camera === undefined) {
+        throw new Error('settings.start.camera is required when the scene has a splat');
+    }
+};
+
+// --- strict check ---
+
+/**
+ * Throws on the first name this viewer doesn't support: splat formats, element types, effect
+ * types, volume shapes, track and `set` targets and their values, events and actions. Shape validation ignores
+ * these so new features are additive; producers run this before publishing for a given viewer.
+ */
+const checkSupported = (settings: ExperienceSettingsV3) => {
+    const unsupported = (what: string, name: string, path: string) => {
+        throw new Error(`${path}: ${what} '${name}' is not supported by this viewer`);
+    };
+    (settings.assets.gsplat ?? []).forEach((a, i) => {
+        if (!GSPLAT_FORMATS.includes(a.format))
+            unsupported('splat format', a.format, `settings.assets.gsplat[${i}].format`);
+    });
+    const elements = settings.elements ?? {};
+    Object.keys(elements).forEach((type) => {
+        if (!ELEMENT_TYPES.includes(type)) unsupported('element type', type, 'settings.elements');
+    });
+    (elements.effect ?? []).forEach((e, i) => {
+        if (!EFFECT_TYPES.includes(e.type)) unsupported('effect type', e.type, `settings.elements.effect[${i}].type`);
+    });
+    (elements.volume ?? []).forEach((v, i) => {
+        if (!VOLUME_SHAPES.includes(v.shape))
+            unsupported('volume shape', v.shape, `settings.elements.volume[${i}].shape`);
+    });
+
+    const checkTarget = (target: TrackTarget, names: string[], path: string) => {
+        const kind =
+            Object.keys(target).find((k) => (TARGET_KINDS as readonly string[]).includes(k)) ??
+            Object.keys(target)[0] ??
+            '';
+        if (!SUPPORTED_TARGET_KINDS.includes(kind)) unsupported('target kind', kind, `${path}.target`);
+        if ('setting' in target && !SETTING_VALUES[target.setting])
+            unsupported('setting', target.setting, `${path}.target.setting`);
+        const known = knownValues(target);
+        names.forEach((name) => {
+            if (!known?.has(name)) unsupported('value', name, `${path}.values`);
+        });
+    };
+    const checkActions = (list: Action[] | undefined, path: string) => {
+        (list ?? []).forEach((a, i) => {
+            if (!ACTIONS.includes(a.action)) unsupported('action', a.action, `${path}[${i}]`);
+            if (a.action === 'set') checkTarget(a.target, Object.keys(a.values), `${path}[${i}]`);
+        });
+    };
+    const checkEvents = (on: Events<string> | undefined, names: string[], path: string) => {
+        Object.entries(on ?? {}).forEach(([name, list]) => {
+            if (!names.includes(name)) unsupported('event', name, path);
+            checkActions(list, `${path}.${name}`);
+        });
+    };
+
+    (elements.trigger ?? []).forEach((t, i) => checkEvents(t.on, TRIGGER_EVENTS, `settings.elements.trigger[${i}].on`));
+    (elements.annotation ?? []).forEach((a, i) =>
+        checkEvents(a.on, ANNOTATION_EVENTS, `settings.elements.annotation[${i}].on`)
+    );
+    (settings.animations ?? []).forEach((animation, i) => {
+        const ap = `settings.animations[${i}]`;
+        animation.tracks.forEach((track, j) =>
+            checkTarget(track.target, Object.keys(track.keyframes.values), `${ap}.tracks[${j}]`)
+        );
+        (animation.markers ?? []).forEach((m, j) => checkActions(m.actions, `${ap}.markers[${j}].actions`));
+        checkEvents(animation.on, ANIMATION_EVENTS, `${ap}.on`);
+    });
+};
+
+/**
+ * Validates a v3 document. Shape validation accepts every name a later viewer might add, so
+ * published scenes keep loading; `strict` also rejects anything this viewer doesn't support, for
+ * producers checking a document before publishing it for this viewer.
+ */
+const validateV3 = (data: unknown, options: { strict?: boolean } = {}): ExperienceSettingsV3 => {
+    const obj = assertObject(data, 'settings');
+
+    if (obj.version !== 3) {
+        throw new Error('settings.version must be 3');
+    }
+
+    if (obj.baseUrl !== undefined) assertString(obj.baseUrl, 'settings.baseUrl');
+
+    validateAssets(obj.assets, 'settings.assets');
+    validateRendering(obj.rendering, 'settings.rendering');
+
+    const bg = assertObject(obj.background, 'settings.background');
+    assertTuple3(bg.color, 'settings.background.color');
+    if (bg.skybox !== undefined) validateSkybox(bg.skybox, 'settings.background.skybox');
+
+    assertArray(obj.nodes, 'settings.nodes');
+    validateList(obj.nodes, 'settings.nodes', validateNode);
+
+    if (obj.elements !== undefined) validateElements(obj.elements, 'settings.elements');
+    validateList(obj.animations, 'settings.animations', validateAnimation);
+
+    if (obj.start !== undefined) validateStart(obj.start, 'settings.start');
+
+    const settings = data as ExperienceSettingsV3;
+    validateReferences(settings);
+    if (options.strict) checkSupported(settings);
+
+    return settings;
+};
+
+export { validateV3 };
+export type {
+    Vec3,
+    Named,
+    GsplatFormat,
+    GsplatAsset,
+    Transform,
+    CameraPose,
+    Asset,
+    Assets,
+    SceneNode,
+    Action,
+    Events,
+    Elements,
+    Splat,
+    CameraMode,
+    Range,
+    OrbitConstraints,
+    CameraConstraints,
+    Camera,
+    Sound,
+    Collision,
+    Volume,
+    Effect,
+    Trigger,
+    Annotation,
+    TrackTarget,
+    Track,
+    Marker,
+    Animation,
+    PostEffects,
+    Fog,
+    Rendering,
+    SkyboxControls,
+    ImageSkybox,
+    DynamicSkybox,
+    Skybox,
+    Start,
+    ExperienceSettingsV3
+};

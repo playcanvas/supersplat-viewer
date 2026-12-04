@@ -1,0 +1,419 @@
+# Experience Settings v3
+
+**Status:** design settled on 2026-11-20, not implemented. A draft schema is in [`src/schemas/v3.ts`](../src/schemas/v3.ts) (not wired into `importSettings`). The full working version of this document, with the current-state analysis and the history of the decisions, was trimmed into this spec on 2026-11-20.
+**Scope:** `@playcanvas/supersplat-viewer`, `monorepo/services/super-splat-server`, `supersplat` (editor), `@playcanvas/splat-transform`
+**Author:** Donovan Hutchence
+
+## 1. Why v3
+
+v2 describes exactly one splat, at most one sound and at most one skybox, with no transforms, and only ever uses its first camera and animation track. v3 needs:
+
+- **Several splats in one scene**, switched, layered or blended, plus several spatial sounds. Still one scene and one background.
+- **A hierarchy tools can edit:** reorienting a published scene without recompressing it, and the editor's planned scene hierarchy exporting one-to-one.
+- **Live authoring through the viewer itself:** a web Studio, editor previews and local tools render through `createViewer` and update as settings change, instead of reimplementing it.
+- **Building blocks for interactive experiences:** volumes, gaussian effects, triggers and animations that play on events.
+
+**Principle.** `settings.json` describes the *experience*, including every asset it needs. API options and standalone URL params configure the viewer *instance* (`ui`, `renderer` and so on) and stay outside the schema. The bootstrap keeps `settings`/`settingsUrl` and `contentUrl` (as a prefetch hint, §2.2); its other asset URLs (`skyboxUrl`, `collisionUrl`) become overrides, read only when present. `posterUrl` stays viewer-instance configuration: a loading image, not part of the experience.
+
+## 2. Format
+
+```jsonc
+{
+  "version": 3,
+
+  // All relative asset URLs resolve against this. Default: the directory the
+  // settings file was fetched from. See §2.2 for the inline case.
+  "baseUrl": ".",
+
+  // Assets grouped by what the data is, not what it is used for. Everything
+  // in the document is referenced by its index in its array, as in glTF:
+  // a splat's `gsplat: 1` is `assets.gsplat[1]`. `name` is optional, for
+  // display, and need not be unique. Assets are the shared data elements use;
+  // one asset can serve several elements. A splat asset names its `format`;
+  // the viewer never infers it from the url.
+  "assets": {
+    "gsplat": [
+      { "name": "Summer", "url": "summer/lod-meta.json", "format": "streamed-sog" },   // 0
+      { "name": "Winter", "url": "winter/lod-meta.json", "format": "streamed-sog" },   // 1
+      { "url": "furniture.sog", "format": "sog" }                                      // 2
+    ],
+    "image": [{ "url": "skybox.webp" }],                     // 0, equirectangular
+    "audio": [{ "url": "ambience.mp3" },                     // 0
+              { "url": "water.mp3" }],                       // 1
+    "mesh":  [],                                             // e.g. { "url": "scene.glb" }
+    "voxel": [{ "url": "scene.voxel.json" }]                 // 0, the .bin sits beside it
+  },
+
+  "rendering": {
+    "tonemapping": "linear",
+    "highPrecisionRendering": false,
+    "postEffects": {
+      "sharpness": { "enabled": false, "amount": 0.04 },
+      "bloom":     { "enabled": false, "intensity": 0.1, "blurLevel": 3 },
+      "grading":   { "enabled": false, "brightness": 1.0, "contrast": 1, "saturation": 1, "tint": [1, 1, 1] },
+      "vignette":  { "enabled": false, "intensity": 0.62, "inner": 0.3, "outer": 0.75, "curvature": 1 },
+      "fringing":  { "enabled": false, "intensity": 100 }
+    },
+    // Optional; absent means no fog. Nearly opaque at `distance` world units (§2.4).
+    "fog": { "color": [0.8, 0.85, 0.9], "distance": 40 }
+  },
+
+  // One scene, one background. The skybox is an equirectangular image or the
+  // engine's dynamic sky; both take `rotation` (degrees about the vertical
+  // axis, default 0), `brightness` (default 1) and `contrast` (default 1).
+  "background": {
+    "color": [0, 0, 0],
+    "skybox": { "type": "image", "image": 0, "rotation": 0, "brightness": 1, "contrast": 1 }
+    // or a dynamic sky:
+    // "skybox": { "type": "dynamic", "timeOfDay": 16.5, "clouds": "volumetric",
+    //             "cloudCoverage": 0.45, "rotation": 0, "brightness": 1, "contrast": 1 }
+  },
+
+  // The scene hierarchy, as in glTF: a flat array of nodes, each node's
+  // `children` naming nodes by index. Nodes give spatial layout and grouping
+  // only: an optional `name` (for display, need not be unique), `transform`
+  // and `children`. A node has at most one parent; nodes with none are
+  // top-level. Here node 0 holds everything, so its transform reorients the
+  // whole scene (§2.1).
+  "nodes": [
+    { "name": "Scene", "transform": { "position": [0, 0, 0], "rotation": [0, 0, 0], "scale": 1 },
+      "children": [1, 2, 3, 4] },                                        // 0
+    { "name": "Garden" },                                                // 1
+    { "name": "Furniture", "transform": { "rotation": [0, 90, 0] } },    // 2
+    { "name": "Fountain", "transform": { "position": [1, 0.5, -2] } },   // 3
+    { "name": "Entrance" }                                               // 4
+  ],
+
+  // Elements: what is in the scene, grouped by type as assets are, each
+  // entry naming the node that places it (effects and triggers name a volume
+  // instead). A node can carry any number of elements. A reference's key
+  // names its table: `"sound": 1` is `elements.sound[1]`. Any element may have
+  // a `name`.
+  "elements": {
+    // `weight` is the single primitive that expresses switching, layer
+    // toggling and blending (§2.3).
+    "splat": [
+      { "node": 1, "gsplat": 0, "weight": 1 },                             // 0 summer
+      { "node": 1, "gsplat": 1, "weight": 0 },                             // 1 winter, same place
+      { "node": 2, "gsplat": 2, "weight": 1 }                              // 2 furniture
+    ],
+
+    "camera": [
+      {
+        "name": "Entrance",
+        "node": 4,
+        "position": [1.7, 2.4, 0], "lookAt": [0.4, 2.4, 0], "fov": 75,
+        // What the user may do while this camera is current (§2.3). All optional.
+        "constraints": {
+          "modes": ["orbit", "fly"],   // camera modes offered; default: all
+          "mode": "orbit",             // the mode on becoming current; required with modes
+          "orbit": {
+            "pitch": [-5, 60],         // degrees above the horizon
+            "yaw": [-90, 90],          // degrees either side of this camera's view
+            "distance": [1, 8],        // in this node's units
+            "pan": false               // default true
+          }
+        }
+      }
+    ],
+
+    // A sound with a `distance` is spatial: it sits at its node and is heard up
+    // to `distance` away, in node units. Without one it is non-spatial.
+    // `gain` is loudness, 0..1.
+    "sound": [
+      { "audio": 0, "gain": 0.4, "loop": true, "autoplay": true },                          // 0 ambience
+      { "node": 3, "audio": 1, "distance": 20, "gain": 1, "loop": true, "autoplay": false } // 1 water
+    ],
+
+    // At most one for now; names the table it indexes.
+    "collision": [ { "node": 1, "voxel": 0 } ],
+
+    // Volumes are regions for effects and triggers; they may rotate freely.
+    "volume": [
+      { "node": 1, "shape": "box", "size": [2, 5, 2] },                   // 0 around a tree
+      { "node": 3, "shape": "sphere", "radius": 3 }                       // 1 around the fountain
+    ],
+
+    // Built-in effects that animate the gaussians inside a volume.
+    "effect": [
+      { "volume": 0, "type": "leaves", "strength": 0.5, "splats": [0] },
+      { "volume": 1, "type": "water", "strength": 0.8 }
+    ],
+
+    // Triggers run actions when the camera enters or leaves a volume, or a
+    // click's pick hit lands inside it (§2.6).
+    "trigger": [
+      { "volume": 1, "on": {
+          "enter": [ { "action": "playSound", "sound": 1 },
+                     { "action": "set", "target": { "splat": 1 }, "values": { "weight": 1 }, "duration": 0.5 } ],
+          "exit":  [ { "action": "stopSound", "sound": 1 },
+                     { "action": "set", "target": { "splat": 1 }, "values": { "weight": 0 }, "duration": 0.5 } ],
+          "click": [ { "action": "selectAnnotation", "annotation": 0 } ] } }
+    ],
+
+    // Annotations: position and view are in the local space of `node`.
+    "annotation": [
+      {
+        "name": "doorway",
+        "node": 0,
+        "position": [0.5, 1.2, -3],
+        "title": "Doorway",
+        "text": "…",
+        "view": { "position": [0.5, 1.6, -1], "lookAt": [0.5, 1.2, -3], "fov": 60 },  // optional
+        "link": { "scene": "a1b2c3d4" },              // another scene, resolved by the host
+        "on": { "select": [ { "action": "playSound", "sound": 1 } ] }
+      }
+    ]
+  },
+
+  // Animations: self-contained tracks played together on one clock (§2.5).
+  // Each track's `duration`, `loopMode` and `interpolation` define its whole
+  // curve; the animation's `duration` and `loopMode` drive the clock. All
+  // times are in seconds. A track targets an element by type and index, or a
+  // scene-wide setting; value names are relative to the target. Markers fire
+  // actions when playback passes them, not when seeking.
+  "animations": [
+    {
+      "name": "Tour",
+      "controllable": true,   // listed in the timeline's dropdown, by name
+      "duration": 20, "loopMode": "repeat",
+      "tracks": [
+        {
+          "target": { "camera": 0 },
+          "duration": 20, "loopMode": "repeat", "interpolation": "spline", "smoothness": 1,
+          // two keys at 10 s are a cut: the first ends one shot, the second starts the next
+          "keyframes": { "times": [0, 5, 10, 10, 15, 20],
+                         "values": { "position": [ /* … */ ], "lookAt": [ /* … */ ], "fov": [ /* … */ ] } }
+        },
+        {
+          "target": { "camera": 0 },
+          "duration": 20, "loopMode": "none", "interpolation": "linear",
+          // fade through black around the cut: 0 = clear, 1 = black
+          "keyframes": { "times": [9.5, 10, 10.5], "values": { "fade": [0, 1, 0] } }
+        },
+        {
+          "target": { "setting": "background.skybox" },
+          "duration": 20, "loopMode": "none", "interpolation": "linear",
+          "keyframes": { "times": [0, 20], "values": { "timeOfDay": [17, 20] } }
+        },
+        {
+          // a 2 s repeating track: plays ten times per pass of the 20 s clock
+          "target": { "effect": 0 },
+          "duration": 2, "loopMode": "repeat", "interpolation": "linear",
+          "keyframes": { "times": [0, 1], "values": { "strength": [0.3, 0.6] } }
+        },
+        {
+          // summer to winter over the cut: a track, so seeking lands on the right weight
+          "target": { "splat": 1 },
+          "duration": 20, "loopMode": "none", "interpolation": "linear",
+          "keyframes": { "times": [9, 11], "values": { "weight": [0, 1] } }
+        }
+      ],
+      "markers": [ { "time": 10, "actions": [ { "action": "custom", "name": "chapter-2" } ] } ],
+      "on": { "interrupt": [] }
+    }
+  ],
+
+  // What the viewer starts on. `camera` indexes `elements.camera`: the home view
+  // (initial pose, constraints and mode, and reset target), required when the
+  // scene has a splat. `animations` start together on load; `timeline` is the
+  // controllable animation the timeline shows first.
+  "start": { "camera": 0, "animations": [0], "timeline": 0 }
+}
+```
+
+### 2.1 Structure and references
+
+- **Nodes** give the scene its hierarchy and nothing else: an optional `name`, `transform` and `children`. As in glTF, `nodes` is a flat array and `children` lists nodes by index. A node has at most one parent, and nodes no other node lists as a child are top-level, so there can be several and no `root` field names them. (glTF lists each scene's top-level nodes because one file can hold several scenes and keep nodes outside any of them; v3 has one scene and no such nodes.) No cycles: following parents always reaches a top-level node. To reorient a whole scene, a tool wraps its top-level nodes in a new node, appended so nothing renumbers. A flat array keeps a node's index fixed when it is reparented.
+- **Transforms:** `position`, `rotation` (Euler degrees, engine order) and a uniform `scale`, all optional. Non-uniform scale distorts gaussians and breaks sphere collision queries. Each format's own orientation (`(0, 0, 180)` for most, `(270, 0, 0)` for `.lcc2`, none for `.spz`, in `loadGsplat`) stays on the splat's own entity below the node; worth an explicit test.
+- **Elements** are what is in the scene, grouped by type under `elements` as assets are: `splat`, `camera`, `sound`, `collision`, `volume`, `effect`, `trigger`, `annotation`. Each entry names the node that places it; effects and triggers name a volume instead. A node can carry any number of elements, so no node exists only to hold something. Elements are in their node's local space (camera pose, annotation position and view, volume shape).
+- **Element → node, not node → element.** Elements are placed instances; the shared data is the assets, used by many elements. So no rule is needed against two nodes claiming one element, adding an element touches only its own array, and `node` can be optional where placement doesn't matter (a non-spatial sound). The viewer builds one entity per node and attaches the elements that name it.
+- **References are array indices, as in glTF;** there are no ids. A reference's key names its table, without exception: `"sound": 1` is `elements.sound[1]`, `"camera": 0` is `elements.camera[0]`, `"gsplat": 2` is `assets.gsplat[2]`, `"image": 0` is `assets.image[0]`. No other field reuses a table's name. Nodes, assets, elements and animations may have an optional `name`, for display and for hosts addressing them by name (§4); names need not be unique. Deleting or reordering renumbers, so authoring tools rewrite references on save, as glTF exporters do; deleting a node also removes or re-places the elements that name it.
+- **Unknown fields are ignored,** so additions are backward compatible: unknown element types, effect types, volume shapes, track target kinds, events and actions are accepted and skipped. Known ones are validated. Because unknown names otherwise fail silently, producers run the strict check before publishing (§5).
+- **Validation rules** beyond field shapes: every index is a whole number in range of the table its key names; each node has at most one parent and there are no cycles; a spatial sound (one with a `distance`) has a `node`; at most one collision, upright only (§2.3); one animation animates at most one camera's pose (§2.5). Assets nothing references are valid and not loaded.
+
+### 2.2 Assets and URLs
+
+- **Tables by data type** (`gsplat`, `image`, `audio`, `mesh`, `voxel`), not by use: an image is a skybox today and could light the scene later. A voxel asset's `url` names the `.voxel.json`; the `.bin` sits beside it. Asset tables give the server one place to rewrite URLs (CloudFront for `.ply`, same-origin proxying of the skybox for Safari CORS) and to sign them later.
+- **`baseUrl` plus relative URLs.** When settings are fetched, `baseUrl` defaults to the settings URL's directory, so the v3 runtime must keep that URL as resolution context. When settings are inline (server, bundled export, API), the producer sets `baseUrl` or uses absolute URLs. The viewer must never fall back to the document base: the server sets `<base href="/s/">`. A `createViewer` `baseUrl` option overrides the field.
+- **Offline export.** The zip export is exactly the `baseUrl` + relative URLs shape. The bundled single-file HTML needs `data:` URIs as first-class `url` values (never resolved against `baseUrl`); a splat asset's `format` says how to read one. base64 adds a third and the whole file is parsed at once, so the editor should steer multi-splat or long-audio exports to the zip variant.
+- **Formats are explicit.** A `gsplat` asset names its `format`: `sog`, `streamed-sog` (the `url` names the `lod-meta.json`), `ply`, `spz`, `lcc2` or `gsaf`. The viewer never infers a format from the url, as collision never infers mesh or voxel. Unknown formats are not loaded. Other tables hold one kind of data each, and images and audio identify themselves.
+- **Prefetch survives.** The page fetches `contentUrl` in `<head>` before settings resolve, as today. The bootstrap keeps `contentUrl` as a prefetch hint: the viewer matches it against `assets.gsplat` by URL and reuses the fetch for that asset, and ignores it if nothing matches. It is never an asset in its own right.
+
+### 2.3 Elements
+
+- **`splat`:** `{ node, gsplat, weight? }`. `weight` (0..1, default 1) is the one primitive for switching (one at 1, others 0), layers (each 0 or 1), blending (`w`, `1-w`) and crossfades (animated weights), via a per-instance uniform in the engine's work-buffer modifier, so two splats sharing an asset have independent weights. Multiple unified gsplat components sort together and share the budget. A weight is not a residency guarantee (§8). Weights switch splats only; annotations, sounds and triggers don't belong to a splat, and variants that switch them together are out of scope.
+- **`camera`:** `{ node, position, lookAt, fov, constraints? }`, a look-at pose in node space. A camera's `constraints` apply whenever it becomes the current camera, at start (`start.camera`) or through `setCamera`, so entering a room can tighten the orbit. Annotation views and animations keep the current camera's constraints.
+  - `modes`: the camera modes offered, from `orbit`, `fly`, `walk` (default all). The UI hides others, the API refuses them. Walk also needs collision.
+  - `mode`: the mode the viewer switches to when this camera becomes current, one of `modes`, so the starting mode is the home camera's. Required when `modes` is set, so nothing depends on their order; with no `modes`, the active mode is kept.
+  - `orbit.pitch` (elevation above the world horizon, degrees), `orbit.yaw` (degrees either side of this camera's view), `orbit.distance` (node units, min > 0), `orbit.pan` (default true). These map onto the engine `OrbitController`'s `pitchRange`, `yawRange` and `zoomRange`; pan is viewer logic. Constraints limit only what the user does (§2.5). Fly and walk limits are a follow-on.
+- **`sound`:** `{ node?, audio, gain, loop, autoplay, distance? }`. A `distance` makes the sound spatial: it sits at its node (then required) and is heard up to `distance` (node units). Without one it is non-spatial. `gain` (0..1) is its loudness and is animatable, so sounds fade with a track or a `set` action. The viewer picks the falloff: `maxDistance = distance`, a `linear` model (the only Web Audio model reaching silence), `refDistance` about a tenth of `distance`, `rollOffFactor: 1`. Sounds at one node share a `SoundComponent` as slots. `autoplay` means at the first user gesture; `autoplay: false` waits for `playSound`.
+- **`collision`:** `{ node, mesh }` or `{ node, voxel }`, the table naming the implementation (no extension sniffing). At most one entry for now. Its node's world transform may only rotate about the vertical axis, because `queryCapsule` assumes an upright capsule; a tilt means regenerating collision.
+- **`volume`:** `{ node, shape: 'box', size }` or `{ node, shape: 'sphere', radius }`, a region in node space for effects and triggers. Volumes may rotate freely.
+- **`effect`:** `{ volume, type, strength?, splats? }`, a built-in effect (`leaves`, `grass`, `water`, `flag`) animating the gaussians whose centres are inside the volume. `strength` (0..1) is animatable; `splats` limits it to some splats. One volume can drive several effects. Per-type parameters (speed, direction, a soft boundary) are defined after the phase 10 performance spike; unknown fields are ignored, so they are additive.
+- **`trigger`:** `{ volume, on: { enter, exit, click } }` (§2.6).
+- **`annotation`:** `{ node, position, title, text, view?, link?, on? }`. `view` is an optional inline pose, not a camera element. `link: { scene }` links to another scene, shown in the panel for the user to follow (§2.6). Selecting an annotation moves the camera to its `view`, if it has one (without, it shows the annotation in place), and runs `on.select`. The annotation API keeps addressing by index (`selectAnnotation(index)`, as released in 1.43.x), and also by name (§4).
+
+### 2.4 Rendering and background
+
+- **`rendering`:** `tonemapping`, `highPrecisionRendering`, `postEffects` (as v2's `postEffectSettings`) and `fog`.
+- **`fog`:** `{ color, distance }`: an exponential fog that is 95% opaque at `distance` world units (density `3 / distance`). It depends on nothing else, so adding or moving splats never changes existing fog; tools can suggest a starting distance from the scene's size. Splats are fogged per splat in `gsplatOutputVS`. The `CameraFrame` path's pass-through override of that chunk must apply fog itself (decode, `addFog`, re-encode); the stochastic compose pass needs a check that it passes linear view depth. The sky is not fogged, so tools should suggest a horizon-matching fog colour.
+- **`background`:** `color` plus an optional `skybox`. Both skybox types take `rotation` (degrees about the vertical axis, relative to the world), `brightness` and `contrast`.
+  - `{ type: 'image', image }`: `scene.skyboxRotation` and `scene.skyboxIntensity`; contrast needs a `skyboxPS` patch, where the viewer already patches.
+  - `{ type: 'dynamic', timeOfDay?, clouds?, cloudCoverage? }`: the engine's `DynamicSkyEffect`. `timeOfDay` (0–24) maps onto the sun's azimuth and elevation along a fixed arc; `clouds` is `none`, `flat` or `volumetric`; brightness maps to `luminance`. Contrast has no engine equivalent yet.
+
+### 2.5 Animations
+
+- **A track is self-contained:** `{ target, duration, loopMode, interpolation, smoothness?, keyframes: { times, values } }`. Its `duration` (seconds), `loopMode` (`none`, `repeat`, `pingpong`) and `interpolation` define its whole curve, so it means the same in any animation and can be copied between them. Keyframe times lie within `duration`. `repeat` builds a looping spline over `duration` (as `CubicSpline.fromPointsLooping` does today), so a 2 s repeating track plays ten times in a 20 s animation.
+- **An animation** groups tracks on one clock: `{ name?, duration, loopMode, tracks, markers?, on? }`. `duration` and `loopMode` drive the clock and are required, like a track's: nothing is inferred from the tracks or their order, and tools write them (usually the main track's). No two tracks in an animation write the same value on the same target, since they start together and couldn't be ordered. It is one level deep: no clips placed on a timeline, no nesting, no offsets.
+- **How the loops combine,** in two steps. The animation's clock turns elapsed time into clock time within its `duration`: `none` stops at the end, `repeat` wraps to 0, `pingpong` runs forward then backward. Each track then turns clock time into its own time within its `duration`: `none` holds the last value, `repeat` wraps, `pingpong` bounces. When a track's duration and loop mode match the clock's, the two steps act as one loop, which is what the default gives. Mixed combinations are defined but are the author's choice: a 5 s `none` track in a 20 s `pingpong` animation plays over the first 5 s, holds, and on the way back holds until the clock returns to 5 s, then plays backward.
+- **All times are in seconds,** as in glTF: keyframe times, durations and marker times alike, so there is no `frameRate`. Editors can still show and snap to frames on their timelines; video export samples the animation at its own frame rate.
+- **Targets:** `{ camera }`, `{ splat }`, `{ sound }`, `{ effect }`, or `{ setting: path }` for a scene-wide section (`background.skybox`, `rendering.fog`), the equivalent of glTF's `KHR_animation_pointer`. `{ node }` is reserved for transforms.
+- **Values** are named relative to the target: `position` and `lookAt` (3 per key, together), `fov` and `fade` on a camera; `weight` on a splat (timelapses are weight tracks) and `time` on an animated (GSAF) splat; `gain` on a sound; `strength` on an effect; numeric settings such as `timeOfDay`, `cloudCoverage` and fog `distance`.
+- **`interpolation`:** `step`, `linear` or `spline`, required on every track (`smoothness`, default 1, for spline). `step` is now implemented; v2 validated it but always played spline.
+- **Cuts:** times are non-decreasing, and two keys at the same time are an instant jump: on a camera, the first key ends one shot and the second starts the next, and the viewer splits the curve there. At most two keys share a time, with a key before and after.
+- **Fade:** a camera's `fade` (0 clear, 1 black) is drawn into the frame, so captures and video include it. A fade through black around a cut is a fade track beside the camera track.
+- **One writer per value.** Each value (a splat's `weight`, a sound's `gain`, a camera's pose) has one writer at a time: the last to start, whether an animation or a `set`. A new writer silences the previous one on that value only: an animation silenced on a value stays silent there until it is restarted, while its other tracks play on. A `set` holds its final value; stopping an animation leaves its values where they are.
+- **Seeking** samples the animation's tracks at the new time and applies only the values it still writes; values another writer has taken stay with that writer, and restarting the animation takes them back. Markers fire only when playback passes them, never when seeking or jumping past them, so state that must be right after a seek belongs in a track (a weight change) and markers carry one-off events (a sound cue, a host notification).
+- **The timeline.** Each animation is `controllable` or not. Controllable animations are listed by `name` in the built-in timeline's dropdown; the timeline's controls (play, pause, seek, and the playback API's `seek`, `animationPaused`, `animationTime`) act only on the selected one, and selecting one starts or stops nothing. Others run in the background, controlled only through events and the API, so an ambient loop never takes the controls. `start.timeline` picks the first selection; when an event starts a controllable animation, the timeline selects it, since the user just asked for it. The dropdown shows only when there is more than one controllable animation.
+- **The view.** An animation with camera pose tracks drives the displayed view while it plays, and only one does at a time, even if two target different cameras: the last one started takes the view. One animation drives at most one camera's pose. When the user takes the camera, only the animation driving the view pauses, controllable or not, and its `interrupt` event fires; everything else keeps playing. Play on that animation resumes it from its pose at that time and takes the view back.
+- **Animated splats (GSAF)** are driven by a `time` track on the splat: seconds into its sequence, with the frame due at that time shown (frames aren't interpolated). A linear 0 → D track over D seconds plays the sequence at its natural speed; other keys give slow motion, holds or eases. With no `time` track a sequence shows its first frame: there is no hidden clock. A sequence synced to a camera tour is a `time` track in the tour's animation; an independent one is its own animation, controllable or not. Forward playback is cheap, but the decoder replays from the last keyframe to go back, so `pingpong`, reverse keys and backward seeks cost heavy decoding; tools should warn. On WebGL a sequence shows its first frame only, as today.
+- **Camera handoff.** Constraints limit only what the user does; they never clamp an animation's poses or an annotation's view. When a camera animation ends or is interrupted, or after moving to an annotation's view, the camera stays where it is, and the current camera's constraints apply to the user from there, the first input bringing the camera within them. Animations and annotations never change the current camera; `setCamera` and `start.camera` do, and switch to that camera's `mode`. When a camera animation plays from the start, the home camera's `mode` takes effect when the user first takes over.
+
+### 2.6 Events and actions
+
+Sources run action lists from an `on` map, in order. All declarative, no scripting.
+
+| Source | Events |
+| --- | --- |
+| `elements.trigger[i]` | `enter`, `exit` (the viewer camera in any mode; `enter` fires on the first frame if it starts inside), `click` (the click's pick hit lands inside the volume) |
+| `elements.annotation[i]` | `select`, `deselect` |
+| `animations[i]` | `end`, `interrupt`, and `markers: [{ time, actions }]` (seconds) |
+
+| Action | Parameters |
+| --- | --- |
+| `playAnimation`, `stopAnimation` | `animation`; playing a controllable animation selects it in the timeline |
+| `playSound`, `stopSound` | `sound` |
+| `set` | `target` (as a track's), `values`, optional `duration` (seconds) to move there |
+| `setCamera` | `camera`: makes it current, with its pose and constraints |
+| `selectAnnotation` | `annotation` |
+| `openScene` | `scene`: another scene's id, resolved by the host |
+| `custom` | `name`: notifies the host only |
+
+- **`set`** changes any value a track can animate, using the same targets and value names: `{ "action": "set", "target": { "splat": 1 }, "values": { "weight": 1 }, "duration": 0.5 }`. A single-number value is a number, a multi-number value an array. Splat switches, sound fades, effect strength and settings such as `timeOfDay` all go through it.
+- **Sequencing** is markers on an animation's clock and `on.end` chaining; there are no delays or scripts.
+- **Links go to other scenes only.** An annotation `link` and `openScene` name a scene by id, never a URL. The host resolves ids through the `sceneUrl` option (§4): superspl.at maps an id to its own scene page, and a self-hosted site can map ids to its own pages. Without a resolver, as in a standalone export, links are hidden and `openScene` only notifies the host. The format can't point outside what the host allows, so there are no external URLs to police.
+- **Camera ownership:** a `select` or trigger action that plays a camera animation takes the camera; tools should warn when they set one up.
+- **Growth, each step additive:** more sources (timers, proximity, scene `on.start`, reserved); more actions (`setCameraMode`); then named flags with an optional `when` condition. Loops, expressions and scripting stay out; hosts take over through the API.
+
+### 2.7 Start and dropped fields
+
+- **`start`:** `{ camera?, animations?, timeline? }`. `camera` indexes `elements.camera`; `animations` lists the animations started together on load (order doesn't matter), each run as a `playAnimation` action; `timeline` is the controllable animation the timeline shows first, and without it the timeline starts hidden. The home camera is the initial pose, sets the initial constraints and mode, and is what `resetCamera()` returns to. `camera` is required when the scene has a splat, so the opening view never depends on the splats' bounds; only an empty scene has none.
+- **Dropped:** `startMode` (`'annotation'` was inert), `annotations[].extras`, the `initial` wrapper on poses, the dead `background.skyboxUrl`, `soundUrl`, and `hasStartPose`, which becomes web-editor document metadata.
+
+### 2.8 Behaviour examples
+
+These pin down how the rules above combine; each becomes a runtime test.
+
+- **Weight-only timelapse.** `animations[0]` has weight tracks on four splats and no camera track; it is controllable, in `start.animations` and `start.timeline`. The timeline shows it and seeking scrubs through the seasons, while the user orbits freely within the home camera's constraints. Dragging doesn't pause it and nothing fires `interrupt`, because it never had the view.
+- **Tour interrupted by navigation.** A controllable tour, started and selected at load, drives camera 0's pose. The user drags: the tour pauses, `interrupt` fires, and the user orbits from where the camera is under the current camera's constraints (the home camera's), the first input bringing it within them. Play resumes the tour from where it paused, returning the camera to the tour's pose at that time.
+- **Tour beside an independent sequence.** A controllable tour and a controllable GSAF walk cycle (its own animation, a `time` track) both start at load, with the tour selected. Dragging pauses only the tour; the walk keeps going. Choosing the walk in the dropdown makes the controls act on it; choosing the tour again and pressing play resumes the tour and takes the view back. Had the walk's `time` track been in the tour's animation, they would share one clock, one timeline entry and one pause.
+- **Trigger overriding an animated value.** A playing animation's track writes splat 1's `weight`. A trigger's `enter` runs `set` weight 0 over 0.5 s: the `set` is the newer writer, so the weight fades to 0 and stays there, and the animation's weight track stays silent on that value until the animation is restarted, while its other tracks play on. `exit` running `set` weight 1 doesn't revive the track either.
+- **Deleting an element during playback.** Studio deletes `elements.splat[0]` while an animation with tracks on splats 0 and 1 plays. Studio rewrites references: the splat 0 track goes, and the splat 1 track now targets splat 0. `applySettings` sees the splat array and the animation change. The deleted splat's entity goes; the old splat 1, now at index 0, keeps its cached data but its runtime state (a weight set at runtime) resets. Editing the animation is a property edit, so it keeps playing at its current time with its rewritten tracks.
+
+## 3. Migration from v2
+
+Mechanical and deterministic; v2 indices stay v3 indices. One top-level node with an identity transform holds everything, so world-space positions are unchanged and the scene has a node to reorient it by. Every asset table has at most one entry, at index 0. Every v2 document stays loadable. Migration needs the bootstrap's asset URLs as well as the v2 object, and for an animated GSAF its sequence's duration, so `importSettings` gains an optional second argument carrying them; the output depends only on these inputs.
+
+| v2 | v3 |
+| --- | --- |
+| `tonemapping`, `highPrecisionRendering`, `postEffectSettings` | `rendering.*`, `rendering.postEffects` |
+| bootstrap `skyboxUrl` | `assets.image[0]` + `background.skybox: { type: 'image', image: 0 }` |
+| `soundUrl` | `assets.audio[0]` + `elements.sound[0]` with no node or distance (non-spatial), `gain: 1`, looping, autoplay |
+| bootstrap `contentUrl` | `assets.gsplat[0]`, its `format` read from the url's extension (the only place a format is inferred, once, at migration) + `elements.splat[0]` on node 0, weight 1 |
+| an animated GSAF `contentUrl` | as above, plus a controllable animation with a linear, repeating `time` track over the sequence's duration, in `start.animations` and `start.timeline`. The duration is in the GSAF file, not the settings, so the viewer reads the sequence's header (which it loads first anyway) and passes the duration to migration. No backfill: producers can't write v3 before a viewer that reads it has shipped, so a backfill would leave these scenes on their first frame in between. GSAF is a preview with two or three published scenes |
+| bootstrap `collisionUrl` | `assets.mesh[0]` (`.glb`) or `assets.voxel[0]` + `elements.collision[0]` on node 0 |
+| `cameras[i].initial` | `elements.camera[i]` on node 0, `target` renamed `lookAt` |
+| `annotations[i]` | `elements.annotation[i]` on node 0, minus `extras`; `camera.initial` becomes `view`, `target` renamed `lookAt` |
+| `animTracks[i]` | animation `i`, controllable, named after the track, with one track on camera 0 keeping `duration`, `loopMode`, `smoothness` and its values (`target` renamed `lookAt`), with keyframe times converted from frames to seconds (`time / frameRate`); `interpolation: 'spline'`, as v2 played. v2's `duration` is already in seconds; when a repeating track's last key falls exactly on it, v2 loops over one extra frame, so migration adds `1 / frameRate` to the track's `duration` (the spline's period). The animation gets v2's `duration` (the clock, which wraps there in v2) and `loopMode`, so playback is unchanged. A camera is created from the first key if v2 has none |
+| `cameras[0]` implicit home view / `startMode: 'animTrack'` | `start.camera: 0` (camera 0 is always created when there is a splat) / `start.animations: [0]`, `start.timeline: 0` |
+
+## 4. Runtime and API
+
+v3 builds on `createViewer` and `ViewerHandle` (#301) and the shared control API, where the built-in UI and hosts use the same commands and state (#302).
+
+- **`applySettings(next)`** is the runtime: it compares `next` with the last applied settings and updates what changed. Startup calls it once, so loading and live editing share one path. Scene-wide sections re-apply whole; nodes and each element array are compared by index; hosts produce immutable updates, so "changed" is a reference check. Per-section setters sit underneath and are public where needed (`setSplatWeight`).
+- **Splats are cached by asset URL,** so renumbering or rebuilding an entity never reloads a splat's data. That keeps data, not runtime state; the next rule covers state.
+- **What live edits keep.** Editing a property keeps runtime state: playback, selection, trigger state and values set at runtime. Editing an authored value re-applies that value only, so changing an annotation's title doesn't reset a sound fade, while changing a splat's `weight` shows the new weight. Adding, removing or reordering entries resets the runtime state of the entries whose index changed: a removed animation stops, and the selection clears if its annotation goes.
+- **Telling moves from edits.** Comparing entries by index can't tell a swap from two edits, so `applySettings(next, { remap })` takes an optional map from old to new index for each table, which Studio builds from its internal ids. Without one the rule is deliberately coarse: when a table's length changes, every entry in it resets its runtime state; otherwise changes are property edits. The saved format still has no ids.
+- **Authoring tools keep their own state** and pass v3 to `applySettings`. Studio's state can be the v3 document plus a side table of internal ids (for selection and undo across renumbering) and editor metadata.
+- **API additions:** `setSplatWeight(i, w)`, `splats`, `playAnimation(i)`, `runActions(list)`, `animations` (each with its `controllable` flag and whether it is playing), `timelineAnimation` (reports and sets the timeline's selection, which `seek`, `animationPaused` and `animationTime` follow), and `events` reporting every event and action, including `custom`.
+- **Hosts can address by name.** Methods taking an index (`playAnimation`, `selectAnnotation`, `setCamera` and so on) also accept a `name`. A name must match exactly one entry in its table; no match, or more than one, is an error reported to the host, never a guess. A host page then survives an author reordering and republishing, as long as the names it uses stay unique. The format itself stays index-only.
+- **`/authoring` subpath**, never loaded by the published page: camera pose get/set, `pick(x, y)`, raw-buffer and full-detail frame capture, gizmo helpers.
+- **`sceneUrl(id)`** option, resolving scene ids in annotation links and `openScene` to URLs (§2.6). superspl.at sets it; without it, scene links are hidden.
+- **`resolveFile(path)`** option, so a host can back the viewer with a folder on disk. Streamed SOG chunks are fetched by the engine, which may need a change; establish that first.
+
+Runtime implications:
+
+- **Loads, readiness, progress:** per-asset entities with cancellation and teardown (keep #301's guarantees); define which assets gate `loaded`, how zero-weight assets participate, what captures wait for, and an aggregate progress.
+- **Scene bounds** are the union of all splats in world space, recomputed on change.
+- **Collision queries** go through the inverse of its node's world transform.
+- **Today's fixed state becomes re-applicable:** the `CameraManager` closure (start camera, track), skybox load, annotations, orbit limits (hardcoded in `orbit-controller.ts`) and the single `new Audio()` sound.
+- **Dynamic sky:** needs `CameraFrame` even with post effects off. The viewer holds clouds still (`windSpeed: 0`) so on-demand rendering and captures stay deterministic, leaves haze off (it leaves splats unfogged), lowers volumetric cloud quality on weak devices, and falls back to flat clouds or the baked `envAtlas` in XR.
+- **Effects render continuously** while visible, with per-gaussian work in the work-buffer modifier. That is their main cost: the quality module must be able to reduce or disable them. Effect time comes from the capture clock during captures.
+- **Triggers are cheap:** a point-in-volume test when the camera moves and a ray test on click.
+
+## 5. Schema ownership and version skew
+
+- The viewer owns the schema; `splat-transform`, the editor and the monorepo import it. Validators stay hand-written asserts, not zod; the monorepo keeps its zod validator for itemised errors.
+- **Limits are a separate, opt-in pass** (`validateSettings(x, { limits: true })`); shape validation accepts everything ever published. v3 adds limits on nodes and depth, splats, sounds, volumes, effects (and gaussians in effect volumes), triggers and actions per list.
+- **The viewer reads v3 before any producer writes it.** It keeps reading v2 indefinitely through migration. There is no v3 → v2 down-conversion: a producer writing v3 for an older bundled viewer must fail loudly. Shape validation ignores unknown names, so on its own it can't catch a newer feature: producers also run the strict check (`validateSettings(x, { strict: true })`) against the target viewer's schema, which rejects any element type, effect type, volume shape, target, value, event or action that viewer doesn't support. `writeHtml` already validates against the bundled schema and adds `strict`. Exports record the viewer and settings versions.
+- `ExperienceSettings` becomes the v3 type, with `ExperienceSettingsV2`/`V3` aliases for producers still writing v2.
+
+## 6. Phasing
+
+Prerequisites: the shared control API (phase 3c) completes; the React binding is optional and not a prerequisite.
+
+| # | Change |
+| --- | --- |
+| 5 | v3 schema, migration and `applySettings`, single splat: assets, `baseUrl`, rendering with fog, skybox (image and dynamic), nodes, elements without volumes, animations (with `time` tracks for GSAF), controllable animations and the timeline dropdown, `start`. Bootstrap URLs demoted to overrides |
+| 5b | Live editing of every section, `/authoring`, `resolveFile` (can start earlier) |
+| 6 | Multiple splats: union bounds, aggregated progress, add/remove through `applySettings`; editor authoring and export land together |
+| 7 | Runtime weights through the work-buffer modifier; measure cost and quality |
+| 8 | Spatial and multiple sounds |
+| 9 | Events: triggers and volumes, annotation and animation events, markers, actions, host hooks |
+| 10 | Gaussian effects through the work-buffer modifier, after a performance spike; shares work with phase 7 |
+
+## 7. Follow-ons
+
+| Feature | Shape |
+| --- | --- |
+| Fly and walk limits | `fly` and `walk` beside `orbit` in a camera's `constraints`; they bound a position, so they need their own design |
+| Node animation | `transform.position`, `.rotation`, `.scale` on a `{ node }` target (parent space; rotation by quaternion) |
+| New post effects, LUT | new keys in `rendering.postEffects`; a LUT needs an asset and a file format (`.cube` needs its own table, a strip fits `image`) |
+| Gaussian transitions and reveals | new effect types and animatable values (dissolve, scatter, reveal) on the one rendered scene |
+| More volume shapes | new `shape` values, painted selections |
+| Buttons | top-level `buttons: [{ label, icon?, type, initial?, on }]` (`type` is `press` or `toggle`) with `press`, `activate` and `deactivate` events, shown in a bar by the built-in UI and exposed to hosts as `buttons` and `pressButton(i)`. Layer toggles, variant switches and camera or animation pickers are all buttons; exclusive groups come with them |
+| Event system growth | §2.6 |
+
+## 8. Open questions
+
+1. **Weights:** cost of animated weights, and whether alpha crossfade looks acceptable or blending wants something depth-aware.
+2. **Residency:** are hidden splats loaded and kept? Do `weight: 0` splats count in the bounds (lean yes)?
+3. **"Full detail" for captures** of streamed content: what a capture waits for, and for how long.
+4. **Engine checks:** fog in the `CameraFrame` override and the stochastic renderer; weights and effects on the stochastic renderer's direct path, which bypasses the work buffer; contrast for the dynamic sky; `resolveFile` with streamed chunks; the dynamic sky in XR.
+5. **Editor `tonemapping: 'none'`:** deliberate, or adopt the shared default (`'linear'`)?
+6. **Bound camera `fov` values in tracks** to `CAMERA_FOV_RANGE`? Only together with the monorepo, after checking published animations.
+7. **Legacy `window.*` hooks:** keep until thumbnail and telemetry consumers have a supported migration.
+
+## 9. Out of scope
+
+- Multiple scenes or backgrounds; several splats compose within one scene.
+- Merging settings or layers from several tools: one document, last write wins, and tools detect changes made since they loaded it.
+- Non-uniform scale; more than one collision; tilted collision.
+- Variants that switch annotations, sounds or triggers along with splats; weights switch splats only.
+- On-screen buttons and control groups (§7).
+- Crossfades between two camera shots (they need two renders).
+- Scripting: loops, expressions, general logic.
+- Links to arbitrary external URLs; links go to other scenes, resolved by the host (§2.6).
+- Capability profiles in the format; signed URLs (straightforward later with asset tables); web-component and other framework bindings; server-side rendering of a React binding.
