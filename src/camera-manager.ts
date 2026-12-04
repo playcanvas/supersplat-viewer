@@ -122,6 +122,12 @@ class CameraManager {
     enterAnim: () => void;
 
     /**
+     * Starts over from a camera, as the constructor does: it becomes current, and the view cuts to
+     * its pose in its own mode, or to the animation driving the view.
+     */
+    restart: (camera: HomeCamera | null, startInAnim: boolean) => void;
+
+    /**
      * Moves the view to a pose in world space, orbiting from there where the current camera
      * offers orbit, without changing the current camera. For authoring tools.
      */
@@ -443,6 +449,18 @@ class CameraManager {
 
         this.enterAnim = () => {
             if (viewPose()) state.cameraMode = 'anim';
+        };
+
+        this.restart = (camera: HomeCamera | null, startInAnim: boolean) => {
+            current = camera;
+            resetCamera.copy(toCamera(camera));
+            applyConstraints();
+            events.fire('orbitTarget:clear');
+            sourcesByMode[state.cameraMode]?.cancel();
+            const mode = startInAnim ? 'anim' : defaultMode();
+            if (state.cameraMode !== mode) state.cameraMode = mode;
+            this.camera.copy(resetCamera);
+            this.snap();
         };
 
         this.goto = (position: Vec3, lookAt: Vec3, fov: number, transition = true) => {

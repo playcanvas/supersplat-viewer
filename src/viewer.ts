@@ -36,7 +36,7 @@ import { AnimationPlayer } from './animation/animation-player';
 import { CameraManager, isWalkAllowed } from './camera-manager';
 import type { AnnotationView, HomeCamera } from './camera-manager';
 import type { ViewPose } from './cameras/anim-controller';
-import type { Camera } from './cameras/camera';
+import { Camera } from './cameras/camera';
 import { Capture } from './capture';
 import type { CaptureResult } from './capture';
 import type { Collision } from './collision';
@@ -294,6 +294,9 @@ const anyPostEffectEnabled = (settings: PostEffects): boolean => {
 
 const vec = new Vec3();
 
+// The view an authoring tool places
+const editCamera = new Camera();
+
 // post effects with every effect off, for the nofx flag when the dynamic sky still needs a frame
 const disabledPostEffects: PostEffects = {
     sharpness: { enabled: false, amount: 0 },
@@ -336,9 +339,22 @@ class Viewer {
 
     cameraFrame: CameraFrame;
 
-    inputController: InputController;
+    /** The visitor's input; null while an authoring tool edits the scene. */
+    inputController: InputController | null = null;
 
     cameraManager: CameraManager;
+
+    /**
+     * Whether an authoring tool is editing the scene ({@link setMode}): it places the view, nothing
+     * plays, and the built-in controls and visitor input are off.
+     */
+    private editing = false;
+
+    /** The view an authoring tool placed, in world space, while editing. */
+    private editView: { position: Vec3; target: Vec3; fov: number; reach: number } | null = null;
+
+    /** Collision data, once attached; the visitor's input takes it when it is created. */
+    private collision: Collision | null = null;
 
     picker: ScenePicker;
 
@@ -597,7 +613,9 @@ class Viewer {
             }
         });
 
-        const applyCamera = (camera: Camera) => {
+        // `reach` widens the clipping planes to a radius about the scene's center, for an editor's
+        // widgets around the scene
+        const applyCamera = (camera: Camera, reach = 0) => {
             const cameraEntity = global.camera;
 
             cameraEntity.setPosition(camera.position);
@@ -607,7 +625,7 @@ class Viewer {
             cameraEntity.camera.horizontalFov = graphicsDevice.width > graphicsDevice.height;
 
             // fit clipping planes to bounding box
-            const boundRadius = sceneBound.halfExtents.length();
+            const boundRadius = Math.max(sceneBound.halfExtents.length(), reach);
 
             // calculate the forward distance between the camera to the bound center
             vec.sub2(sceneBound.center, camera.position);
@@ -640,6 +658,17 @@ class Viewer {
                 return;
             }
 
+            // an authoring tool places the view while it edits
+            if (this.editing) {
+                const view = this.editView;
+                if (view) {
+                    editCamera.fov = view.fov;
+                    editCamera.look(view.position, view.target);
+                    applyCamera(editCamera, view.reach);
+                }
+                return;
+            }
+
             if (this.inputController && this.cameraManager) {
                 // update inputs
                 this.inputController.update(deltaTime, this.cameraManager.camera.distance);
@@ -659,8 +688,9 @@ class Viewer {
 
         // update state on first frame
         events.on('firstFrame', () => {
-            // start.animations start together; the vr flag's prompt waits over a still camera
-            if (!(config.noanim || config.vr)) {
+            // start.animations start together; the vr flag's prompt waits over a still camera, and
+            // nothing plays while an authoring tool edits
+            if (!(config.noanim || config.vr || this.editing)) {
                 for (const index of this.settings.start?.animations ?? []) this.player.play(index);
                 this.syncTimeline();
             }
@@ -864,11 +894,11 @@ class Viewer {
             };
             // for development pages (the bench measures pick noise), as splatRenderer:ready
             events.fire('picker:ready', this.picker);
-            this.inputController = new InputController(global, this.picker);
+            if (!this.editing) this.inputController = new InputController(global, this.picker);
 
             // the start animations take their first pose now, paused until the first frame; the
             // camera starts in the view of the one driving it
-            for (const index of this.settings.start?.animations ?? []) {
+            for (const index of this.editing ? [] : (this.settings.start?.animations ?? [])) {
                 this.player.play(index);
                 this.player.pause(index);
             }
@@ -951,7 +981,8 @@ class Viewer {
             // walkAllowed = walk mode is offered to the user; requires both
             // collision data and a scene large enough to walk around in.
             attachCollision = (collision: Collision) => {
-                this.inputController.collision = collision;
+                this.collision = collision;
+                if (this.inputController) this.inputController.collision = collision;
                 this.cameraManager.setCollision(collision);
                 this.xr.setCollision(collision);
                 if (this.navCursor) {
@@ -1160,10 +1191,13 @@ class Viewer {
     /** The view's pose: world space, or the local space of `node`. For authoring tools. */
     getViewPose(node?: number): CameraPose {
         this.requireLoaded('getViewPose');
+        // while editing, the view the tool placed
+        const view = this.editing ? this.editView : null;
         const { camera } = this.cameraManager;
-        const position = camera.position.clone();
+        const position = view ? view.position.clone() : camera.position.clone();
         const lookAt = new Vec3();
-        camera.calcFocusPoint(lookAt);
+        if (view) lookAt.copy(view.target);
+        else camera.calcFocusPoint(lookAt);
         if (node !== undefined) {
             const inverse = new Mat4().copy(this.graph.entity(node).getWorldTransform()).invert();
             inverse.transformPoint(position, position);
@@ -1172,8 +1206,85 @@ class Viewer {
         return {
             position: [position.x, position.y, position.z],
             lookAt: [lookAt.x, lookAt.y, lookAt.z],
-            fov: camera.fov
+            fov: view ? view.fov : camera.fov
         };
+    }
+
+    /**
+     * Edit or play, for authoring tools. Editing, the tool places the view ({@link setEditView}),
+     * every animation stops with the document's values back, and the built-in controls, the
+     * annotations and the visitor's input are off. Playing starts the experience again as a
+     * visitor gets it: the start camera, the start animations from 0, the controls. Takes effect
+     * at once, or when the scene loads.
+     *
+     * @param mode - 'edit' or 'play'.
+     */
+    setMode(mode: 'edit' | 'play'): void {
+        this.requireAlive('setMode');
+        const editing = mode === 'edit';
+        if (editing === this.editing) return;
+        this.editing = editing;
+        const { app, root, state } = this.global;
+        root.classList.toggle('sse-editing', editing);
+        this.global.events.fire('authoringMode:changed', mode);
+        app.renderNextFrame = true;
+        // before the scene has loaded, the load reads the flag
+        if (!this.cameraManager) return;
+        if (editing) {
+            this.inputController?.destroy();
+            this.inputController = null;
+            state.selectedAnnotation = null;
+            this.resetAnimations();
+        } else {
+            this.inputController = new InputController(this.global, this.picker);
+            if (this.collision) this.inputController.collision = this.collision;
+            this.restart();
+        }
+    }
+
+    /**
+     * Places the view while editing, in world space.
+     *
+     * @param position - The eye.
+     * @param target - The point looked at.
+     * @param fov - Field of view, degrees.
+     * @param reach - A radius about the scene's center that the clipping planes keep in view, for
+     * the tool's widgets around the scene.
+     */
+    setEditView(position: ArrayLike<number>, target: ArrayLike<number>, fov: number, reach = 0): void {
+        this.requireAlive('setEditView');
+        this.editView = {
+            position: new Vec3(position[0], position[1], position[2]),
+            target: new Vec3(target[0], target[1], target[2]),
+            fov,
+            reach
+        };
+        this.global.app.renderNextFrame = true;
+    }
+
+    // Every animation stops, and the values they wrote go back to the document's
+    private resetAnimations() {
+        this.player.setAnimations(this.settings.animations ?? [], true);
+        this.animatedSky = {};
+        this.animatedFogDistance = null;
+        this.applySkyValues(this.settings.background.skybox);
+        this.applyFog();
+        this.placeSplat();
+        this.sequence?.setTime(0);
+        this.syncTimeline(this.settings.start?.timeline ?? null);
+    }
+
+    // The experience from its start, as the load begins it: the start camera current, the start
+    // animations playing from 0, and the view in the start camera's or the view animation's pose
+    private restart() {
+        const { config } = this.global;
+        this.resetAnimations();
+        this.currentCamera = this.settings.start?.camera ?? 0;
+        if (!(config.noanim || config.vr)) {
+            for (const index of this.settings.start?.animations ?? []) this.player.play(index);
+        }
+        this.syncTimeline();
+        this.cameraManager.restart(this.homeCamera(), this.player.view !== null);
     }
 
     /** Moves the view to a pose in world space, or in the local space of `node`. */
@@ -1270,7 +1381,7 @@ class Viewer {
         if (!Number.isFinite(x) || !Number.isFinite(z)) {
             throw new Error('setMoveInput: axes must be finite numbers');
         }
-        this.inputController.setMoveInput(Math.max(-1, Math.min(1, x)), Math.max(-1, Math.min(1, z)));
+        this.inputController?.setMoveInput(Math.max(-1, Math.min(1, x)), Math.max(-1, Math.min(1, z)));
     }
 
     async requestFullscreen(): Promise<void> {

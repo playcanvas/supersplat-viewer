@@ -162,6 +162,14 @@
         pointer-events: auto;
     }
 
+    // an authoring tool editing the scene (setMode): only the scene and the loading bar show
+    &.sse-editing {
+        .sse-sceneLayer,
+        .sse-ui > :not(.sse-loadingWrap) {
+            display: none !important;
+        }
+    }
+
     // keycap, after the studio's navigation guide, for the controls hint
     .sse-key {
         display: inline-flex;

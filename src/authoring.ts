@@ -1,13 +1,36 @@
 // The `/authoring` entry: what tools that edit a scene need from a viewer, beyond what a host
 // page uses. The published page never loads it.
 
+import type { Entity, Vec3 } from 'playcanvas';
+
+import { TrackCurve } from './animation/track-curve';
 import { AUTHORING } from './authoring-key';
-import type { CameraPose } from './settings';
+import type { CameraPose, Track } from './settings';
 import type { ViewerHandle } from './types';
+
+type AuthoringMode = 'edit' | 'play';
 
 type AuthoringMethods = {
     getViewPose(node?: number): CameraPose;
     setViewPose(pose: CameraPose, node?: number, transition?: boolean): void;
+    setMode(mode: AuthoringMode): void;
+    setEditView(position: ArrayLike<number>, target: ArrayLike<number>, fov: number, reach?: number): void;
+    camera: Entity;
+    nodeEntity(node: number | undefined): Entity;
+    toWorld(node: number | undefined, point: ArrayLike<number>): Vec3;
+};
+
+/** What an editor draws its widgets with: the viewer's own engine objects. */
+type EditorScene = {
+    /** The camera entity that renders the view, in both modes. */
+    camera: Entity;
+    /**
+     * A node's entity, which places everything on the node; the scene's root for a node that
+     * doesn't exist. The viewer updates it in place as the document's nodes change.
+     */
+    nodeEntity(node: number | undefined): Entity;
+    /** A point from a node's space into world space. */
+    toWorld(node: number | undefined, point: ArrayLike<number>): Vec3;
 };
 
 const methods = (viewer: ViewerHandle): AuthoringMethods => {
@@ -17,7 +40,8 @@ const methods = (viewer: ViewerHandle): AuthoringMethods => {
 };
 
 /**
- * The view's current pose, to set a camera from what the user is looking at.
+ * The view's current pose, to set a camera from what the user is looking at. While editing, the
+ * view {@link setEditView} placed.
  *
  * @param viewer - A loaded viewer.
  * @param node - A node to express the pose in its local space, as a camera on that node stores
@@ -28,7 +52,7 @@ const getViewPose = (viewer: ViewerHandle, node?: number): CameraPose => methods
 
 /**
  * Moves the view to a pose, orbiting from there where the current camera offers orbit. The
- * current camera stays current.
+ * current camera stays current. For play mode; while editing, the tool places the view.
  *
  * @param viewer - A loaded viewer.
  * @param pose - Position, look-at point and fov (degrees).
@@ -38,4 +62,68 @@ const getViewPose = (viewer: ViewerHandle, node?: number): CameraPose => methods
 const setViewPose = (viewer: ViewerHandle, pose: CameraPose, options: { node?: number; transition?: boolean } = {}) =>
     methods(viewer).setViewPose(pose, options.node, options.transition);
 
-export { getViewPose, setViewPose };
+/**
+ * Edit or play. Editing, the tool places the view with {@link setEditView}, every animation stops
+ * with the document's values back, and the built-in controls, the annotations, sound and the
+ * visitor's input are off. Playing starts the experience again as a visitor gets it: the start
+ * camera, the start animations from 0, the controls. May be called before the scene loads.
+ *
+ * @param viewer - A viewer.
+ * @param mode - 'edit' or 'play'.
+ */
+const setMode = (viewer: ViewerHandle, mode: AuthoringMode) => methods(viewer).setMode(mode);
+
+/**
+ * Places the view while editing.
+ *
+ * @param viewer - A viewer.
+ * @param position - The eye, world space.
+ * @param target - The point looked at, world space.
+ * @param fov - Field of view, degrees.
+ * @param reach - A radius about the scene's center that the clipping planes keep in view, so the
+ * tool's widgets around the scene are drawn. The scene's own radius when smaller.
+ */
+const setEditView = (
+    viewer: ViewerHandle,
+    position: ArrayLike<number>,
+    target: ArrayLike<number>,
+    fov: number,
+    reach?: number
+) => methods(viewer).setEditView(position, target, fov, reach);
+
+/**
+ * The viewer's engine objects an editor draws its widgets with.
+ *
+ * @param viewer - A viewer.
+ * @returns The camera entity, node entities and a node-to-world transform.
+ */
+const getEditorScene = (viewer: ViewerHandle): EditorScene => {
+    const { camera, nodeEntity, toWorld } = methods(viewer);
+    return { camera, nodeEntity, toWorld };
+};
+
+/**
+ * A track's values at times on its own clock, as the viewer plays them: for drawing an animated
+ * camera's path.
+ *
+ * @param track - The track.
+ * @param times - Seconds, each mapped by the track's loop mode into its duration.
+ * @returns For each time, each value the track writes by name.
+ */
+const sampleTrack = (track: Track, times: readonly number[]): Record<string, number[]>[] => {
+    const curve = new TrackCurve(track);
+    const result: number[] = [];
+    return times.map((time) => {
+        curve.evaluate(time, result);
+        const values: Record<string, number[]> = {};
+        let offset = 0;
+        curve.names.forEach((name, i) => {
+            values[name] = result.slice(offset, offset + curve.sizes[i]);
+            offset += curve.sizes[i];
+        });
+        return values;
+    });
+};
+
+export type { AuthoringMode, EditorScene };
+export { getEditorScene, getViewPose, sampleTrack, setEditView, setMode, setViewPose };

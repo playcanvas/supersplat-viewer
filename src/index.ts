@@ -540,15 +540,24 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
             sound.loop = soundElement.loop;
             sound.volume = soundElement.gain;
         });
+        // an authoring tool editing the scene keeps it quiet; playing again waits for a click
+        let editing = false;
         const unlock = () => {
+            if (editing) return;
             void sound?.play();
+            root.removeEventListener('click', unlock, { capture: true });
         };
-        root.addEventListener('click', unlock, {
-            capture: true,
-            once: true
+        root.addEventListener('click', unlock, { capture: true });
+        const modeChanged = events.on('authoringMode:changed', (mode: string) => {
+            editing = mode === 'edit';
+            if (!sound) return;
+            sound.pause();
+            sound.currentTime = 0;
+            root.addEventListener('click', unlock, { capture: true });
         });
         disposeAudio = () => {
             root.removeEventListener('click', unlock, { capture: true });
+            modeChanged.off();
             sound?.pause();
         };
     }
@@ -611,7 +620,13 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
         value: {
             getViewPose: (node?: number) => viewer.getViewPose(node),
             setViewPose: (pose: CameraPose, node?: number, transition?: boolean) =>
-                viewer.setViewPose(pose, node, transition)
+                viewer.setViewPose(pose, node, transition),
+            setMode: (mode: 'edit' | 'play') => viewer.setMode(mode),
+            setEditView: (position: ArrayLike<number>, target: ArrayLike<number>, fov: number, reach?: number) =>
+                viewer.setEditView(position, target, fov, reach),
+            camera,
+            nodeEntity: (node: number | undefined) => viewer.graph.entity(node),
+            toWorld: (node: number | undefined, point: ArrayLike<number>) => viewer.graph.toWorld(node, point)
         }
     });
 
