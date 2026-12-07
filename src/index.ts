@@ -372,21 +372,16 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
         collisionUrl: config.collisionUrl
     };
     const settings = importSettings(settingsJson, inputs);
-    let base = location.href;
-    if (native) {
-        const found = assetBase(settingsUrl, settings.baseUrl, options.baseUrl);
-        if (!found && !options.resolveFile) {
-            console.warn(
-                'createViewer: inline v3 settings with no baseUrl; relative asset urls resolve against the page'
-            );
-        }
-        base = found ?? location.href;
-    }
+    // inline v3 settings with no base can't have relative urls: nothing loads, and the host hears
     const resolveAsset = createAssetResolver(
-        base,
-        native ? options.resolveFile : undefined,
-        options.baseUrl ? undefined : settings.baseUrl
+        native ? assetBase(settingsUrl, settings.baseUrl, options.baseUrl) : location.href
     );
+    try {
+        resolveAsset.check(settings);
+    } catch (err) {
+        root.remove();
+        throw err;
+    }
     // a v2 document is migrated again once the splat loads: its bounds and a sequence's duration
     // complete the camera and animations the v2 viewer made up
     const remigrate = native
@@ -480,7 +475,7 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
     const gsplatAssets = new Map<string, { asset: Promise<{ asset: Asset; filename: string }>; users: number }>();
     const resolveSource = async (gsplatAsset: GsplatAsset) => {
         const filename = gsplatFileName(gsplatAsset.url, gsplatAsset.format);
-        const url = await resolveAsset(gsplatAsset.url);
+        const url = await resolveAsset.resolve(gsplatAsset.url);
         if (!filename) throw new Error(`splat format '${gsplatAsset.format}' is not supported by this viewer`);
         if (destroyed) throw new Error('loadSplat: the viewer was destroyed while loading');
         const contents = prefetch?.url === url ? prefetch.contents : undefined;
@@ -553,7 +548,7 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
             native && config.collisionUrl
                 ? new URL(config.collisionUrl, location.href).pathname.toLowerCase().endsWith('.glb')
                 : 'mesh' in collision;
-        collisionLoad = resolveAsset(collisionSource).then((url) =>
+        collisionLoad = resolveAsset.resolve(collisionSource).then((url) =>
             (mesh ? MeshCollision.fromGlb(app, url) : (loadVoxelCollision(url) as Promise<Collision>)).catch(
                 (err: Error): null => {
                     console.warn(`Failed to load ${mesh ? 'mesh collision' : 'voxel data'}:`, err);
@@ -570,7 +565,7 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
     const audioAsset = soundElement ? settings.assets.audio?.[soundElement.audio] : undefined;
     if (soundElement && audioAsset && soundElement.autoplay) {
         let sound: HTMLAudioElement | null = null;
-        void resolveAsset(audioAsset.url).then((url) => {
+        void resolveAsset.resolve(audioAsset.url).then((url) => {
             if (destroyed) return;
             sound = new Audio(url);
             sound.crossOrigin = 'anonymous';

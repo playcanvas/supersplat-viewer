@@ -1,43 +1,42 @@
-import type { GsplatFormat } from '../settings';
+import type { ExperienceSettings, GsplatFormat } from '../settings';
 
 /**
- * Maps an asset url from the document onto the url the viewer loads. A `data:` uri or an
- * absolute url is kept; a relative one resolves against the settings' base, or goes to the
- * host's `resolveFile`.
+ * Maps asset urls from the document onto the urls the viewer loads. A `data:` uri or an absolute
+ * url is kept; a relative one resolves against the settings' base. Inline settings with no base
+ * can't have relative urls: `check` throws on a document with one, and `resolve` rejects one.
  */
-type AssetResolver = (url: string) => Promise<string>;
-
-/**
- * Maps a path, relative to the settings' base, onto a url the viewer can load. Lets a host back
- * the viewer with something that isn't a web server, such as a folder on disk. The url must keep
- * the path's folder layout (a service worker serving the folder, say), not a `blob:` url: the
- * engine resolves a streamed SOG's chunk files against its `lod-meta.json` url and picks each
- * file's parser by its extension.
- */
-type ResolveFile = (path: string) => string | Promise<string>;
+type AssetResolver = {
+    resolve: (url: string) => Promise<string>;
+    check: (settings: ExperienceSettings) => void;
+};
 
 const isAbsolute = (url: string) => /^[a-z][a-z\d+.-]*:/i.test(url);
 
+const noBase = (url: string, where?: string) =>
+    new Error(
+        `inline v3 settings have no base for '${url}'${where ? ` (${where})` : ''}: set baseUrl or use absolute urls`
+    );
+
 /**
- * @param base - The absolute url relative asset urls resolve against.
- * @param resolveFile - A host's resolver, which then takes every relative url instead.
- * @param baseUrl - The document's own `baseUrl`, when it is relative: joined in front of each
- * path handed to `resolveFile`.
+ * @param base - The absolute url relative asset urls resolve against, or null when there is none
+ * (inline settings with no base).
  * @returns The resolver.
  */
-const createAssetResolver = (base: string, resolveFile?: ResolveFile, baseUrl?: string): AssetResolver => {
-    return (url: string) => {
+const createAssetResolver = (base: string | null): AssetResolver => ({
+    resolve: (url) => {
         if (isAbsolute(url)) return Promise.resolve(url);
-        if (resolveFile) {
-            // the path relative to the document's base, normalised
-            const root = 'http://root.invalid/';
-            const dir = baseUrl && !isAbsolute(baseUrl) ? new URL(baseUrl.replace(/\/?$/, '/'), root).href : root;
-            const path = new URL(url, dir).href;
-            return Promise.resolve(resolveFile(path.startsWith(root) ? path.slice(root.length) : path));
-        }
+        if (base === null) return Promise.reject(noBase(url));
         return Promise.resolve(new URL(url, base).href);
-    };
-};
+    },
+    check: (settings) => {
+        if (base !== null) return;
+        for (const [table, assets] of Object.entries(settings.assets)) {
+            (assets as { url: string }[] | undefined)?.forEach((asset, i) => {
+                if (!isAbsolute(asset.url)) throw noBase(asset.url, `assets.${table}[${i}]`);
+            });
+        }
+    }
+});
 
 /**
  * The absolute url a document's relative urls resolve against: the `createViewer` `baseUrl`
@@ -91,5 +90,5 @@ const gsplatFileName = (url: string, format: GsplatFormat): string | null => {
     return matches ? own : fallback;
 };
 
-export type { AssetResolver, ResolveFile };
+export type { AssetResolver };
 export { assetBase, createAssetResolver, gsplatFileName };

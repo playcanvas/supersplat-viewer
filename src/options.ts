@@ -158,18 +158,13 @@ type CreateViewerOptions = ViewerAssets &
         /**
          * The url a v3 document's relative asset urls resolve against, overriding its own
          * `baseUrl`. Without either, they resolve against the directory the settings were fetched
-         * from. Inline v3 settings with relative urls need one of the two.
+         * from. Inline v3 settings with relative urls need one of the two, or `createViewer`
+         * rejects (and `applySettings` throws) naming the url. A host backing the viewer with a
+         * folder on disk serves it at a url that keeps its layout (a service worker, say) and
+         * passes that url here: the engine resolves a streamed SOG's chunk files against its
+         * `lod-meta.json` url.
          */
         baseUrl?: string;
-        /**
-         * Maps a v3 asset path (relative to the settings' base) onto a url to load, so a host can
-         * back the viewer with something other than a web server, such as a folder on disk. The
-         * url must keep the path's folder layout, for instance a service worker serving the folder:
-         * the engine resolves a streamed SOG's chunk files against its `lod-meta.json` url and picks
-         * each file's parser by extension, so `blob:` urls don't work. Absolute and `data:` urls
-         * are not passed to it.
-         */
-        resolveFile?: (path: string) => string | Promise<string>;
         /**
          * Called when the toolbar's info button is pressed, instead of opening the viewer's own
          * info panel, so a host can show its own. Render it inside the container to keep it

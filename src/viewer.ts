@@ -1657,6 +1657,8 @@ class Viewer {
      * length is unchanged.
      */
     applySettings(next: ExperienceSettings, first = false, remap: { animations?: boolean } = {}) {
+        // a relative url the viewer has no base for: nothing is applied
+        this.resolveAsset.check(next);
         const prev = first ? null : this.settings;
         this.settings = next;
         this.global.settings = next;
@@ -1682,14 +1684,16 @@ class Viewer {
             (nodesChanged || prevElements?.camera !== elements?.camera || prev.start?.camera !== next.start?.camera)
         ) {
             const cameras = elements?.camera ?? [];
-            const startChanged = prev.start?.camera !== next.start?.camera;
             const reordered = (prevElements?.camera?.length ?? 0) !== cameras.length;
-            if (startChanged || reordered || this.currentCamera >= cameras.length) {
-                // a different camera becomes current: move to it
+            if (reordered || this.currentCamera >= cameras.length) {
+                // the current camera's entry moved or went: the start camera becomes current
                 this.currentCamera = next.start?.camera ?? 0;
                 this.cameraManager.setCamera(this.resolveCamera(this.currentCamera));
             } else {
-                // a property edit: the camera's constraints and reset pose update in place
+                // a property edit, or a new start camera: the view stays where it is (`start`
+                // applies when the experience starts), and the reset pose and constraints update
+                // in place
+                if (prev.start?.camera !== next.start?.camera) this.currentCamera = next.start?.camera ?? 0;
                 this.cameraManager.updateCamera(this.resolveCamera(this.currentCamera));
             }
         }
@@ -1931,7 +1935,7 @@ class Viewer {
             const asset = this.settings.assets.image?.[skybox.image];
             const source = config.skyboxUrl ?? asset?.url;
             if (source) {
-                const load = this.resolveAsset(source).then((url) => {
+                const load = this.resolveAsset.resolve(source).then((url) => {
                     this.skyboxUrl = url;
                     let texture = this.skyboxTextures.get(url);
                     if (!texture) {

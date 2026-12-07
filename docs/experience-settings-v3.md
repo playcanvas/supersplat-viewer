@@ -235,7 +235,7 @@ v2 describes exactly one splat, at most one sound and at most one skybox, with n
 ### 2.2 Assets and URLs
 
 - **Tables by data type** (`gsplat`, `image`, `audio`, `mesh`, `voxel`), not by use: an image is a skybox today and could light the scene later. A voxel asset's `url` names the `.voxel.json`; the `.bin` sits beside it. Asset tables give the server one place to rewrite URLs (CloudFront for `.ply`, same-origin proxying of the skybox for Safari CORS) and to sign them later.
-- **`baseUrl` plus relative URLs.** When settings are fetched, `baseUrl` defaults to the settings URL's directory, so the v3 runtime must keep that URL as resolution context. When settings are inline (server, bundled export, API), the producer sets `baseUrl` or uses absolute URLs. The viewer must never fall back to the document base: the server sets `<base href="/s/">`. A `createViewer` `baseUrl` option overrides the field.
+- **`baseUrl` plus relative URLs.** When settings are fetched, `baseUrl` defaults to the settings URL's directory, so the v3 runtime must keep that URL as resolution context. When settings are inline (server, bundled export, API), the producer sets `baseUrl` or uses absolute URLs. The viewer never guesses a base (not the page, the document's `<base>`, which the server sets to `/s/`, or the script): inline v3 settings with a relative url and no base make `createViewer` reject, naming the url and its asset, before anything loads, and make `applySettings` throw, applying nothing. A `createViewer` `baseUrl` option overrides the field. A host backing the viewer with a folder on disk serves the folder at a url that keeps its layout (Studio uses a service worker) and passes that url as `baseUrl`: the engine resolves a streamed SOG's chunk files against its `lod-meta.json` url, so `blob:` urls can't work.
 - **Offline export.** The zip export is exactly the `baseUrl` + relative URLs shape. The bundled single-file HTML needs `data:` URIs as first-class `url` values (never resolved against `baseUrl`); a splat asset's `format` says how to read one. base64 adds a third and the whole file is parsed at once, so the editor should steer multi-splat or long-audio exports to the zip variant.
 - **Formats are explicit.** A `gsplat` asset names its `format`: `sog`, `streamed-sog` (the `url` names the `lod-meta.json`), `ply`, `spz`, `lcc2` or `gsaf`. The viewer never infers a format from the url, as collision never infers mesh or voxel. Unknown formats are not loaded. Other tables hold one kind of data each, and images and audio identify themselves.
 - **Prefetch survives.** The page fetches `contentUrl` in `<head>` before settings resolve, as today. The bootstrap keeps `contentUrl` as a prefetch hint: the viewer matches it against `assets.gsplat` by URL and reuses the fetch for that asset, and ignores it if nothing matches. It is never an asset in its own right.
@@ -259,8 +259,9 @@ v2 describes exactly one splat, at most one sound and at most one skybox, with n
 - **`rendering`:** `tonemapping`, `highPrecisionRendering`, `postEffects` (as v2's `postEffectSettings`) and `fog`.
 - **`fog`:** `{ color, distance }`: an exponential fog that is 95% opaque at `distance` world units (density `3 / distance`). It depends on nothing else, so adding or moving splats never changes existing fog; tools can suggest a starting distance from the scene's size. Splats are fogged per splat in `gsplatOutputVS`. The `CameraFrame` path's pass-through override of that chunk must apply fog itself (decode, `addFog`, re-encode); the stochastic compose pass needs a check that it passes linear view depth. The sky is not fogged, so tools should suggest a horizon-matching fog colour.
 - **`background`:** `color` plus an optional `skybox`. Both skybox types take `rotation` (degrees about the vertical axis, relative to the world), `brightness` and `contrast`.
-  - `{ type: 'image', image }`: `scene.skyboxRotation` and `scene.skyboxIntensity`; contrast needs a `skyboxPS` patch, where the viewer already patches.
-  - `{ type: 'dynamic', timeOfDay?, clouds?, cloudCoverage? }`: the engine's `DynamicSkyEffect`. `timeOfDay` (0–24) maps onto the sun's azimuth and elevation along a fixed arc; `clouds` is `none`, `flat` or `volumetric`; brightness maps to `luminance`. Contrast has no engine equivalent yet.
+  - Contrast `k` is a power curve about linear mid grey, `0.18 × (c / 0.18)^k` per channel, applied to the sky's linear colour before tonemapping, for both types (the engine has neither, so the viewer patches `skyboxPS` and the dynamic sky's shader). Mid grey stays put; above 1, darker parts darken and brighter ones brighten, bright skies included.
+  - `{ type: 'image', image }`: `scene.skyboxRotation` and `scene.skyboxIntensity`.
+  - `{ type: 'dynamic', timeOfDay?, clouds?, cloudCoverage? }`: the engine's `DynamicSkyEffect`. `timeOfDay` (0–24, hours) places the sun on a fixed arc: azimuth `timeOfDay / 24 × 360 − 180` degrees and elevation `60 × sin((timeOfDay − 6) / 12 × π)` degrees, so it rises due east at 6, is highest (60°) due south at 12, sets due west at 18, and is as far below the horizon at midnight. `rotation` turns the whole sky, sun included, so the arc needs no heading of its own. `clouds` is `none`, `flat` or `volumetric`; brightness maps to `luminance`.
 
 ### 2.5 Animations
 
@@ -308,7 +309,7 @@ Sources run action lists from an `on` map, in order. All declarative, no scripti
 
 ### 2.7 Start and dropped fields
 
-- **`start`:** `{ camera?, animations?, timeline? }`. `camera` indexes `elements.camera`; `animations` lists the animations started together on load (order doesn't matter), each run as a `playAnimation` action; `timeline` is the controllable animation the timeline shows first, and without it the timeline starts hidden. The home camera is the initial pose, sets the initial constraints and mode, and is what `resetCamera()` returns to. `camera` is required when the scene has a splat, so the opening view never depends on the splats' bounds; only an empty scene has none.
+- **`start`:** `{ camera?, animations?, timeline? }`. `camera` indexes `elements.camera`; `animations` lists the animations started together on load (order doesn't matter), each run as a `playAnimation` action; `timeline` is the controllable animation the timeline shows first, and without it the timeline starts hidden. The home camera is the initial pose, sets the initial constraints and mode, and is what `resetCamera()` returns to. `start` applies when the experience starts: on load, and when an authoring tool plays. A live edit to it changes nothing on screen: a new `start.camera` becomes the current camera, so its constraints apply and `resetCamera()` goes to it, but the view stays where it is; new `start.animations` or `start.timeline` start nothing until the next start. `camera` is required when the scene has a splat, so the opening view never depends on the splats' bounds; only an empty scene has none.
 - **Dropped:** `startMode` (`'annotation'` was inert), `annotations[].extras`, the `initial` wrapper on poses, the dead `background.skyboxUrl`, `soundUrl`, and `hasStartPose`, which becomes web-editor document metadata.
 
 ### 2.8 Behaviour examples
@@ -327,7 +328,7 @@ These pin down how the rules above combine; each becomes a runtime test.
 
 Mechanical and deterministic; v2 indices stay v3 indices. One top-level node with an identity transform holds everything, so world-space positions are unchanged and the scene has a node to reorient it by. Every asset table has at most one entry, at index 0. Every v2 document stays loadable. Migration needs more than the v2 object, so `importSettings` takes an optional second argument; the output depends only on the document and these inputs:
 
-- the bootstrap's asset URLs (content, skybox, collision), which v2 kept outside the settings;
+- the bootstrap's asset URLs (content, skybox, collision), which v2 kept outside the settings. They go into the migrated document as given and resolve against the page, as v1.44.0 resolved them, not against the settings' directory;
 - for an animated GSAF, its sequence's duration, from the sequence's header;
 - the splat's **bounds** in world space (its aabb through the entity transform its format gets). v1.44.0 used them to place a camera when the document had none and to make up an animation when none was started, so the viewer loads the splat, then migrates again with them before the first frame. Without them (before load), migration leaves those two out.
 
@@ -363,7 +364,6 @@ v3 builds on `createViewer` and `ViewerHandle` (#301) and the shared control API
   - **Drawing widgets.** `getEditorScene(viewer)` gives the camera entity that renders the view, each node's entity (updated in place as nodes change), a node-to-world transform and each splat element's entity once loaded (for its bounds), so a tool draws with the viewer's engine on a layer of its own. `sampleTrack(track, times)` evaluates a track as the viewer plays it, for drawing a camera's path.
   - **Picking.** `pick(viewer, x, y)` gives the world point of the splats under a point of the view (0 to 1 across and down), found as the visitor's double-click finds it, or null where there are none. While editing it picks from the view the tool placed.
 - **`sceneUrl(id)`** option, resolving scene ids in annotation links and `openScene` to URLs (§2.6). superspl.at sets it; without it, scene links are hidden.
-- **`resolveFile(path)`** option, so a host can back the viewer with a folder on disk. Streamed SOG chunks are fetched by the engine, which may need a change; establish that first.
 
 Runtime implications:
 
@@ -390,7 +390,7 @@ Prerequisites: the shared control API (phase 3c) completes; the React binding is
 | # | Change |
 | --- | --- |
 | 5 | v3 schema, migration and `applySettings`, single splat: assets, `baseUrl`, rendering with fog, skybox (image and dynamic), nodes, elements without volumes, animations (with `time` tracks for GSAF), controllable animations and the timeline dropdown, `start`. Bootstrap URLs demoted to overrides |
-| 5b | Live editing of every section, `/authoring`, `resolveFile` (can start earlier) |
+| 5b | Live editing of every section, `/authoring` |
 | 6 | Multiple splats: union bounds, aggregated progress, add/remove through `applySettings`; editor authoring and export land together. Built, except export |
 | 7 | Runtime weights through the work-buffer modifier; measure cost and quality |
 | 8 | Spatial and multiple sounds |
@@ -414,7 +414,7 @@ Prerequisites: the shared control API (phase 3c) completes; the React binding is
 1. **Weights:** cost of animated weights, and whether alpha crossfade looks acceptable or blending wants something depth-aware.
 2. **Residency:** decided for phase 6: hidden (`weight: 0`) splats are loaded and kept, and count in the bounds, so switching to one is instant and the framing doesn't jump. Revisit with phase 7's runtime weights if memory says otherwise.
 3. **"Full detail" for captures** of streamed content: what a capture waits for, and for how long.
-4. **Engine checks:** fog in the `CameraFrame` override and the stochastic renderer; weights and effects on the stochastic renderer's direct path, which bypasses the work buffer; contrast for the dynamic sky; `resolveFile` with streamed chunks; the dynamic sky in XR.
+4. **Engine checks:** fog in the `CameraFrame` override and the stochastic renderer; weights and effects on the stochastic renderer's direct path, which bypasses the work buffer; the dynamic sky in XR.
 5. **Editor `tonemapping: 'none'`:** deliberate, or adopt the shared default (`'linear'`)?
 6. **Bound camera `fov` values in tracks** to `CAMERA_FOV_RANGE`? Only together with the monorepo, after checking published animations.
 7. **Legacy `window.*` hooks:** keep until thumbnail and telemetry consumers have a supported migration.
