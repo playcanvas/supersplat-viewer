@@ -103,14 +103,15 @@ class DirectSplatSource implements SplatSource {
 
     private constants = new Map<number, FileConstants>();
 
-    // the repacked textures per resident sog v2 file, and the compute that fills them
-    private packed = new Map<EngineResource, { geom: Texture; color: Texture }>();
+    // the repacked textures per resident sog v2 file, and the compute that fills them: one per
+    // file, as several files can be repacked in a frame and a compute dispatches once a frame
+    private packed = new Map<EngineResource, { geom: Texture; color: Texture; compute: Compute }>();
 
     // files repacked (and decoded) this frame: their engine textures go once the frame's
     // commands are submitted
     private pendingRelease: EngineResource[] = [];
 
-    private repack: Compute | null = null;
+    private repackShader: Shader | null = null;
 
     // the decoded palette per file, with its decode compute: a compute owns the uniform buffer
     // its dispatch reads, and the codebook range is the file's
@@ -180,10 +181,11 @@ class DirectSplatSource implements SplatSource {
             const codebook = resource.streams.textures.get('sogCodebook') as { device: unknown } | undefined;
             return !!codebook?.device;
         };
-        for (const [resource, { geom, color }] of this.packed) {
+        for (const [resource, { geom, color, compute }] of this.packed) {
             if (alive(resource)) continue;
             geom.destroy();
             color.destroy();
+            compute.destroy();
             this.packed.delete(resource);
         }
         for (const [resource, { texture, compute }] of this.decodedSH) {
@@ -310,27 +312,22 @@ class DirectSplatSource implements SplatSource {
         };
         const geom = new Texture(device, { ...options, name: 'sse-splat-packed-geom', format: PIXELFORMAT_RGBA32U });
         const color = new Texture(device, { ...options, name: 'sse-splat-packed-color', format: PIXELFORMAT_R32U });
-        if (!this.repack) {
+        if (!this.repackShader) {
             const inputs = ['means_l', 'means_u', 'quats', 'scales', 'sh0', 'sh_labels'];
-            this.repack = new Compute(
-                device,
-                new Shader(device, {
-                    name: 'sse-splat-repack',
-                    shaderLanguage: SHADERLANGUAGE_WGSL,
-                    cshader: repackWGSL,
-                    computeBindGroupFormat: new BindGroupFormat(device, [
-                        ...inputs.map(
-                            (name) =>
-                                new BindTextureFormat(name, SHADERSTAGE_COMPUTE, undefined, SAMPLETYPE_FLOAT, false)
-                        ),
-                        new BindStorageTextureFormat('outGeom', PIXELFORMAT_RGBA32U, TEXTUREDIMENSION_2D),
-                        new BindStorageTextureFormat('outColor', PIXELFORMAT_R32U, TEXTUREDIMENSION_2D)
-                    ])
-                }),
-                'sse-splat-repack'
-            );
+            this.repackShader = new Shader(device, {
+                name: 'sse-splat-repack',
+                shaderLanguage: SHADERLANGUAGE_WGSL,
+                cshader: repackWGSL,
+                computeBindGroupFormat: new BindGroupFormat(device, [
+                    ...inputs.map(
+                        (name) => new BindTextureFormat(name, SHADERSTAGE_COMPUTE, undefined, SAMPLETYPE_FLOAT, false)
+                    ),
+                    new BindStorageTextureFormat('outGeom', PIXELFORMAT_RGBA32U, TEXTUREDIMENSION_2D),
+                    new BindStorageTextureFormat('outColor', PIXELFORMAT_R32U, TEXTUREDIMENSION_2D)
+                ])
+            });
         }
-        const compute = this.repack;
+        const compute = new Compute(device, this.repackShader, 'sse-splat-repack');
         for (const name of ['means_l', 'means_u', 'quats', 'scales', 'sh0']) {
             compute.setParameter(name, resource.streams.textures.get(name)!);
         }
@@ -341,7 +338,7 @@ class DirectSplatSource implements SplatSource {
         compute.setParameter('outColor', color);
         compute.setupDispatch(Math.ceil(width / 16), Math.ceil(height / 16), 1);
         device.computeDispatch([compute], 'sse-splat-repack');
-        this.packed.set(resource, { geom, color });
+        this.packed.set(resource, { geom, color, compute });
     }
 
     suspend() {
@@ -360,9 +357,10 @@ class DirectSplatSource implements SplatSource {
             if (!this.pendingRelease.includes(resource)) this.restoreTextures(resource);
         }
         this.pendingRelease.length = 0;
-        for (const { geom, color } of this.packed.values()) {
+        for (const { geom, color, compute } of this.packed.values()) {
             geom.destroy();
             color.destroy();
+            compute.destroy();
         }
         this.packed.clear();
         for (const { texture, compute } of this.decodedSH.values()) {
@@ -723,14 +721,14 @@ fn srcColor() -> vec3f {
     destroy() {
         this.restoreWorkBuffer();
         this.pendingRelease.length = 0;
-        for (const { geom, color } of this.packed.values()) {
+        for (const { geom, color, compute } of this.packed.values()) {
             geom.destroy();
             color.destroy();
+            compute.destroy();
         }
         this.packed.clear();
-        this.repack?.shader.destroy();
-        this.repack?.destroy();
-        this.repack = null;
+        this.repackShader?.destroy();
+        this.repackShader = null;
         for (const compute of [...this.unpackComputes.values(), this.encodeSH]) {
             compute?.shader.destroy();
             compute?.destroy();
