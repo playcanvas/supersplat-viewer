@@ -18,6 +18,7 @@ type AuthoringMethods = {
     camera: Entity;
     nodeEntity(node: number | undefined): Entity;
     toWorld(node: number | undefined, point: ArrayLike<number>): Vec3;
+    splatEntity(index: number): Entity | null;
     pick(x: number, y: number): Promise<Vec3 | null>;
 };
 
@@ -32,6 +33,12 @@ type EditorScene = {
     nodeEntity(node: number | undefined): Entity;
     /** A point from a node's space into world space. */
     toWorld(node: number | undefined, point: ArrayLike<number>): Vec3;
+    /**
+     * A splat element's entity (index into `elements.splat`), with its gsplat component, once its
+     * splat has loaded; null before then. Its bounds are the component's `customAabb` through
+     * the entity's world transform.
+     */
+    splatEntity(index: number): Entity | null;
 };
 
 const methods = (viewer: ViewerHandle): AuthoringMethods => {
@@ -96,11 +103,11 @@ const setEditView = (
  * The viewer's engine objects an editor draws its widgets with.
  *
  * @param viewer - A viewer.
- * @returns The camera entity, node entities and a node-to-world transform.
+ * @returns The camera entity, node entities, a node-to-world transform and splat entities.
  */
 const getEditorScene = (viewer: ViewerHandle): EditorScene => {
-    const { camera, nodeEntity, toWorld } = methods(viewer);
-    return { camera, nodeEntity, toWorld };
+    const { camera, nodeEntity, toWorld, splatEntity } = methods(viewer);
+    return { camera, nodeEntity, toWorld, splatEntity };
 };
 
 /**

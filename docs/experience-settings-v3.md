@@ -359,8 +359,8 @@ v3 builds on `createViewer` and `ViewerHandle` (#301) and the shared control API
 - **API additions:** `setSplatWeight(i, w)`, `splats`, `playAnimation(i)`, `runActions(list)`, `animations` (each with its `controllable` flag and whether it is playing), `timelineAnimation` (reports and sets the timeline's selection, which `seek`, `animationPaused` and `animationTime` follow), and `events` reporting every event and action, including `custom`.
 - **Hosts can address by name.** Methods taking an index (`playAnimation`, `selectAnnotation`, `setCamera` and so on) also accept a `name`. A name must match exactly one entry in its table; no match, or more than one, is an error reported to the host, never a guess. A host page then survives an author reordering and republishing, as long as the names it uses stay unique. The format itself stays index-only.
 - **`/authoring` subpath**, never loaded by the published page: camera pose get/set, `pick(x, y)`, raw-buffer and full-detail frame capture, gizmo helpers.
-  - **Edit and play.** `setMode(viewer, 'edit' | 'play')`. Editing, the tool places the view (`setEditView`, with a radius the clipping planes keep in view for its widgets), every animation stops with the document's values back, and the built-in controls, annotations, sound and visitor input are off. Playing starts the experience over as a visitor gets it: the start camera current, the start animations from 0, the controls. One viewer, one graphics device and one loaded splat serve both, so playing reloads nothing.
-  - **Drawing widgets.** `getEditorScene(viewer)` gives the camera entity that renders the view, each node's entity (updated in place as nodes change) and a node-to-world transform, so a tool draws with the viewer's engine on a layer of its own. `sampleTrack(track, times)` evaluates a track as the viewer plays it, for drawing a camera's path.
+  - **Edit and play.** `setMode(viewer, 'edit' | 'play')`. Editing, the tool places the view (`setEditView`, with a radius the clipping planes keep in view for its widgets), every animation stops with the document's values back, and the built-in controls, annotations, sound and visitor input are off. Playing starts the experience over as a visitor gets it: the start camera current, the start animations from 0, the controls. One viewer, one graphics device and the loaded splats serve both, so playing reloads nothing.
+  - **Drawing widgets.** `getEditorScene(viewer)` gives the camera entity that renders the view, each node's entity (updated in place as nodes change), a node-to-world transform and each splat element's entity once loaded (for its bounds), so a tool draws with the viewer's engine on a layer of its own. `sampleTrack(track, times)` evaluates a track as the viewer plays it, for drawing a camera's path.
   - **Picking.** `pick(viewer, x, y)` gives the world point of the splats under a point of the view (0 to 1 across and down), found as the visitor's double-click finds it, or null where there are none. While editing it picks from the view the tool placed.
 - **`sceneUrl(id)`** option, resolving scene ids in annotation links and `openScene` to URLs (§2.6). superspl.at sets it; without it, scene links are hidden.
 - **`resolveFile(path)`** option, so a host can back the viewer with a folder on disk. Streamed SOG chunks are fetched by the engine, which may need a change; establish that first.
@@ -368,7 +368,8 @@ v3 builds on `createViewer` and `ViewerHandle` (#301) and the shared control API
 Runtime implications:
 
 - **Loads, readiness, progress:** per-asset entities with cancellation and teardown (keep #301's guarantees); define which assets gate `loaded`, how zero-weight assets participate, what captures wait for, and an aggregate progress.
-- **Scene bounds** are the union of all splats in world space, recomputed on change.
+- **Scene bounds** are the union of all splats in world space, `weight: 0` ones included, recomputed when a splat loads or goes or its node moves.
+- **Several splats (phase 6, built):** every `elements.splat` entry loads as its own entity under its node, at its weight; a file several entries show is loaded once and freed with the last. The reveal waits for every splat the document opens with (one that fails is left out; with none, the scene doesn't reveal), and the loading bar averages their downloads. `applySettings` loads an added splat, removes a removed one's and reloads one whose asset changed. Weight and `time` tracks drive the splat they target. At most one animated sequence (gsaf) is meant per scene for now. An object experience in XR grabs the first splat.
 - **Collision queries** go through the inverse of its node's world transform.
 - **Today's fixed state becomes re-applicable:** the `CameraManager` closure (start camera, track), skybox load, annotations, orbit limits (hardcoded in `orbit-controller.ts`) and the single `new Audio()` sound.
 - **Dynamic sky:** needs `CameraFrame` even with post effects off. The viewer holds clouds still (`windSpeed: 0`) so on-demand rendering and captures stay deterministic, leaves haze off (it leaves splats unfogged), lowers volumetric cloud quality on weak devices, and falls back to flat clouds or the baked `envAtlas` in XR.
@@ -390,7 +391,7 @@ Prerequisites: the shared control API (phase 3c) completes; the React binding is
 | --- | --- |
 | 5 | v3 schema, migration and `applySettings`, single splat: assets, `baseUrl`, rendering with fog, skybox (image and dynamic), nodes, elements without volumes, animations (with `time` tracks for GSAF), controllable animations and the timeline dropdown, `start`. Bootstrap URLs demoted to overrides |
 | 5b | Live editing of every section, `/authoring`, `resolveFile` (can start earlier) |
-| 6 | Multiple splats: union bounds, aggregated progress, add/remove through `applySettings`; editor authoring and export land together |
+| 6 | Multiple splats: union bounds, aggregated progress, add/remove through `applySettings`; editor authoring and export land together. Built, except export |
 | 7 | Runtime weights through the work-buffer modifier; measure cost and quality |
 | 8 | Spatial and multiple sounds |
 | 9 | Events: triggers and volumes, annotation and animation events, markers, actions, host hooks |
@@ -411,7 +412,7 @@ Prerequisites: the shared control API (phase 3c) completes; the React binding is
 ## 8. Open questions
 
 1. **Weights:** cost of animated weights, and whether alpha crossfade looks acceptable or blending wants something depth-aware.
-2. **Residency:** are hidden splats loaded and kept? Do `weight: 0` splats count in the bounds (lean yes)?
+2. **Residency:** decided for phase 6: hidden (`weight: 0`) splats are loaded and kept, and count in the bounds, so switching to one is instant and the framing doesn't jump. Revisit with phase 7's runtime weights if memory says otherwise.
 3. **"Full detail" for captures** of streamed content: what a capture waits for, and for how long.
 4. **Engine checks:** fog in the `CameraFrame` override and the stochastic renderer; weights and effects on the stochastic renderer's direct path, which bypasses the work buffer; contrast for the dynamic sky; `resolveFile` with streamed chunks; the dynamic sky in XR.
 5. **Editor `tonemapping: 'none'`:** deliberate, or adopt the shared default (`'linear'`)?

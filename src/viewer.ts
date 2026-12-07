@@ -59,6 +59,7 @@ import type {
     CameraPose,
     DynamicSkybox,
     ExperienceSettings,
+    GsplatAsset,
     MigrationInputs,
     PostEffects,
     SceneBounds,
@@ -228,6 +229,28 @@ type GSplatOctreeResourceLike = {
     } | null;
 };
 
+/** A splat loaded for one element: its entity, its sequence if animated, and how to let it go. */
+type SplatLoad = {
+    entity: Entity;
+    sequence: GsafPlayer | null;
+    /** Destroys the entity, and frees the file's data once no splat shows it. */
+    release: () => void;
+};
+
+/** Loads a splat asset for one element; progress is 0 to 100. */
+type SplatLoader = (asset: GsplatAsset, onProgress: (progress: number) => void) => Promise<SplatLoad>;
+
+// One element's splat: which asset it shows, its load, and the load once it has landed
+type SplatSlot = {
+    key: string;
+    load: Promise<SplatLoad | null>;
+    loaded: SplatLoad | null;
+    progress: number;
+    released: boolean;
+};
+
+const box = new BoundingBox();
+
 const tonemapTable: Record<string, number> = {
     none: TONEMAP_NONE,
     linear: TONEMAP_LINEAR,
@@ -390,11 +413,26 @@ class Viewer {
     /** The settings last applied. */
     settings: ExperienceSettings;
 
-    /** An animated splat sequence, once loaded, which a splat `time` track drives; else null. */
+    /**
+     * The first animated splat sequence loaded, for seeking and resetting; else null. Each splat's
+     * `time` track drives its own.
+     */
     private sequence: GsafPlayer | null = null;
 
-    /** The splat's entity, once loaded. */
-    private splatEntity: Entity | null = null;
+    /** Each splat element's splat, by index into `elements.splat`. */
+    private splats: SplatSlot[] = [];
+
+    /** Loads a splat for an element. */
+    private loadSplat: SplatLoader;
+
+    /** Whether the splats the document started with have all loaded or failed. */
+    private splatsLanded = false;
+
+    /** Applies the quality settings to every splat, once the scene is revealed. */
+    private applyPerfSettings: (() => void) | null = null;
+
+    /** Every splat's bounds together, world space. */
+    private sceneBound = new BoundingBox();
 
     /** The dynamic sky, made the first time a document asks for it. */
     private sky: DynamicSkyEffect | null = null;
@@ -420,7 +458,7 @@ class Viewer {
     /** Re-migrates a v2 document once an animated sequence's duration is known. */
     private remigrate: ((inputs: Pick<MigrationInputs, 'gsafDuration' | 'bounds'>) => ExperienceSettings) | null;
 
-    /** The splat's bounds in world space, once it has loaded. */
+    /** The union of the splats' bounds in world space, once they have loaded. A new object when it changes. */
     sceneBounds: SceneBounds | null = null;
 
     private disposers: (() => void)[] = [];
@@ -463,13 +501,13 @@ class Viewer {
     constructor(
         global: Global,
         resolveAsset: AssetResolver,
-        gsplatLoad: Promise<Entity>,
+        loadSplat: SplatLoader,
         collisionLoad: Promise<Collision> | undefined,
-        sequenceLoad: Promise<GsafPlayer> | null = null,
         remigrate: ((inputs: Pick<MigrationInputs, 'gsafDuration' | 'bounds'>) => ExperienceSettings) | null = null
     ) {
         this.global = global;
         this.resolveAsset = resolveAsset;
+        this.loadSplat = loadSplat;
         this.remigrate = remigrate;
 
         const { app, config, events, state, camera, renderer } = global;
@@ -590,7 +628,7 @@ class Viewer {
 
         const prevProj = new Mat4();
         const prevWorld = new Mat4();
-        const sceneBound = new BoundingBox();
+        const { sceneBound } = this;
 
         // track the camera state and trigger a render when it changes
         app.on('framerender', () => {
@@ -747,42 +785,30 @@ class Viewer {
         // it (later changes only apply on a full rebuild)
         gsplat.debug = config.colorize ? GSPLAT_DEBUG_LOD : GSPLAT_DEBUG_NONE;
 
-        // Clamp to the coarsest LOD for the fastest possible reveal. This chains off gsplatLoad
-        // alone (not the Promise.all below): the octree starts streaming on the first frame after
-        // the component is created, and already-requested files are never cancelled — so waiting
-        // on skybox/collision here would let a full-detail burst queue up and block the reveal
-        // until it has all downloaded. The handler runs as a microtask of the asset's load event,
-        // so no frame renders unclamped.
-        // Both chains below are started and never awaited, so each needs a rejection handler or
-        // a failed load is reported as unhandled. Nothing is logged here: `loadGsplat` already
-        // logs its own asset errors, the skybox and collision loads resolve to null on failure,
-        // and a destroy mid-load rejects deliberately.
+        // Each splat clamps itself to its coarsest LOD as it loads (`splatLoaded`), not after the
+        // Promise.all below: waiting on skybox/collision there would let a full-detail burst queue
+        // up and block the reveal until it has all downloaded.
+        // The chains below are started and never awaited, so each needs a rejection handler or
+        // a failed load is reported as unhandled. Nothing is logged here: the splat loads log
+        // their own failures and resolve to null, the skybox and collision loads resolve to null
+        // on failure, and a destroy mid-load rejects deliberately.
         const ignoreLoadFailure = () => {
             // intentionally ignored
         };
 
-        if (!config.fullload) {
-            gsplatLoad.then((entity) => {
-                if (this.destroyed) return;
-                const gsplatComponent = entity.gsplat as GSplatComponent;
-                const resource = gsplatComponent.resource as GSplatOctreeResourceLike | null;
-                const lodLevels = resource?.octree?.lodLevels;
-                if (lodLevels) {
-                    gsplatComponent.lodRangeMax = gsplatComponent.lodRangeMin = lodLevels - 1;
-                }
-            }, ignoreLoadFailure);
-        }
+        // The splats the document starts with, which the reveal waits for
+        const initialLoads = this.splats.map((slot) => slot.load);
 
         // Loading progress has to start reporting as soon as the splat data starts streaming,
         // which is well before the reveal. The reveal is wired up in the `Promise.all` below, so
         // it also waits on the skybox and the collision data — and a collision download can take
         // far longer than the splats themselves (ten seconds against under six, on a 4G trace of
-        // a real scene), leaving the bar frozen at 0% for the whole wait. Chaining off
-        // `gsplatLoad` alone lets the bar track the one load it can measure, from the moment
-        // that load begins. The reveal below stops it and puts the bar at 100.
+        // a real scene), leaving the bar frozen at 0% for the whole wait. Chaining off the first
+        // splat to land lets the bar track the loads it can measure, from the moment they begin.
+        // The reveal below stops it and puts the bar at 100.
         let stopProgress: (() => void) | undefined;
-        gsplatLoad.then(() => {
-            if (this.destroyed) return;
+        const startStreamingProgress = () => {
+            if (this.destroyed || stopProgress) return;
 
             const eventHandler = app.systems.gsplat;
 
@@ -807,7 +833,12 @@ class Viewer {
             eventHandler.on('frame:ready', progressHandler);
             stopProgress = () => eventHandler.off('frame:ready', progressHandler);
             this.onDestroy(stopProgress);
-        }, ignoreLoadFailure);
+        };
+        for (const load of initialLoads) {
+            void load.then((loaded) => {
+                if (loaded) startStreamingProgress();
+            });
+        }
 
         // Collision data is not needed to draw the scene, and it can be larger than the splats
         // themselves: 5.65 MB against 4.28 MB for the coarsest LOD level on a traced scene. So
@@ -830,39 +861,23 @@ class Viewer {
             attachCollision?.(collision);
         }, ignoreLoadFailure);
 
-        // wait for the model to load
-        Promise.all([gsplatLoad, this.skyboxReady, sequenceLoad]).then((results) => {
+        // wait for the splats to load: those that fail are left out, and with none the scene
+        // never reveals
+        Promise.all([Promise.all(initialLoads), this.skyboxReady]).then(([loads]) => {
             // destroyed while loading: the app is gone, so there is nothing to wire up
             if (this.destroyed) return;
+            this.splatsLanded = true;
+            const loaded = loads.filter((load): load is SplatLoad => load !== null);
+            if (loaded.length === 0) return;
+            const firstSplat = loaded[0].entity;
 
-            // a sequence plays only through a splat `time` track; with none it shows its first
-            // frame
-            const sequence = results[2];
-            if (sequence?.animated) {
-                this.sequence = sequence;
-                sequence.paused = true;
-            }
-
-            // the splat joins its node
-            this.splatEntity = results[0];
-            this.placeSplat();
-
-            const gsplatComponent = results[0].gsplat as GSplatComponent;
-
-            // get scene bounding box
-            const gsplatBbox = gsplatComponent.customAabb;
-            if (gsplatBbox) {
-                sceneBound.setFromTransformedAabb(gsplatBbox, results[0].getWorldTransform());
-            }
+            // the splats are under their nodes already; their bounds together are the scene's
+            this.updateBounds();
 
             // A v2 document is migrated again now the splat's bounds and a sequence's duration
             // are known: with them it gets the camera and animation the v2 viewer made up. The
             // sections that came out the same keep their objects, so applySettings leaves them be
-            const { center, halfExtents } = sceneBound;
-            this.sceneBounds = {
-                center: [center.x, center.y, center.z],
-                halfExtents: [halfExtents.x, halfExtents.y, halfExtents.z]
-            };
+            const sequence = this.sequence;
             const next = this.remigrate?.({
                 gsafDuration: sequence?.animated ? sequence.duration : undefined,
                 bounds: this.sceneBounds
@@ -956,7 +971,8 @@ class Viewer {
             this.syncTimeline();
             applyCamera(this.cameraManager.camera);
 
-            this.xr.setGrabTarget(results[0], !this.cameraManager.isObjectExperience);
+            // the first splat is what an object experience grabs
+            this.xr.setGrabTarget(firstSplat, !this.cameraManager.isObjectExperience);
 
             // the vr flag's prompt (ui/vr-prompt.ts) can start a session from here on, where
             // startXR waits for the scene to finish loading: the camera is where the session
@@ -1043,8 +1059,10 @@ class Viewer {
                 gsplat.colorUpdateAngle = quality.colorUpdateAngle;
                 gsplat.lodBehindPenalty = quality.lodBehindPenalty;
                 gsplat.lodUpdateAngle = quality.lodUpdateAngle;
-                gsplatComponent.lodRangeMin = 0;
-                gsplatComponent.lodRangeMax = 1000;
+                for (const component of this.splatComponents()) {
+                    component.lodRangeMin = 0;
+                    component.lodRangeMax = 1000;
+                }
 
                 // request a frame so the param changes are processed (full work-buffer
                 // rebuild) even when on-demand rendering is active and the camera is idle
@@ -1074,7 +1092,9 @@ class Viewer {
             // the streamer has left that initial state: work in flight, or splats on screen.
             // Only octree content has a streaming phase to wait for; single-file content is fully
             // loaded before this handler is registered, so it must not be gated.
-            const octree = (gsplatComponent.resource as GSplatOctreeResourceLike | null)?.octree ?? null;
+            const octree = this.splatComponents().some(
+                (component) => (component.resource as GSplatOctreeResourceLike | null)?.octree
+            );
             let streamingStarted = !octree;
 
             // a session that ends during loading leaves rendering every frame, which loading needs
@@ -1114,6 +1134,8 @@ class Viewer {
                     ];
                     this.onDestroy(() => perfHandles.forEach((handle) => handle.off()));
                     applyPerfSettings();
+                    // and to splats added from here on
+                    this.applyPerfSettings = applyPerfSettings;
 
                     // the stochastic renderer consumes the engine's world under whatever
                     // renderer mode the engine resolved; switching modes here would rebuild
@@ -1269,8 +1291,8 @@ class Viewer {
         this.animatedFogDistance = null;
         this.applySkyValues(this.settings.background.skybox);
         this.applyFog();
-        this.placeSplat();
-        this.sequence?.setTime(0);
+        this.placeSplats();
+        for (const slot of this.splats) slot.loaded?.sequence?.setTime(0);
         this.syncTimeline(this.settings.start?.timeline ?? null);
     }
 
@@ -1650,7 +1672,9 @@ class Viewer {
 
         const prevElements = prev?.elements;
         const elements = next.elements;
-        if (nodesChanged || prevElements?.splat !== elements?.splat) this.placeSplat();
+        const splatsChanged = !prev || prevElements?.splat !== elements?.splat || prev.assets !== next.assets;
+        if (splatsChanged) this.syncSplats();
+        if (nodesChanged || splatsChanged) this.placeSplats();
 
         if (
             prev &&
@@ -1717,12 +1741,12 @@ class Viewer {
     // Values an animation writes, other than the view's pose
     private writeValue(target: TrackTarget, name: string, value: number[]) {
         if ('splat' in target) {
-            if (target.splat !== 0) return;
+            const loaded = this.splats[target.splat]?.loaded;
             if (name === 'time') {
-                this.sequence?.setTime(value[0]);
-            } else if (name === 'weight' && this.splatEntity) {
+                loaded?.sequence?.setTime(value[0]);
+            } else if (name === 'weight' && loaded) {
                 // until per-splat weights land (phase 7), a weight shows or hides the splat
-                this.splatEntity.enabled = value[0] > 0;
+                loaded.entity.enabled = value[0] > 0;
             }
         } else if ('setting' in target) {
             if (target.setting === 'background.skybox') {
@@ -1736,18 +1760,144 @@ class Viewer {
         // camera fade, sound gain and effect strength land with their phases
     }
 
-    // The splat entity under its node, at the weight the document gives it
-    private placeSplat() {
-        const entity = this.splatEntity;
-        const splat = this.settings.elements?.splat?.[0];
-        if (!entity || !splat) return;
-        const node = this.graph.entity(splat.node);
-        if (entity.parent !== node) {
-            // the format's own orientation stays on the splat's entity, below its node
-            entity.parent?.removeChild(entity);
-            node.addChild(entity);
+    // A load for each splat element: an element whose asset changed loads its new one, and a
+    // removed element's splat goes. Started before the old ones are let go, so a file that moves
+    // from one element to another stays loaded
+    private syncSplats() {
+        const elements = this.settings.elements?.splat ?? [];
+        const assets = this.settings.assets.gsplat ?? [];
+        const old: SplatSlot[] = [];
+        elements.forEach((element, index) => {
+            const asset = assets[element.gsplat];
+            const key = asset ? `${asset.format}:${asset.url}` : '';
+            const slot = this.splats[index] as SplatSlot | undefined;
+            if (slot?.key === key) return;
+            if (slot) old.push(slot);
+            this.splats[index] = this.startSplat(key, asset);
+        });
+        old.push(...this.splats.splice(elements.length));
+        for (const slot of old) {
+            slot.released = true;
+            if (slot.loaded?.sequence && slot.loaded.sequence === this.sequence) {
+                this.sequence = this.splats.find((s) => s.loaded?.sequence?.animated)?.loaded?.sequence ?? null;
+            }
+            slot.loaded?.release();
+            slot.loaded = null;
         }
-        entity.enabled = (splat.weight ?? 1) > 0;
+        if (old.length && this.splatsLanded) this.updateBounds();
+    }
+
+    // Starts loading an element's splat; an element naming no asset loads nothing
+    private startSplat(key: string, asset: GsplatAsset | undefined): SplatSlot {
+        const slot: SplatSlot = { key, load: Promise.resolve(null), loaded: null, progress: 0, released: false };
+        if (!asset) return slot;
+        const { state } = this.global;
+        const onProgress = (progress: number) => {
+            slot.progress = progress;
+            // the loads the scene opens with share the bar
+            if (this.splatsLanded) return;
+            const opening = this.splats.filter((s) => s.key);
+            state.progress = Math.trunc(opening.reduce((sum, s) => sum + s.progress, 0) / opening.length);
+        };
+        slot.load = this.loadSplat(asset, onProgress).then(
+            (loaded): SplatLoad | null => {
+                if (this.destroyed) return null;
+                if (slot.released) {
+                    loaded.release();
+                    return null;
+                }
+                slot.loaded = loaded;
+                this.splatLoaded(loaded);
+                return loaded;
+            },
+            (err: Error): null => {
+                if (!this.destroyed) console.warn('Failed to load the splat:', err.message);
+                return null;
+            }
+        );
+        return slot;
+    }
+
+    // A splat just loaded joins its node. Before the reveal it streams its coarsest level first,
+    // for the fastest reveal: the octree starts streaming on the first frame after the component
+    // is created, and already-requested files are never cancelled, so this runs as a microtask of
+    // the load, before any frame renders it unclamped. After the reveal it takes the quality
+    // settings and the scene's bounds grow to hold it
+    private splatLoaded(loaded: SplatLoad) {
+        const { config } = this.global;
+        // a sequence plays only through a splat `time` track; with none it shows its first frame
+        if (loaded.sequence?.animated) {
+            loaded.sequence.paused = true;
+            this.sequence ??= loaded.sequence;
+        }
+        this.placeSplats();
+        if (!this.splatsLanded) {
+            if (!config.fullload) {
+                const component = loaded.entity.gsplat as GSplatComponent;
+                const lodLevels = (component.resource as GSplatOctreeResourceLike | null)?.octree?.lodLevels;
+                if (lodLevels) component.lodRangeMax = component.lodRangeMin = lodLevels - 1;
+            }
+            return;
+        }
+        this.applyPerfSettings?.();
+        this.global.app.renderNextFrame = true;
+    }
+
+    // Each loaded splat entity under its node, at the weight the document gives it
+    private placeSplats() {
+        const elements = this.settings.elements?.splat ?? [];
+        this.splats.forEach((slot, index) => {
+            const entity = slot.loaded?.entity;
+            const splat = elements[index];
+            if (!entity || !splat) return;
+            const node = this.graph.entity(splat.node);
+            if (entity.parent !== node) {
+                // the format's own orientation stays on the splat's entity, below its node
+                entity.parent?.removeChild(entity);
+                node.addChild(entity);
+            }
+            entity.enabled = (splat.weight ?? 1) > 0;
+        });
+        if (this.splatsLanded) this.updateBounds();
+    }
+
+    /**
+     * A splat element's entity, once its splat has loaded; else null.
+     *
+     * @param index - Index into `elements.splat`.
+     * @returns The entity, under its node.
+     */
+    splatEntity(index: number): Entity | null {
+        return this.splats[index]?.loaded?.entity ?? null;
+    }
+
+    // The loaded splats' gsplat components
+    private splatComponents(): GSplatComponent[] {
+        return this.splats.flatMap((slot) => (slot.loaded?.entity.gsplat ? [slot.loaded.entity.gsplat] : []));
+    }
+
+    // The scene's bounds: every loaded splat's, hidden ones included, in world space. Unchanged
+    // when no splat has bounds
+    private updateBounds() {
+        let found = false;
+        for (const slot of this.splats) {
+            const entity = slot.loaded?.entity;
+            const aabb = entity?.gsplat?.customAabb;
+            if (!entity || !aabb) continue;
+            box.setFromTransformedAabb(aabb, entity.getWorldTransform());
+            if (found) this.sceneBound.add(box);
+            else this.sceneBound.copy(box);
+            found = true;
+        }
+        if (!found) return;
+        const { center, halfExtents } = this.sceneBound;
+        const next: SceneBounds = {
+            center: [center.x, center.y, center.z],
+            halfExtents: [halfExtents.x, halfExtents.y, halfExtents.z]
+        };
+        const prev = this.sceneBounds;
+        const same = prev && [...prev.center, ...prev.halfExtents].every((v, i) => v === [...next.center, ...next.halfExtents][i]);
+        if (!same) this.sceneBounds = next;
     }
 
     // The timeline's selection and what the playback controls show for it. `select` picks the
@@ -2012,4 +2162,5 @@ class Viewer {
     }
 }
 
+export type { SplatLoad, SplatLoader };
 export { Viewer };

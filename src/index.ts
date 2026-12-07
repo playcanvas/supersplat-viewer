@@ -25,11 +25,12 @@ import { persistPreferences, readPreferences } from './preferences';
 import { canvasPixelRatio, Quality, resolutionScaleFor } from './quality';
 import { assetBase, createAssetResolver, gsplatFileName } from './scene/assets';
 import { importSettings } from './settings';
-import type { CameraPose, MigrationInputs } from './settings';
+import type { CameraPose, GsplatAsset, MigrationInputs } from './settings';
 import type { Config, Global, State, ViewerHandle } from './types';
 import { initPoster, initUI } from './ui';
 import uiHtml from './ui.html';
 import { Viewer } from './viewer';
+import type { SplatLoad, SplatLoader } from './viewer';
 import { registerZstdDecoder } from './zstd-decoder';
 import { version as appVersion } from '../package.json';
 
@@ -67,7 +68,7 @@ type GsplatSource = {
     contents?: Promise<Response>;
 };
 
-const loadGsplat = async (
+const loadGsplatAsset = async (
     app: AppBase,
     source: GsplatSource,
     progressCallback: (progress: number) => void,
@@ -92,24 +93,8 @@ const loadGsplat = async (
 
     const asset = new Asset(filename, 'gsplat', { url: contentUrl, filename, contents: c }, data);
 
-    return new Promise<Entity>((resolve, reject) => {
-        asset.on('load', () => {
-            // always name the app: the engine's default is the most recently created one,
-            // which is another viewer's when two share a page
-            const entity = new Entity('gsplat', app);
-            // LCC2 scenes are stored +Z up, spz files +Y up, the other formats -Y up
-            if (name.endsWith('.lcc2')) {
-                entity.setLocalEulerAngles(270, 0, 0);
-            } else if (!name.endsWith('.spz')) {
-                entity.setLocalEulerAngles(0, 0, 180);
-            }
-            entity.addComponent('gsplat', {
-                unified: true,
-                asset
-            });
-            app.root.addChild(entity);
-            resolve(entity);
-        });
+    return new Promise<Asset>((resolve, reject) => {
+        asset.on('load', () => resolve(asset));
 
         let watermark = 0;
         asset.on('progress', (received, length) => {
@@ -128,6 +113,26 @@ const loadGsplat = async (
         app.assets.add(asset);
         app.assets.load(asset);
     });
+};
+
+// An entity showing a loaded splat asset; several can show one asset
+const createGsplatEntity = (app: AppBase, asset: Asset, filename: string) => {
+    const name = filename.toLowerCase();
+    // always name the app: the engine's default is the most recently created one, which is
+    // another viewer's when two share a page
+    const entity = new Entity('gsplat', app);
+    // LCC2 scenes are stored +Z up, spz files +Y up, the other formats -Y up
+    if (name.endsWith('.lcc2')) {
+        entity.setLocalEulerAngles(270, 0, 0);
+    } else if (!name.endsWith('.spz')) {
+        entity.setLocalEulerAngles(0, 0, 180);
+    }
+    entity.addComponent('gsplat', {
+        unified: true,
+        asset
+    });
+    app.root.addChild(entity);
+    return entity;
 };
 
 const createApp = async (canvas: HTMLCanvasElement, config: Config) => {
@@ -463,43 +468,75 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
     // this before touching the app
     let destroyed = false;
 
-    // The splat: the document's first splat element (phase 5 shows one). A fetch the page started
-    // for the bootstrap's content url is reused when it is this asset's
-    const onProgress = (progress: number) => {
-        state.progress = progress;
-    };
+    // Splats load as the viewer asks, one element at a time: from startup and from live edits.
+    // A file's engine asset is shared by every element showing it and released with the last; an
+    // animated sequence (gsaf) is its own player per element. A fetch the page started for the
+    // bootstrap's content url is reused, once, for the asset with that url
     // aborted by the viewer's destroy, which lets a gsaf load release its worker mid-wait
     const loading = new AbortController();
-    const splat = settings.elements?.splat?.[0];
-    const gsplatAsset = splat ? settings.assets.gsplat?.[splat.gsplat] : undefined;
-    const filename = gsplatAsset ? gsplatFileName(gsplatAsset.url, gsplatAsset.format) : null;
-    const source: Promise<GsplatSource> = gsplatAsset
-        ? resolveAsset(gsplatAsset.url).then((url) => {
-              if (!filename) throw new Error(`splat format '${gsplatAsset.format}' is not supported by this viewer`);
-              const prefetched =
-                  config.contentUrl && new URL(config.contentUrl, location.href).href === url
-                      ? config.contents
-                      : undefined;
-              return { url, filename, contents: prefetched };
-          })
-        : Promise.reject(new Error('the settings name no splat'));
-    const sequence = gsplatAsset?.format === 'gsaf';
-    const sequenceLoad = sequence
-        ? source
-              .then((src) =>
-                  loadGsaf(app, src.contents ?? fetch(src.url), config.gsafDecoderUrl, onProgress, loading.signal)
-              )
-              .catch((err: Error) => {
-                  if (!destroyed) console.log(err);
-                  throw err;
-              })
-        : null;
-    const gsplatLoad = sequenceLoad
-        ? sequenceLoad.then((player) => player.entity)
-        : source.then((src) => loadGsplat(app, src, onProgress, () => destroyed));
-    gsplatLoad.catch((err: Error) => {
-        if (!destroyed) console.warn('Failed to load the splat:', err.message);
-    });
+    let prefetch = config.contentUrl ? { url: new URL(config.contentUrl, location.href).href, contents: config.contents } : null;
+    // A file's url to its loaded asset, keyed by the document's url and format so a lookup is
+    // synchronous: an element that takes over another's file in one edit finds it still held
+    const gsplatAssets = new Map<string, { asset: Promise<{ asset: Asset; filename: string }>; users: number }>();
+    const resolveSource = async (gsplatAsset: GsplatAsset) => {
+        const filename = gsplatFileName(gsplatAsset.url, gsplatAsset.format);
+        const url = await resolveAsset(gsplatAsset.url);
+        if (!filename) throw new Error(`splat format '${gsplatAsset.format}' is not supported by this viewer`);
+        if (destroyed) throw new Error('loadSplat: the viewer was destroyed while loading');
+        const contents = prefetch?.url === url ? prefetch.contents : undefined;
+        if (contents) prefetch = null;
+        return { url, filename, contents };
+    };
+    const loadSplat: SplatLoader = (gsplatAsset, onProgress) => {
+        if (gsplatAsset.format === 'gsaf') {
+            return resolveSource(gsplatAsset)
+                .then((src) => loadGsaf(app, src.contents ?? fetch(src.url), config.gsafDecoderUrl, onProgress, loading.signal))
+                .then(
+                    (player) => ({ entity: player.entity, sequence: player, release: () => player.entity.destroy() }),
+                    (err: Error) => {
+                        if (!destroyed) console.log(err);
+                        throw err;
+                    }
+                );
+        }
+
+        const key = `${gsplatAsset.format}:${gsplatAsset.url}`;
+        let shared = gsplatAssets.get(key);
+        if (!shared) {
+            const asset = resolveSource(gsplatAsset).then(async (src) => ({
+                asset: await loadGsplatAsset(app, src, onProgress, () => destroyed),
+                filename: src.filename
+            }));
+            shared = { asset, users: 0 };
+            gsplatAssets.set(key, shared);
+            // a failed load is tried again by the next element that asks
+            asset.catch(() => {
+                if (gsplatAssets.get(key)?.asset === asset) gsplatAssets.delete(key);
+            });
+        }
+        const entry = shared;
+        entry.users++;
+        return entry.asset.then(
+            ({ asset, filename }): SplatLoad => {
+                const entity = createGsplatEntity(app, asset, filename);
+                return {
+                    entity,
+                    sequence: null,
+                    release: () => {
+                        entity.destroy();
+                        if (--entry.users > 0 || destroyed) return;
+                        gsplatAssets.delete(key);
+                        app.assets.remove(asset);
+                        asset.unload();
+                    }
+                };
+            },
+            (err: Error) => {
+                entry.users--;
+                throw err;
+            }
+        );
+    };
 
     // Collision: the document's, or the bootstrap's url for a v3 document that gives one. The
     // table it names says mesh or voxels; a bootstrap url says it by extension
@@ -563,7 +600,7 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
     }
 
     // Create the viewer
-    const viewer = new Viewer(global, resolveAsset, gsplatLoad, collisionLoad, sequenceLoad, remigrate);
+    const viewer = new Viewer(global, resolveAsset, loadSplat, collisionLoad, remigrate);
     viewer.onDestroy(persistPreferences(events));
     viewer.onDestroy(() => quality.destroy());
     // methods taking an index also take a name, which must match exactly one entry
@@ -627,6 +664,7 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
             camera,
             nodeEntity: (node: number | undefined) => viewer.graph.entity(node),
             toWorld: (node: number | undefined, point: ArrayLike<number>) => viewer.graph.toWorld(node, point),
+            splatEntity: (index: number) => viewer.splatEntity(index),
             // the picker is made on load
             pick: (x: number, y: number) => (viewer.picker ? viewer.picker.pick(x, y) : Promise.resolve(null))
         }
