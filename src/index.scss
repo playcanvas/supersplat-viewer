@@ -38,6 +38,16 @@
     width: 100%;
     height: 100%;
     overflow: hidden;
+
+    // A host's reset (border-box on everything, as Tailwind's) doesn't reach in: the ui is laid
+    // out in the browser's default box model, as on the viewer's own page, and the rules that
+    // want border-box say so (more specifically than this)
+    &,
+    *,
+    *::before,
+    *::after {
+        box-sizing: content-box;
+    }
     // a stacking context of its own, so nothing inside the viewer interleaves with the host's
     isolation: isolate;
     font-family: var(--sse-font);
