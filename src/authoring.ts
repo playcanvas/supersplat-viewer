@@ -15,7 +15,7 @@ type AuthoringMethods = {
     setViewPose(pose: CameraPose, node?: number, transition?: boolean): void;
     setMode(mode: AuthoringMode): void;
     setEditView(position: ArrayLike<number>, target: ArrayLike<number>, fov: number, reach?: number): void;
-    previewAnimation(index: number | null, time: number): void;
+    previewAnimation(index: number | null, time: number, through?: number | null): void;
     camera: Entity;
     nodeEntity(node: number | undefined): Entity;
     toWorld(node: number | undefined, point: ArrayLike<number>): Vec3;
@@ -111,17 +111,20 @@ const setEditView = (
 
 /**
  * Shows an animation at a time while editing, for a tool's timeline: every value it writes (splat
- * weights and sequence times, the sky, the fog), at that time on its clock, whatever else would
- * own them. Camera poses are left to the tool, which places the view and can sample them with
- * {@link sampleTrack}. Null shows the document's values again, as does an edit to the animations
- * (preview again after one) and playing. Ignored while playing.
+ * weights and sequence times, node transforms, the sky, the fog, camera fades), at that time on
+ * its clock, whatever else would own them. Camera poses are left to the tool, which places the
+ * view and can sample them with {@link sampleTrack}. A camera's fade shows only while the tool
+ * looks through that camera (`through`), so the view isn't blacked out while it looks around.
+ * Null shows the document's values again, as does an edit to the animations (preview again after
+ * one) and playing. Ignored while playing.
  *
  * @param viewer - A viewer.
  * @param animation - Index into `animations`, or null.
  * @param time - Seconds on the animation's clock, held within its duration.
+ * @param through - The camera the tool's view looks through, whose fade the frame shows, or null.
  */
-const previewAnimation = (viewer: ViewerHandle, animation: number | null, time: number) =>
-    methods(viewer).previewAnimation(animation, time);
+const previewAnimation = (viewer: ViewerHandle, animation: number | null, time: number, through: number | null = null) =>
+    methods(viewer).previewAnimation(animation, time, through);
 
 /**
  * The viewer's engine objects an editor draws its widgets with.

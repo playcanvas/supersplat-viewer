@@ -33,6 +33,7 @@ import {
 import type { CameraComponent, Entity, GraphicsDevice, GSplatComponent, Layer, Texture } from 'playcanvas';
 
 import { AnimationPlayer } from './animation/animation-player';
+import { CameraFade } from './camera-fade';
 import { CameraManager, isWalkAllowed } from './camera-manager';
 import type { AnnotationView, HomeCamera } from './camera-manager';
 import type { ViewPose } from './cameras/anim-controller';
@@ -449,6 +450,12 @@ class Viewer {
     /** A fog distance an animation writes over the authored one. */
     private animatedFogDistance: number | null = null;
 
+    /** Each camera's fade an animation writes (0 clear, 1 black); a camera with none is clear. */
+    private animatedFade = new Map<number, number>();
+
+    /** Draws the fade of the camera the view is through. */
+    private fade: CameraFade;
+
     /** Resolves once the first image skybox has loaded or failed; the reveal waits for it. */
     private skyboxReady: Promise<void> = initialSkyboxReady;
 
@@ -587,6 +594,8 @@ class Viewer {
         // the scene graph and the animations, then the settings, through the path live edits take
         this.graph = new SceneGraph(app);
         this.onDestroy(() => this.graph.destroy());
+        this.fade = new CameraFade(app, camera.camera);
+        this.onDestroy(() => this.fade.destroy());
         this.player = new AnimationPlayer((target, name, value) => this.writeValue(target, name, value));
         this.player.onEnd = (index) => {
             if (index === state.timelineAnimation) state.animationPaused = true;
@@ -719,9 +728,10 @@ class Viewer {
             }
         });
 
-        // Render voxel debug overlay
+        // Render voxel debug overlay; the frame takes the fade of the camera the view is through
         app.on('prerender', () => {
             this.voxelOverlay?.update();
+            this.fade.set(this.fadeShown());
         });
 
         // update state on first frame
@@ -1292,7 +1302,7 @@ class Viewer {
      * @param index - The animation, or null.
      * @param time - Seconds on its clock.
      */
-    previewAnimation(index: number | null, time: number): void {
+    previewAnimation(index: number | null, time: number, through: number | null = null): void {
         this.requireAlive('previewAnimation');
         if (!this.editing) return;
         // values another animation wrote, or one that isn't previewed now, go back first
@@ -1300,12 +1310,23 @@ class Viewer {
             this.restoreValues();
             this.previewing = index;
         }
+        this.previewThrough = index === null ? null : through;
         if (index !== null) this.player.sample(index, time);
         this.global.app.renderNextFrame = true;
     }
 
     // The animation an authoring tool previews while editing, or null
     private previewing: number | null = null;
+
+    // The camera the tool's view looks through while it previews, whose fade it shows, or null
+    private previewThrough: number | null = null;
+
+    // The fade the frame shows: while editing, the camera the tool looks through as it previews;
+    // otherwise the camera the view is through, the view animation's or the current camera
+    private fadeShown() {
+        const camera = this.editing ? this.previewThrough : (this.player.viewPose?.camera ?? this.currentCamera);
+        return camera === null ? 0 : (this.animatedFade.get(camera) ?? 0);
+    }
 
     // Every animation stops, and the values they wrote go back to the document's
     private resetAnimations() {
@@ -1315,9 +1336,13 @@ class Viewer {
     }
 
     // The values animations write, back to the document's: the sky, the fog distance, each
-    // splat's weight and sequence time, each node's transform. Nothing is previewed after
+    // splat's weight and sequence time, each node's transform, each camera's fade. Nothing is
+    // previewed after
     private restoreValues() {
         this.previewing = null;
+        this.previewThrough = null;
+        this.animatedFade.clear();
+        this.global.app.renderNextFrame = true;
         this.graph.restore();
         this.animatedSky = {};
         this.animatedFogDistance = null;
@@ -1792,6 +1817,8 @@ class Viewer {
             }
         } else if ('node' in target) {
             this.graph.setAnimated(target.node, name, value);
+        } else if ('camera' in target && name === 'fade') {
+            this.animatedFade.set(target.camera, value[0]);
         } else if ('setting' in target) {
             if (target.setting === 'background.skybox') {
                 this.animatedSky[name as keyof SkyValues] = value[0];
@@ -1801,7 +1828,7 @@ class Viewer {
                 this.applyFog();
             }
         }
-        // camera fade, sound gain and effect strength land with their phases
+        // sound gain and effect strength land with their phases
     }
 
     // A load for each splat element: an element whose asset changed loads its new one, and a
