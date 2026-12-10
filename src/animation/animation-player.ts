@@ -235,6 +235,32 @@ class AnimationPlayer {
         return advanced;
     }
 
+    /**
+     * Writes every value an animation writes at a time on its clock, whoever owns it, without
+     * touching its playback: an authoring tool's preview. Camera poses are left out; the tool
+     * places the view.
+     *
+     * @param index - The animation.
+     * @param time - Seconds on its clock, held within its duration.
+     */
+    sample(index: number, time: number) {
+        const r = this.runtimes[index];
+        if (!r) return;
+        const clock = Math.max(0, Math.min(r.animation.duration, time));
+        for (const track of r.tracks) {
+            const { curve, result } = track;
+            curve.evaluate(clock, result);
+            let offset = 0;
+            curve.names.forEach((name, n) => {
+                const size = curve.sizes[n];
+                if (!('camera' in track.target && POSE_VALUES.includes(name))) {
+                    this.write(track.target, name, result.slice(offset, offset + size));
+                }
+                offset += size;
+            });
+        }
+    }
+
     // Writes the values the animation owns at its current time
     private apply(index: number) {
         const r = this.runtimes[index];

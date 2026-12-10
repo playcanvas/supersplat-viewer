@@ -656,6 +656,7 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
             setMode: (mode: 'edit' | 'play') => viewer.setMode(mode),
             setEditView: (position: ArrayLike<number>, target: ArrayLike<number>, fov: number, reach?: number) =>
                 viewer.setEditView(position, target, fov, reach),
+            previewAnimation: (index: number | null, time: number) => viewer.previewAnimation(index, time),
             camera,
             nodeEntity: (node: number | undefined) => viewer.graph.entity(node),
             toWorld: (node: number | undefined, point: ArrayLike<number>) => viewer.graph.toWorld(node, point),

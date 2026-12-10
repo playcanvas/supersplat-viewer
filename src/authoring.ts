@@ -3,7 +3,7 @@
 
 import type { Entity, Vec3 } from 'playcanvas';
 
-import { TrackCurve } from './animation/track-curve';
+import { loopTime, TrackCurve } from './animation/track-curve';
 import { AUTHORING } from './authoring-key';
 import type { CameraPose, Track } from './settings';
 import type { ViewerHandle } from './types';
@@ -15,6 +15,7 @@ type AuthoringMethods = {
     setViewPose(pose: CameraPose, node?: number, transition?: boolean): void;
     setMode(mode: AuthoringMode): void;
     setEditView(position: ArrayLike<number>, target: ArrayLike<number>, fov: number, reach?: number): void;
+    previewAnimation(index: number | null, time: number): void;
     camera: Entity;
     nodeEntity(node: number | undefined): Entity;
     toWorld(node: number | undefined, point: ArrayLike<number>): Vec3;
@@ -100,6 +101,20 @@ const setEditView = (
 ) => methods(viewer).setEditView(position, target, fov, reach);
 
 /**
+ * Shows an animation at a time while editing, for a tool's timeline: every value it writes (splat
+ * weights and sequence times, the sky, the fog), at that time on its clock, whatever else would
+ * own them. Camera poses are left to the tool, which places the view and can sample them with
+ * {@link sampleTrack}. Null shows the document's values again, as does an edit to the animations
+ * (preview again after one) and playing. Ignored while playing.
+ *
+ * @param viewer - A viewer.
+ * @param animation - Index into `animations`, or null.
+ * @param time - Seconds on the animation's clock, held within its duration.
+ */
+const previewAnimation = (viewer: ViewerHandle, animation: number | null, time: number) =>
+    methods(viewer).previewAnimation(animation, time);
+
+/**
  * The viewer's engine objects an editor draws its widgets with.
  *
  * @param viewer - A viewer.
@@ -145,4 +160,14 @@ const sampleTrack = (track: Track, times: readonly number[]): Record<string, num
 };
 
 export type { AuthoringMode, EditorScene };
-export { getEditorScene, getViewPose, pick, sampleTrack, setEditView, setMode, setViewPose };
+export {
+    getEditorScene,
+    getViewPose,
+    loopTime,
+    pick,
+    previewAnimation,
+    sampleTrack,
+    setEditView,
+    setMode,
+    setViewPose
+};

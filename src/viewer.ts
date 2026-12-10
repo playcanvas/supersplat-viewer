@@ -1284,16 +1284,51 @@ class Viewer {
         this.global.app.renderNextFrame = true;
     }
 
+    /**
+     * Shows an animation at a time while editing, for an authoring tool's timeline: every value it
+     * writes, at that time on its clock, whatever else would own it. Camera poses are left to the
+     * tool, which places the view. Null shows the document's values again. Ignored while playing.
+     *
+     * @param index - The animation, or null.
+     * @param time - Seconds on its clock.
+     */
+    previewAnimation(index: number | null, time: number): void {
+        this.requireAlive('previewAnimation');
+        if (!this.editing) return;
+        // values another animation wrote, or one that isn't previewed now, go back first
+        if (index !== this.previewing) {
+            this.restoreValues();
+            this.previewing = index;
+        }
+        if (index !== null) this.player.sample(index, time);
+        this.global.app.renderNextFrame = true;
+    }
+
+    // The animation an authoring tool previews while editing, or null
+    private previewing: number | null = null;
+
     // Every animation stops, and the values they wrote go back to the document's
     private resetAnimations() {
         this.player.setAnimations(this.settings.animations ?? [], true);
+        this.restoreValues();
+        this.syncTimeline(this.settings.start?.timeline ?? null);
+    }
+
+    // The values animations write, back to the document's: the sky, the fog distance, each
+    // splat's weight and sequence time. Nothing is previewed after
+    private restoreValues() {
+        this.previewing = null;
         this.animatedSky = {};
         this.animatedFogDistance = null;
         this.applySkyValues(this.settings.background.skybox);
         this.applyFog();
-        this.placeSplats();
-        for (const slot of this.splats) slot.loaded?.sequence?.setTime(0);
-        this.syncTimeline(this.settings.start?.timeline ?? null);
+        const elements = this.settings.elements?.splat ?? [];
+        this.splats.forEach((slot, index) => {
+            const loaded = slot.loaded;
+            if (!loaded) return;
+            loaded.entity.enabled = (elements[index]?.weight ?? 1) > 0;
+            loaded.sequence?.setTime(0);
+        });
     }
 
     // The experience from its start, as the load begins it: the start camera current, the start
@@ -1704,6 +1739,8 @@ class Viewer {
             const reset = !prev || remap.animations || (prev.animations?.length ?? 0) !== animations.length;
             this.player.setAnimations(animations, reset);
             this.syncTimeline(reset ? (next.start?.timeline ?? null) : undefined);
+            // a previewed animation's values go back to the document's, for the tool to preview again
+            if (this.previewing !== null) this.restoreValues();
         }
 
         app.renderNextFrame = true;
