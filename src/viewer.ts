@@ -1915,6 +1915,18 @@ class Viewer {
         return this.splats[index]?.loaded?.entity ?? null;
     }
 
+    /**
+     * A splat element's sequence, once loaded, when it has more than one frame (whether or not
+     * this device plays it); else null.
+     *
+     * @param index - Index into `elements.splat`.
+     * @returns Its length in seconds and its frame rate.
+     */
+    splatSequence(index: number): { duration: number; frameRate: number } | null {
+        const sequence = this.splats[index]?.loaded?.sequence;
+        return sequence && sequence.frames > 1 ? { duration: sequence.duration, frameRate: sequence.frameRate } : null;
+    }
+
     // The loaded splats' gsplat components
     private splatComponents(): GSplatComponent[] {
         return this.splats.flatMap((slot) => (slot.loaded?.entity.gsplat ? [slot.loaded.entity.gsplat] : []));

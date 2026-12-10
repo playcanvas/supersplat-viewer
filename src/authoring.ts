@@ -20,7 +20,16 @@ type AuthoringMethods = {
     nodeEntity(node: number | undefined): Entity;
     toWorld(node: number | undefined, point: ArrayLike<number>): Vec3;
     splatEntity(index: number): Entity | null;
+    splatSequence(index: number): SplatSequence | null;
     pick(x: number, y: number): Promise<Vec3 | null>;
+};
+
+/** An animated splat sequence (a gsaf file), as a splat `time` track plays it. */
+type SplatSequence = {
+    /** Seconds; a `time` value wraps into it. */
+    duration: number;
+    /** Frames per second. */
+    frameRate: number;
 };
 
 /** What an editor draws its widgets with: the viewer's own engine objects. */
@@ -126,6 +135,18 @@ const getEditorScene = (viewer: ViewerHandle): EditorScene => {
 };
 
 /**
+ * A splat element's animated sequence, for a tool laying out its `time` track: its length and
+ * frame rate, once loaded, when it has more than one frame. Given whether or not this device
+ * plays sequences (WebGL shows the first frame).
+ *
+ * @param viewer - A viewer.
+ * @param splat - Index into `elements.splat`.
+ * @returns The sequence, or null for a splat that isn't one or hasn't loaded.
+ */
+const getSplatSequence = (viewer: ViewerHandle, splat: number): SplatSequence | null =>
+    methods(viewer).splatSequence(splat);
+
+/**
  * The point of the scene's splats under a point of the view, found as the visitor's double-click
  * finds it: where the splats in front add up to half opacity, so faint haze doesn't count.
  *
@@ -159,9 +180,10 @@ const sampleTrack = (track: Track, times: readonly number[]): Record<string, num
     });
 };
 
-export type { AuthoringMode, EditorScene };
+export type { AuthoringMode, EditorScene, SplatSequence };
 export {
     getEditorScene,
+    getSplatSequence,
     getViewPose,
     loopTime,
     pick,

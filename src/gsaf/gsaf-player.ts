@@ -66,16 +66,18 @@ class GsafPlayer {
     /** Length of the sequence in seconds. */
     readonly duration: number;
 
+    /** Its frames, each 1 / {@link frameRate} long. */
+    readonly frames: number;
+
+    /** Frames per second. */
+    readonly frameRate: number;
+
     /** Stops the clock; paused until the viewer starts it. */
     paused = true;
 
     private app: AppBase;
 
     private decoder: GsafDecoder;
-
-    private fps: number;
-
-    private frameCount: number;
 
     private _time = 0;
 
@@ -104,8 +106,8 @@ class GsafPlayer {
         this.app = app;
         this.entity = entity;
         this.decoder = decoder;
-        this.frameCount = frameCount;
-        this.fps = fps;
+        this.frames = frameCount;
+        this.frameRate = fps;
         this.duration = frameCount / fps;
         this.buffers = first;
         this.animated = animated;
@@ -172,7 +174,7 @@ class GsafPlayer {
     private pump() {
         if (this.destroyed || this.failure || !this.buffers) return;
         // a frame's own start time can land a rounding error short of it
-        const due = Math.min(this.frameCount - 1, Math.floor(this._time * this.fps + 1e-6));
+        const due = Math.min(this.frames - 1, Math.floor(this._time * this.frameRate + 1e-6));
         if (due === this.shown) {
             this.settle();
             return;
