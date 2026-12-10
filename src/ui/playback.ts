@@ -39,6 +39,8 @@ const initPlayback = (
     };
     const onSelect = () => {
         state.timelineAnimation = Number(select.value);
+        // the keyboard goes back to the viewer
+        select.blur();
     };
 
     const updateSlider = () => {

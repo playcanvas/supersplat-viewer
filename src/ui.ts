@@ -134,10 +134,11 @@ const initUI = (
     dom.gpuName.textContent = getGpuName(global.app.graphicsDevice);
 
     // Remove focus from buttons after click so keyboard input isn't captured by the UI. Only
-    // focus inside the viewer: a host's onInfo may have just moved it to its own panel
+    // focus inside the viewer: a host's onInfo may have just moved it to its own panel. A select
+    // keeps it, as blurring one closes its list as it opens; it lets go once chosen from
     dom.ui.addEventListener('click', () => {
         const active = document.activeElement as HTMLElement | null;
-        if (active && root.contains(active)) active.blur();
+        if (active && root.contains(active) && !(active instanceof HTMLSelectElement)) active.blur();
     });
 
     // Forward wheel events from UI overlays to the canvas so the camera zooms
