@@ -91,11 +91,11 @@ const gsplatFormatOf = (url: string, filename?: string): GsplatFormat => {
     return (name.split('.').pop() ?? '') as GsplatFormat;
 };
 
-// One v2 camera track as a v3 animation on camera 0. Times move from frames to seconds. A
-// repeating track whose last key lands exactly on its duration loops in v2 over one extra second
-// (`anim-state.ts` in v1.44.0), which only shapes the spline's end tangents, so the track's
-// period (its duration) gains that second, while the animation's clock keeps v2's duration,
-// where v2 wraps
+// One v2 camera track as a v3 animation on camera 0. Times move from frames to seconds, and the
+// animation keeps the frame rate as the grid editors snap to. A repeating track whose last key
+// lands exactly on its duration loops in v2 over one extra second (`anim-state.ts` in v1.44.0),
+// which only shapes the spline's end tangents, so the track's period (its duration) gains that
+// second, while the animation's clock keeps v2's duration, where v2 wraps
 const migrateAnimTrack = (track: AnimTrackV2): Animation => {
     const { duration, frameRate, loopMode, smoothness, keyframes } = track;
     const times = keyframes.times.map((t) => t / frameRate);
@@ -105,6 +105,7 @@ const migrateAnimTrack = (track: AnimTrackV2): Animation => {
         controllable: true,
         duration,
         loopMode,
+        frameRate,
         tracks: [
             {
                 target: { camera: 0 },

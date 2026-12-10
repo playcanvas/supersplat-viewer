@@ -720,6 +720,18 @@ describe('validateV3', () => {
     expectOk('cut', withTimes([0, 5, 10, 10, 15, 20]));
     expectErr('decreasing times', withTimes([0, 10, 5]));
     expectErr('three keys at one time', withTimes([0, 10, 10, 10, 20]));
+    expectOk(
+        'an animation frame rate',
+        mod((s) => {
+            s.animations[0].frameRate = 24;
+        })
+    );
+    expectErr(
+        'an animation frame rate of 0',
+        mod((s) => {
+            s.animations[0].frameRate = 0;
+        })
+    );
     expectErr('cut at last key', withTimes([0, 10, 10]));
     const withTracks = (tracks) =>
         mod((s) => {
@@ -1142,6 +1154,7 @@ describe('migration from v2', () => {
         assert.strictEqual(animation.controllable, true);
         assert.strictEqual(animation.duration, 2);
         assert.strictEqual(animation.loopMode, 'none');
+        assert.strictEqual(animation.frameRate, 30);
         assert.deepStrictEqual(animation.tracks, [
             {
                 target: { camera: 0 },

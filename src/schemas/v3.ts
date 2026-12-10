@@ -306,6 +306,8 @@ type Animation = Named & {
     controllable: boolean;
     duration: number;
     loopMode: 'none' | 'repeat' | 'pingpong';
+    /** Frames a second its keys were authored on, for editors to show and snap to; playback ignores it. */
+    frameRate?: number;
     tracks: Track[];
     markers?: Marker[];
     on?: Events<'end' | 'interrupt'>;
@@ -909,6 +911,7 @@ const validateAnimation = (data: unknown, path: string): Animation => {
     }
     const duration = assertPositive(obj.duration, `${path}.duration`);
     assertEnum(obj.loopMode, LOOP_MODES, `${path}.loopMode`);
+    if (obj.frameRate !== undefined) assertPositive(obj.frameRate, `${path}.frameRate`);
     assertArray(obj.tracks, `${path}.tracks`);
     validateList(obj.tracks, `${path}.tracks`, validateTrack);
 
