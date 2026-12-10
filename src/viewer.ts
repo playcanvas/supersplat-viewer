@@ -1315,9 +1315,10 @@ class Viewer {
     }
 
     // The values animations write, back to the document's: the sky, the fog distance, each
-    // splat's weight and sequence time. Nothing is previewed after
+    // splat's weight and sequence time, each node's transform. Nothing is previewed after
     private restoreValues() {
         this.previewing = null;
+        this.graph.restore();
         this.animatedSky = {};
         this.animatedFogDistance = null;
         this.applySkyValues(this.settings.background.skybox);
@@ -1789,6 +1790,8 @@ class Viewer {
                 // until per-splat weights land (phase 7), a weight shows or hides the splat
                 loaded.entity.enabled = value[0] > 0;
             }
+        } else if ('node' in target) {
+            this.graph.setAnimated(target.node, name, value);
         } else if ('setting' in target) {
             if (target.setting === 'background.skybox') {
                 this.animatedSky[name as keyof SkyValues] = value[0];

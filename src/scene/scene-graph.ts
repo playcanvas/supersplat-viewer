@@ -1,9 +1,10 @@
-import { Entity, Vec3 } from 'playcanvas';
+import { Entity, Quat, Vec3 } from 'playcanvas';
 import type { AppBase } from 'playcanvas';
 
 import type { SceneNode } from '../settings';
 
 const tmp = new Vec3();
+const quat = new Quat();
 
 /**
  * One entity per document node, parented as the nodes' `children` say, under a root of its own.
@@ -45,12 +46,8 @@ class SceneGraph {
         nodes.forEach((node, i) => (node.children ?? []).forEach((child) => (parent[child] = i)));
 
         nodes.forEach((node, i) => {
-            const entity = entities[i];
-            entity.name = node.name ?? `node ${i}`;
-            const { position = [0, 0, 0], rotation = [0, 0, 0], scale = 1 } = node.transform ?? {};
-            entity.setLocalPosition(position[0], position[1], position[2]);
-            entity.setLocalEulerAngles(rotation[0], rotation[1], rotation[2]);
-            entity.setLocalScale(scale, scale, scale);
+            entities[i].name = node.name ?? `node ${i}`;
+            this.place(i, node);
         });
         // parent after every entity exists, top-level nodes under the root
         nodes.forEach((_, i) => {
@@ -72,6 +69,39 @@ class SceneGraph {
 
         this.nodes = nodes;
         app.renderNextFrame = true;
+    }
+
+    // a node's entity at the node's own transform
+    private place(index: number, node: SceneNode) {
+        const entity = this.entities[index];
+        const { position = [0, 0, 0], rotation = [0, 0, 0], scale = 1 } = node.transform ?? {};
+        entity.setLocalPosition(position[0], position[1], position[2]);
+        entity.setLocalEulerAngles(rotation[0], rotation[1], rotation[2]);
+        entity.setLocalScale(scale, scale, scale);
+    }
+
+    /**
+     * Sets a value an animation writes on a node, in place of its transform's: `position`,
+     * `rotation` (a quaternion, x y z w) or `scale` (uniform). Unknown values and nodes are ignored.
+     *
+     * @param index - The node.
+     * @param name - The value.
+     * @param value - Its numbers.
+     */
+    setAnimated(index: number, name: string, value: number[]) {
+        const entity = this.entities[index];
+        if (!entity) return;
+        if (name === 'position') entity.setLocalPosition(value[0], value[1], value[2]);
+        else if (name === 'rotation') entity.setLocalRotation(quat.set(value[0], value[1], value[2], value[3]));
+        else if (name === 'scale') entity.setLocalScale(value[0], value[0], value[0]);
+        else return;
+        this.app.renderNextFrame = true;
+    }
+
+    /** Puts every node back at its own transform, after animations moved them. */
+    restore() {
+        this.nodes.forEach((node, i) => this.place(i, node));
+        this.app.renderNextFrame = true;
     }
 
     /** The entity of a node, or the root for a node that doesn't exist. */

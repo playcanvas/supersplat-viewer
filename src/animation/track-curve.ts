@@ -35,10 +35,23 @@ type Segment = {
     spline: CubicSpline | null;
 };
 
+// Flips quaternions (4 numbers at `offset` in each key of `dim`) so each is on the same side as the
+// one before: q and -q are the same rotation, and interpolating between opposite signs goes the
+// long way round
+const alignQuaternions = (points: number[], dim: number, offset: number, from = 0) => {
+    for (let k = from + dim; k < points.length; k += dim) {
+        let dot = 0;
+        for (let c = 0; c < 4; c++) dot += points[k - dim + offset + c] * points[k + offset + c];
+        if (dot < 0) for (let c = 0; c < 4; c++) points[k + offset + c] = -points[k + offset + c];
+    }
+};
+
 /**
  * A v3 track's whole curve: its keys, interpolation and loop mode. Evaluates every value the
  * track writes at a time on its animation's clock. Two keys at the same time are a cut: the curve
- * splits there, the first key ending one segment and the second starting the next.
+ * splits there, the first key ending one segment and the second starting the next. A node's
+ * `rotation` is a quaternion: its keys are kept on one side, so it turns the short way, and it is
+ * interpolated component-wise and normalised.
  */
 class TrackCurve {
     /** The value names, in the order {@link evaluate} writes them. */
@@ -59,6 +72,9 @@ class TrackCurve {
 
     private scratch: number[] = [];
 
+    // where a node's rotation quaternion sits in each key's numbers, or -1
+    private rotation = -1;
+
     constructor(track: Track) {
         const { times, values } = track.keyframes;
         this.duration = track.duration;
@@ -67,6 +83,8 @@ class TrackCurve {
         this.names = Object.keys(values);
         this.sizes = this.names.map((name) => values[name].length / times.length);
         this.dim = this.sizes.reduce((a, b) => a + b, 0);
+        const r = 'node' in track.target ? this.names.indexOf('rotation') : -1;
+        if (r >= 0 && this.sizes[r] === 4) this.rotation = this.sizes.slice(0, r).reduce((a, b) => a + b, 0);
 
         // each key's numbers, every value's in turn
         const keyPoints = (i: number) =>
@@ -78,6 +96,7 @@ class TrackCurve {
                 const segTimes = times.slice(start, i);
                 const segPoints: number[] = [];
                 for (let k = start; k < i; k++) segPoints.push(...keyPoints(k));
+                if (this.rotation >= 0) alignQuaternions(segPoints, this.dim, this.rotation);
                 this.segments.push({ times: segTimes, points: segPoints, spline: null });
                 start = i;
             }
@@ -96,6 +115,7 @@ class TrackCurve {
                 // the last key runs on to the first, a duration later
                 segment.times = [...segment.times, segment.times[0] + this.duration];
                 segment.points = [...segment.points, ...segment.points.slice(0, this.dim)];
+                if (this.rotation >= 0) alignQuaternions(segment.points, this.dim, this.rotation, segment.points.length - 2 * this.dim);
             }
         }
     }
@@ -144,6 +164,11 @@ class TrackCurve {
                     result[d] = a + (points[(k + 1) * dim + d] - a) * f;
                 }
             }
+        }
+        if (this.rotation >= 0) {
+            const o = this.rotation;
+            const length = Math.hypot(result[o], result[o + 1], result[o + 2], result[o + 3]) || 1;
+            for (let c = 0; c < 4; c++) result[o + c] /= length;
         }
         return result;
     }

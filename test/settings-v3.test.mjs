@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 
 // Tests run against the built artifact. Run `npm run build` first (`npm test` does both).
+import { sampleTrack } from '../dist/authoring.js';
 import { gsplatFormatOf, importSettings, validateSettings, validateV3 } from '../dist/settings.js';
 
 // The v3 schema's shape, reference and strict checks, case by case, ending with the spec's own
@@ -772,17 +773,23 @@ describe('validateV3', () => {
         ]),
         true
     );
-    expectOk(
-        'reserved node target accepted',
-        withTracks([
-            { ...T, target: { node: 1 }, keyframes: { times: [0], values: { 'transform.position': [0, 0, 0] } } }
-        ])
+    const nodeTrack = {
+        ...T,
+        target: { node: 1 },
+        keyframes: {
+            times: [0, 10],
+            values: { position: [0, 0, 0, 1, 2, 3], rotation: [0, 0, 0, 1, 0, 0.7071, 0, 0.7071], scale: [1, 2] }
+        }
+    };
+    expectOk('a node transform track, strict', withTracks([nodeTrack]), true);
+    expectErr(
+        'a node rotation that is not a quaternion',
+        withTracks([{ ...nodeTrack, keyframes: { times: [0, 10], values: { rotation: [0, 0, 0, 0, 90, 0] } } }])
     );
+    expectErr('a node target out of range', withTracks([{ ...nodeTrack, target: { node: 9 } }]));
     expectStrictErr(
-        'reserved node target',
-        withTracks([
-            { ...T, target: { node: 1 }, keyframes: { times: [0], values: { 'transform.position': [0, 0, 0] } } }
-        ])
+        'an unknown value on a node',
+        withTracks([{ ...T, target: { node: 1 }, keyframes: { times: [0], values: { 'transform.position': [0, 0, 0] } } }])
     );
     expectOk('unknown target kind accepted', withTracks([{ ...fade, target: { light: 0 } }]));
     expectStrictErr('unknown target kind', withTracks([{ ...fade, target: { light: 0 } }]));
@@ -1374,3 +1381,42 @@ describe('validateSettings with v3', () => {
         assert.throws(() => validateSettings(d), /start\.camera is required/);
     });
 });
+
+// A node's rotation keys are quaternions, interpolated the short way round and normalised
+describe('node rotation tracks', () => {
+    const half = Math.SQRT1_2;
+    const track = (rotation, interpolation = 'linear') => ({
+        target: { node: 0 },
+        duration: 2,
+        loopMode: 'none',
+        interpolation,
+        keyframes: { times: [0, 2], values: { rotation } }
+    });
+    const angleAboutY = ([x, y, z, w]) => {
+        assert.ok(Math.abs(x) < 1e-9 && Math.abs(z) < 1e-9);
+        return (2 * Math.atan2(y, w) * 180) / Math.PI;
+    };
+
+    it('halfway between 0° and 90° about y is 45°, unit length', () => {
+        const [mid] = sampleTrack(track([0, 0, 0, 1, 0, half, 0, half]), [1]);
+        assert.ok(Math.abs(Math.hypot(...mid.rotation) - 1) < 1e-9);
+        assert.ok(Math.abs(angleAboutY(mid.rotation) - 45) < 1e-6);
+    });
+
+    it('turns the short way when a key has the other sign', () => {
+        // -q is the same 90° turn; without flipping, the halfway point would be a 225° turn
+        const [mid] = sampleTrack(track([0, 0, 0, 1, 0, -half, 0, -half]), [1]);
+        assert.ok(Math.abs(angleAboutY(mid.rotation) - 45) < 1e-6, String(angleAboutY(mid.rotation)));
+    });
+
+    it('stays unit length along a spline', () => {
+        const samples = sampleTrack(track([0, 0, 0, 1, 0, half, 0, half], 'spline'), [0.3, 1, 1.7]);
+        for (const { rotation } of samples) assert.ok(Math.abs(Math.hypot(...rotation) - 1) < 1e-9);
+    });
+
+    it('leaves a camera track\'s values as they are', () => {
+        const [mid] = sampleTrack({ ...track([0, 0, 0, 1, 0, -half, 0, -half]), target: { camera: 0 } }, [1]);
+        assert.ok(Math.abs(Math.hypot(...mid.rotation) - 1) > 1e-3);
+    });
+});
+

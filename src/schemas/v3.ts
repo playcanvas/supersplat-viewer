@@ -92,10 +92,9 @@ type SceneNode = Named & {
 // --- animation targets ---
 
 /**
- * What a track animates or a `set` action changes: a camera, a splat, a sound, an effect, or a
- * scene-wide setting named by its path in the document (for example `background.skybox` or
- * `rendering.fog`). `node` is reserved for node transforms. Each is an index into the array its
- * key names.
+ * What a track animates or a `set` action changes: a camera, a splat, a sound, an effect, a node's
+ * transform, or a scene-wide setting named by its path in the document (for example
+ * `background.skybox` or `rendering.fog`). Each is an index into the array its key names.
  */
 type TrackTarget =
     | { camera: number }
@@ -264,7 +263,9 @@ type Annotation = Named & {
 /**
  * Keyframed values on one target. Value names are relative to the target (`position`, `lookAt`,
  * `fov`, `fade` on a camera; `weight` and `time` on a splat; `gain` on a sound; `strength` on an effect;
- * `timeOfDay` on `background.skybox`); the viewer ignores targets and values it doesn't know. All
+ * `position`, `rotation` (a quaternion, x y z w) and `scale` (uniform) on a node, in its parent's
+ * space, in place of its `transform`; `timeOfDay` on `background.skybox`); the viewer ignores
+ * targets and values it doesn't know. All
  * times are in seconds, as in glTF. Keyframe times are non-decreasing and within `duration`; two
  * keys at the same time are a cut, an instant jump. A track is self-contained: its `duration`,
  * `loopMode` and `interpolation` define its whole curve, so it means the same in any animation.
@@ -467,7 +468,13 @@ const TARGET_VALUES: Record<string, Map<string, number>> = {
         ['time', 1]
     ]),
     sound: new Map([['gain', 1]]),
-    effect: new Map([['strength', 1]])
+    effect: new Map([['strength', 1]]),
+    // a node's transform in its parent's space: rotation as a quaternion (x, y, z, w), scale uniform
+    node: new Map([
+        ['position', 3],
+        ['rotation', 4],
+        ['scale', 1]
+    ])
 };
 // Values the viewer animates or sets on each scene-wide setting, one number per key
 const SETTING_VALUES: Record<string, Map<string, number>> = {
@@ -500,7 +507,7 @@ const ACTIONS = [
     'openScene',
     'custom'
 ];
-const SUPPORTED_TARGET_KINDS = ['camera', 'splat', 'sound', 'effect', 'setting'];
+const SUPPORTED_TARGET_KINDS = ['camera', 'splat', 'sound', 'effect', 'node', 'setting'];
 const TRIGGER_EVENTS = ['enter', 'exit', 'click'];
 const ANNOTATION_EVENTS = ['select', 'deselect'];
 const ANIMATION_EVENTS = ['end', 'interrupt'];
