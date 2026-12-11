@@ -1,8 +1,10 @@
+import type { ViewerFlags } from '../options';
 import type { ViewerHandle } from '../types';
 
 const initCameraControls = (
     viewer: Pick<ViewerHandle, 'state' | 'events' | 'frameScene' | 'resetCamera' | 'toggleWalk'>,
-    root: HTMLElement
+    root: HTMLElement,
+    lock: ViewerFlags['lockCameraMode']
 ) => {
     const { state, events } = viewer;
     const orbit = root.querySelector<HTMLButtonElement>('.sse-orbitCamera');
@@ -15,7 +17,10 @@ const initCameraControls = (
         orbit.classList.toggle('sse-active', state.cameraMode === 'orbit');
         fly.classList.toggle('sse-active', state.cameraMode === 'fly');
         walk.classList.toggle('sse-active', state.cameraMode === 'walk');
-        walk.classList.toggle('sse-hidden', !state.walkAllowed);
+        orbit.classList.toggle('sse-hidden', !!lock);
+        fly.classList.toggle('sse-hidden', !!lock);
+        walk.classList.toggle('sse-hidden', !!lock || !state.walkAllowed);
+        frame.classList.toggle('sse-hidden', !!lock && lock !== 'orbit');
         fly.classList.toggle('sse-middle', state.walkAllowed);
         fly.classList.toggle('sse-right', !state.walkAllowed);
         for (const button of [orbit, fly, walk, reset, frame]) {

@@ -117,7 +117,8 @@ class CameraManager {
      * sequence, whose frames the timeline plays instead; the timeline state is then the viewer's.
      */
     constructor(global: Global, bbox: BoundingBox, collision: Collision | null = null, cameraAnimation = true) {
-        const { events, settings, state } = global;
+        const { config, events, settings, state } = global;
+        const lock = config.lockCameraMode;
 
         let walkAllowed = isWalkAllowed(bbox, collision);
 
@@ -148,7 +149,7 @@ class CameraManager {
         // object experience starts outside the bounding box
         const isObjectExperience = !bbox.containsPoint(resetCamera.position);
         this.isObjectExperience = isObjectExperience;
-        const animTrack = cameraAnimation ? getAnimTrack(resetCamera, isObjectExperience) : null;
+        const animTrack = cameraAnimation && !lock ? getAnimTrack(resetCamera, isObjectExperience) : null;
 
         const controllers = {
             orbit: new OrbitController(),
@@ -183,12 +184,13 @@ class CameraManager {
         }
 
         // initialize camera mode and initial camera position
-        state.cameraMode = controllers.anim ? 'anim' : isObjectExperience ? 'orbit' : walkAllowed ? 'walk' : 'fly';
+        const defaultMode = (): CameraMode => (isObjectExperience ? 'orbit' : walkAllowed ? 'walk' : 'fly');
+        state.cameraMode =
+            lock === 'walk' && !walkAllowed ? 'orbit' : (lock ?? (controllers.anim ? 'anim' : defaultMode()));
         this.camera.copy(resetCamera);
 
         const target = new Camera(this.camera); // the active controller updates this
         const from = new Camera(this.camera); // stores the previous camera state during transition
-        const defaultMode = (): CameraMode => (isObjectExperience ? 'orbit' : walkAllowed ? 'walk' : 'fly');
 
         // null until the first mode change, so the fallback tracks `walkAllowed` if collision
         // attaches before the user has moved
@@ -229,6 +231,7 @@ class CameraManager {
             controllers.fly.collision = value;
             controllers.walk.collision = value;
             walkAllowed = isWalkAllowed(bbox, value);
+            if (lock === 'walk') state.cameraMode = walkAllowed ? 'walk' : 'orbit';
         };
 
         this.snap = () => {
@@ -290,6 +293,7 @@ class CameraManager {
         events.on('inputEvent', (eventName) => {
             switch (eventName) {
                 case 'frame':
+                    if (lock && lock !== 'orbit') break;
                     events.fire('orbitTarget:clear');
                     state.cameraMode = 'orbit';
                     controllers.orbit.goto(frameCamera);
@@ -328,7 +332,7 @@ class CameraManager {
                 case 'requestFirstPerson':
                     // movement input from a non-first-person mode: walk where the scene allows
                     // it, fly otherwise, the same preference as the animation fallback
-                    state.cameraMode = walkAllowed ? 'walk' : 'fly';
+                    state.cameraMode = lock ?? (walkAllowed ? 'walk' : 'fly');
                     break;
                 case 'toggleWalk':
                     if (walkAllowed) {
@@ -412,6 +416,7 @@ class CameraManager {
 
         // handle user picking in the scene
         events.on('pick', (position: Vec3) => {
+            if (lock && lock !== 'orbit') return;
             // switch to orbit camera on pick
             state.cameraMode = 'orbit';
 
@@ -425,6 +430,7 @@ class CameraManager {
         });
 
         this.selectAnnotation = (annotation: Annotation) => {
+            if (lock && lock !== 'orbit') return;
             events.fire('orbitTarget:clear');
 
             // switch to orbit camera on pick

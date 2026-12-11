@@ -645,7 +645,6 @@ class Viewer {
             // collision data and a scene large enough to walk around in.
             attachCollision = (collision: Collision) => {
                 this.inputController.collision = collision;
-                this.cameraManager.setCollision(collision);
                 this.xr.setCollision(collision);
                 if (this.navCursor) {
                     this.navCursor.collision = collision;
@@ -653,6 +652,7 @@ class Viewer {
 
                 state.hasCollision = true;
                 state.walkAllowed = isWalkAllowed(sceneBound, collision);
+                this.cameraManager.setCollision(collision);
 
                 // Create collision debug overlay (voxel uses a compute shader, mesh
                 // uses standard line rendering). The voxel path requires WebGPU.

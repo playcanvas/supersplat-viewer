@@ -45,6 +45,8 @@ type ViewerAssets = {
 
 /** Per-instance switches. Every one is optional and off unless stated. */
 type ViewerFlags = {
+    /** Lock non-XR navigation to one mode. Walk falls back to orbit until collision is available. */
+    lockCameraMode?: 'orbit' | 'fly' | 'walk';
     /**
      * Requested renderer; the engine falls back to WebGL when WebGPU is unavailable. Default
      * `webgpu`.
