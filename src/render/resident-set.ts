@@ -19,6 +19,7 @@ import type {
     CameraComponent,
     EventHandle,
     GraphicsDevice,
+    GraphNode,
     Layer,
     Mat4,
     StorageBuffer,
@@ -73,7 +74,7 @@ type EngineOctreeNode = {
 
 type EngineSplatInfo = {
     resource: EngineResource;
-    node: { getWorldTransform(): Mat4 };
+    node: GraphNode;
     lodIndex: number;
     activeSplats: number;
     aabb: BoundingBox;
@@ -137,6 +138,8 @@ type ResidentNode = {
 
 type ResidentFile = {
     fileIndex: number;
+    /** The entity the file belongs to (its splat's). */
+    node: GraphNode;
     lodIndex: number;
     nodes: ResidentNode[];
     modelMatrix: Mat4;
@@ -323,6 +326,7 @@ const buildResidentSet = (state: EngineWorldState): ResidentSet => {
         const maxScale = Math.max(Math.abs(scale.x), Math.abs(scale.y), Math.abs(scale.z));
         const file: ResidentFile = {
             fileIndex,
+            node: info.node,
             lodIndex: info.lodIndex,
             nodes: [],
             modelMatrix,

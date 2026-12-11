@@ -303,6 +303,8 @@ type StochasticRendererOptions = {
     // how the renderer asks for the next frame when it wants one (accumulating, a raised cull
     // while moving); by default it sets renderNextFrame
     requestFrame?: () => void;
+    // each file's alpha scale, by the entity it belongs to (a splat's opacity); 1 by default
+    opacity?: (node: GraphNode) => number;
 };
 
 // the engine internals this file drives directly
@@ -1004,6 +1006,12 @@ class StochasticSplatRenderer {
 
     private requestFrame: () => void;
 
+    private opacityOf: (node: GraphNode) => number;
+
+    // an opacity changed since the last frame: the frame counts as a changed scene, whose history
+    // is kept with its weight capped, so a fade shows within taaMoveMax frames
+    private opacityChanged = false;
+
     private onFrameEnd = () => {
         this.source.frameEnd();
         if (this.rateMapState === 'wanted') this.measureRateMaps();
@@ -1146,6 +1154,7 @@ class StochasticSplatRenderer {
             (() => {
                 this.app.renderNextFrame = true;
             });
+        this.opacityOf = options.opacity ?? (() => 1);
         this.modeName = options.mode ?? 'pixel';
         this.modeVariant = MODE_VARIANTS[this.modeName];
         this.variantText = options.variant ?? '';
@@ -1471,6 +1480,11 @@ class StochasticSplatRenderer {
         this.applyVariant();
     }
 
+    /** A splat's opacity changed: the next frame shows it within taaMoveMax frames. */
+    markOpacityChanged() {
+        this.opacityChanged = true;
+    }
+
     /**
      * Drop the temporal history; the next frame starts accumulating from its own sample. The
      * coverage seeds restart too, so a variant accumulates the same samples every time (the
@@ -1725,9 +1739,11 @@ class StochasticSplatRenderer {
             }
         }
 
+        const sceneChanged = changed || this.opacityChanged;
+        this.opacityChanged = false;
         for (let i = 0; i < count; i++) {
             const role = shared ? (i === 0 ? 'lead' : 'follow') : 'own';
-            this.frameView(this.views[i], i, set, changed, viewOf(i), projectionOf(i), !!eyes, role, {
+            this.frameView(this.views[i], i, set, sceneChanged, viewOf(i), projectionOf(i), !!eyes, role, {
                 ...targets[i],
                 isOrtho,
                 isQuery,
@@ -2029,6 +2045,10 @@ class StochasticSplatRenderer {
                 projector.setParameter(
                     'fileAntiAlias',
                     group.fileIndex >= 0 && set.files[group.fileIndex].resource.antiAlias ? 1 : 0
+                );
+                projector.setParameter(
+                    'fileOpacity',
+                    group.fileIndex >= 0 ? this.opacityOf(set.files[group.fileIndex].node) : 1
                 );
                 Compute.calcDispatchSize(group.chunkCount, tmpVec2);
                 projector.setupDispatch(tmpVec2.x, tmpVec2.y, 1);
@@ -2562,7 +2582,8 @@ class StochasticSplatRenderer {
                     new UniformFormat('stereoBase', UNIFORMTYPE_UINT),
                     new UniformFormat('warpBaseEye1', UNIFORMTYPE_UINT),
                     new UniformFormat('antiAliasFilterSize', UNIFORMTYPE_FLOAT),
-                    new UniformFormat('fileAntiAlias', UNIFORMTYPE_UINT)
+                    new UniformFormat('fileAntiAlias', UNIFORMTYPE_UINT),
+                    new UniformFormat('fileOpacity', UNIFORMTYPE_FLOAT)
                 ])
             },
             computeBindGroupFormat: this.projectorBindGroupFormat

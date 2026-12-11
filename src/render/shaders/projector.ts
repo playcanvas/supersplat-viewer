@@ -475,7 +475,9 @@ struct ProjectorUniforms {
     // trained with (GSplatParams#antiAliasFilterSize), and the dispatched file's training mode
     // for the sources that dispatch per file (1: anti-aliased)
     antiAliasFilterSize: f32,
-    fileAntiAlias: u32
+    fileAntiAlias: u32,
+    // the dispatched file's splat opacity, which scales its alpha (1 for a single dispatch)
+    fileOpacity: f32
 }
 
 // chunk table entry: slotBase, count, node, lod | file << 16
@@ -567,8 +569,9 @@ fn project(slot: u32, file: u32${stereo ? ', local: u32' : ''}) -> Projected {
 
     setSplat(slot);
     let center = srcCenter();
-    // the file's alpha; the compensation for anti-aliasing (aa) only lowers it, after the culls
-    let opacityRaw = srcOpacity();
+    // the file's alpha at its splat's opacity; the compensation for anti-aliasing (aa) only lowers
+    // it, after the culls
+    let opacityRaw = srcOpacity() * uniforms.fileOpacity;
     if (opacityRaw < uniforms.alphaClip) {
         return result;
     }

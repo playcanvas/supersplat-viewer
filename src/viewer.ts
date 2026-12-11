@@ -71,6 +71,7 @@ import type {
     TrackTarget,
     Volume
 } from './settings';
+import { SplatOpacity } from './splat-opacity';
 import type { CaptureOptions, Config, EventSource, Global, XrMode } from './types';
 import { VoxelDebugOverlay } from './voxel-debug-overlay';
 import { initXr } from './xr';
@@ -498,6 +499,9 @@ class Viewer {
     /** Draws the fade of the camera the view is through. */
     private fade: CameraFade;
 
+    /** Draws each splat at its opacity. */
+    private opacity: SplatOpacity;
+
     /** Resolves once the first image skybox has loaded or failed; the reveal waits for it. */
     private skyboxReady: Promise<void> = initialSkyboxReady;
 
@@ -638,6 +642,12 @@ class Viewer {
         this.onDestroy(() => this.graph.destroy());
         this.fade = new CameraFade(app, camera.camera);
         this.onDestroy(() => this.fade.destroy());
+        this.opacity = new SplatOpacity(app, () =>
+            this.splats.flatMap((slot, index): [number, GSplatComponent][] =>
+                slot.loaded?.entity.gsplat ? [[index, slot.loaded.entity.gsplat]] : []
+            )
+        );
+        this.opacity.onChange = () => this.splatRenderer?.markOpacityChanged();
         this.player = new AnimationPlayer(
             (target, name, value) => this.writeValue(target, name, value),
             (target, name) => this.readValue(target, name)
@@ -1288,7 +1298,8 @@ class Viewer {
                     source: config.splatSource,
                     mode: quality.stochasticMode,
                     variant: config.variant,
-                    requestFrame: () => this.frameGate.request()
+                    requestFrame: () => this.frameGate.request(),
+                    opacity: (node) => this.opacity.of(node)
                 });
             }
         }
@@ -1452,12 +1463,9 @@ class Viewer {
         this.animatedFogDistance = null;
         this.applySkyValues(this.settings.background.skybox);
         this.applyFog();
-        const elements = this.settings.elements?.splat ?? [];
         this.splats.forEach((slot, index) => {
-            const loaded = slot.loaded;
-            if (!loaded) return;
-            loaded.entity.enabled = (elements[index]?.opacity ?? 1) > 0;
-            loaded.sequence?.setTime(0);
+            this.showOpacity(index);
+            slot.loaded?.sequence?.setTime(0);
         });
     }
 
@@ -2031,8 +2039,7 @@ class Viewer {
                 loaded?.sequence?.setTime(value[0]);
             } else if (name === 'opacity') {
                 this.animatedOpacity.set(target.splat, value[0]);
-                // until per-splat opacity lands (phase 7), an opacity above 0 shows the splat, 0 hides it
-                if (loaded) loaded.entity.enabled = value[0] > 0;
+                this.showOpacity(target.splat);
             }
         } else if ('node' in target) {
             this.graph.setAnimated(target.node, name, value);
@@ -2163,7 +2170,7 @@ class Viewer {
         this.global.app.renderNextFrame = true;
     }
 
-    // Each loaded splat entity under its node, at the opacity the document gives it
+    // Each loaded splat entity under its node, at its opacity
     private placeSplats() {
         const elements = this.settings.elements?.splat ?? [];
         this.splats.forEach((slot, index) => {
@@ -2176,9 +2183,18 @@ class Viewer {
                 entity.parent?.removeChild(entity);
                 node.addChild(entity);
             }
-            entity.enabled = (splat.opacity ?? 1) > 0;
+            this.showOpacity(index);
         });
         if (this.splatsLanded) this.updateBounds();
+    }
+
+    // A splat at the opacity an animation or a `set` wrote, else its element's: hidden at 0 (no
+    // cost), its gaussians' alpha scaled below 1
+    private showOpacity(index: number) {
+        const opacity = this.animatedOpacity.get(index) ?? this.settings.elements?.splat?.[index]?.opacity ?? 1;
+        const entity = this.splats[index]?.loaded?.entity ?? null;
+        if (entity) entity.enabled = opacity > 0;
+        this.opacity.set(index, opacity, entity?.gsplat ?? null);
     }
 
     /**
