@@ -98,6 +98,28 @@ class SceneGraph {
         this.app.renderNextFrame = true;
     }
 
+    /**
+     * A value of a node's transform as it is now, as {@link setAnimated} takes it; null for an
+     * unknown value or node.
+     *
+     * @param index - The node.
+     * @param name - `position`, `rotation` or `scale`.
+     * @returns Its numbers.
+     */
+    animatedValue(index: number, name: string): number[] | null {
+        const entity = this.entities[index];
+        if (!entity) return null;
+        if (name === 'position') {
+            const p = entity.getLocalPosition();
+            return [p.x, p.y, p.z];
+        }
+        if (name === 'rotation') {
+            const q = entity.getLocalRotation();
+            return [q.x, q.y, q.z, q.w];
+        }
+        return name === 'scale' ? [entity.getLocalScale().x] : null;
+    }
+
     /** Puts every node back at its own transform, after animations moved them. */
     restore() {
         this.nodes.forEach((node, i) => this.place(i, node));

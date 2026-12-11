@@ -47,6 +47,7 @@ import { DebugPanel } from './debug';
 import { FrameGate } from './frame-gate';
 import { initFullscreen } from './fullscreen';
 import type { GsafPlayer } from './gsaf/gsaf-player';
+import { TAP_EPSILON } from './input/shared';
 import { InputController } from './input-controller';
 import { MeshDebugOverlay } from './mesh-debug-overlay';
 import { NavCursor } from './nav-cursor';
@@ -56,7 +57,9 @@ import { FrameDepthPicker } from './picker-frame-depth';
 import { StochasticSplatRenderer } from './render/stochastic-splat-renderer';
 import type { AssetResolver } from './scene/assets';
 import { SceneGraph } from './scene/scene-graph';
+import { volumeContains } from './scene/volume-shape';
 import type {
+    Action,
     CameraPose,
     DynamicSkybox,
     ExperienceSettings,
@@ -65,9 +68,10 @@ import type {
     PostEffects,
     SceneBounds,
     Skybox,
-    TrackTarget
+    TrackTarget,
+    Volume
 } from './settings';
-import type { CaptureOptions, Config, Global, XrMode } from './types';
+import type { CaptureOptions, Config, EventSource, Global, XrMode } from './types';
 import { VoxelDebugOverlay } from './voxel-debug-overlay';
 import { initXr } from './xr';
 
@@ -215,6 +219,35 @@ const cloudTypes: Record<NonNullable<DynamicSkybox['clouds']>, string> = {
 
 // Skybox values an animation or a `set` writes, held over the authored ones
 type SkyValues = Partial<Record<'timeOfDay' | 'cloudCoverage' | 'rotation' | 'brightness' | 'contrast', number>>;
+
+// The skybox values a document leaves out, as applySkyValues shows them
+const SKY_DEFAULTS: Required<SkyValues> = {
+    timeOfDay: 12,
+    cloudCoverage: 0.45,
+    rotation: 0,
+    brightness: 1,
+    contrast: 1
+};
+
+// The actions the viewer knows; others are ignored, so new ones are additive
+const KNOWN_ACTIONS = new Set([
+    'playAnimation',
+    'stopAnimation',
+    'playSound',
+    'stopSound',
+    'set',
+    'setCamera',
+    'selectAnnotation',
+    'openScene',
+    'custom'
+]);
+
+// How deep events' actions may set off further events, against a loop of them (two annotations
+// selecting each other)
+const MAX_EVENT_DEPTH = 8;
+
+const inverse = new Mat4();
+const local = new Vec3();
 
 // a document camera in world space: its node's transform carries its pose
 type ResolvedCamera = HomeCamera;
@@ -453,6 +486,15 @@ class Viewer {
     /** Each camera's fade an animation writes (0 clear, 1 black); a camera with none is clear. */
     private animatedFade = new Map<number, number>();
 
+    /** Each splat's opacity an animation or a `set` writes, over its element's. */
+    private animatedOpacity = new Map<number, number>();
+
+    /** The volumes the viewer camera is inside, for their `enter` and `exit` events. */
+    private volumesInside = new Set<number>();
+
+    /** How deep events' actions are running within each other. */
+    private eventDepth = 0;
+
     /** Draws the fade of the camera the view is through. */
     private fade: CameraFade;
 
@@ -596,11 +638,59 @@ class Viewer {
         this.onDestroy(() => this.graph.destroy());
         this.fade = new CameraFade(app, camera.camera);
         this.onDestroy(() => this.fade.destroy());
-        this.player = new AnimationPlayer((target, name, value) => this.writeValue(target, name, value));
+        this.player = new AnimationPlayer(
+            (target, name, value) => this.writeValue(target, name, value),
+            (target, name) => this.readValue(target, name)
+        );
         this.player.onEnd = (index) => {
             if (index === state.timelineAnimation) state.animationPaused = true;
+            this.fireEvent({ animation: index }, 'end', this.settings.animations?.[index]?.on?.end);
+        };
+        this.player.onMarker = (index, marker) => {
+            const actions = this.settings.animations?.[index]?.markers?.[marker]?.actions;
+            this.fireEvent({ animation: index, marker }, 'marker', actions);
         };
         this.applySettings(global.settings, true);
+
+        // annotations' events, whoever selects them: the visitor, an action or the host
+        const annotationChanged = events.on(
+            'selectedAnnotation:changed',
+            (value: number | null, prev: number | null) => {
+                const annotations = this.settings.elements?.annotation ?? [];
+                if (prev !== null) this.fireEvent({ annotation: prev }, 'deselect', annotations[prev]?.on?.deselect);
+                if (value !== null) this.fireEvent({ annotation: value }, 'select', annotations[value]?.on?.select);
+            }
+        );
+        this.onDestroy(() => annotationChanged.off());
+
+        // a click on the canvas, not the end of a drag, for the volumes its pick point lands in
+        const canvas = app.graphicsDevice.canvas as HTMLCanvasElement;
+        let pressMovement = 0;
+        const onPointerDown = () => {
+            pressMovement = 0;
+        };
+        const onPointerMove = (event: PointerEvent) => {
+            if (event.buttons) pressMovement += Math.abs(event.movementX) + Math.abs(event.movementY);
+        };
+        const onClick = (event: MouseEvent) => {
+            const dragged = pressMovement >= TAP_EPSILON;
+            pressMovement = 0;
+            if (dragged) return;
+            // with the pointer locked, clicks aim at the centre of the view
+            const locked = document.pointerLockElement === canvas;
+            this.clickVolumes(
+                locked ? 0.5 : event.offsetX / canvas.clientWidth,
+                locked ? 0.5 : event.offsetY / canvas.clientHeight
+            );
+        };
+        canvas.addEventListener('pointerdown', onPointerDown);
+        canvas.addEventListener('pointermove', onPointerMove);
+        canvas.addEventListener('click', onClick);
+        this.onDestroy(() => {
+            canvas.removeEventListener('pointerdown', onPointerDown);
+            canvas.removeEventListener('pointermove', onPointerMove);
+            canvas.removeEventListener('click', onClick);
+        });
 
         // The stochastic renderer, when the quality module says so (the Stochastic setting, or the
         // flag). Created before the first frame so it can switch the engine's own splat renderer
@@ -727,6 +817,9 @@ class Viewer {
                 applyCamera(this.cameraManager.camera);
             }
         });
+
+        // the viewer camera entering and leaving volumes, once it is placed for the frame
+        app.on('update', () => this.updateVolumes());
 
         // Render voxel debug overlay; the frame takes the fade of the camera the view is through
         app.on('prerender', () => {
@@ -943,7 +1036,15 @@ class Viewer {
                 if (state.cameraMode !== value) return;
                 const { view } = this.player;
                 if (prev === 'anim' && value !== 'anim') {
-                    if (view !== null) this.player.pause(view);
+                    // the user took the camera from it, unless it had finished
+                    if (view !== null && !this.player.finished(view)) {
+                        this.player.pause(view);
+                        this.fireEvent(
+                            { animation: view },
+                            'interrupt',
+                            this.settings.animations?.[view]?.on?.interrupt
+                        );
+                    }
                 } else if (value === 'anim') {
                     // the timeline's animation when it drives the view, else the last one that did
                     const timeline = state.timelineAnimation;
@@ -1256,6 +1357,8 @@ class Viewer {
         const editing = mode === 'edit';
         if (editing === this.editing) return;
         this.editing = editing;
+        // playing starts with the camera in no volume, so `enter` fires for those it starts in
+        this.volumesInside.clear();
         const { app, root, state } = this.global;
         root.classList.toggle('sse-editing', editing);
         this.global.events.fire('authoringMode:changed', mode);
@@ -1342,6 +1445,7 @@ class Viewer {
         this.previewing = null;
         this.previewThrough = null;
         this.animatedFade.clear();
+        this.animatedOpacity.clear();
         this.global.app.renderNextFrame = true;
         this.graph.restore();
         this.animatedSky = {};
@@ -1422,6 +1526,117 @@ class Viewer {
         }
         this.currentCamera = index;
         this.cameraManager.setCamera(this.resolveCamera(index));
+    }
+
+    /**
+     * Runs actions in order, as an event runs its `on` list. Each is reported on `events` as
+     * `action`, with the event's source, or null for a host's list. Actions naming an entry that
+     * doesn't exist, and unknown actions, are skipped, unreported.
+     *
+     * @param actions - The actions.
+     * @param source - What fired them, or null.
+     */
+    runActions(actions: readonly Action[], source: EventSource | null = null): void {
+        this.requireLoaded('runActions');
+        if (this.eventDepth >= MAX_EVENT_DEPTH) {
+            console.warn('Events set each other off too deeply; the rest are skipped');
+            return;
+        }
+        this.eventDepth++;
+        try {
+            for (const action of actions) this.runAction(action, source);
+        } finally {
+            this.eventDepth--;
+        }
+    }
+
+    private runAction(action: Action, source: EventSource | null) {
+        const { events, app } = this.global;
+        const { animations, elements } = this.settings;
+        const inRange = (list: readonly unknown[] | undefined, index: number) =>
+            Number.isInteger(index) && index >= 0 && index < (list?.length ?? 0);
+        const runnable =
+            action.action === 'playAnimation' || action.action === 'stopAnimation'
+                ? inRange(animations, action.animation)
+                : action.action === 'setCamera'
+                  ? inRange(elements?.camera, action.camera)
+                  : action.action === 'selectAnnotation'
+                    ? inRange(elements?.annotation, action.annotation)
+                    : KNOWN_ACTIONS.has(action.action);
+        if (!runnable) return;
+        events.fire('action', action, source);
+        switch (action.action) {
+            case 'playAnimation':
+                this.playAnimation(action.animation);
+                break;
+            case 'stopAnimation':
+                this.stopAnimation(action.animation);
+                break;
+            case 'set': {
+                const values = Object.fromEntries(
+                    Object.entries(action.values).map(([name, value]) => [
+                        name,
+                        typeof value === 'number' ? [value] : value
+                    ])
+                );
+                this.player.set(action.target, values, action.duration ?? 0);
+                app.renderNextFrame = true;
+                break;
+            }
+            case 'setCamera':
+                this.setCamera(action.camera);
+                break;
+            case 'selectAnnotation':
+                this.selectAnnotation(action.annotation);
+                break;
+            // sounds play with phase 8; `openScene` (until the host's `sceneUrl` resolver) and
+            // `custom` only notify the host
+        }
+    }
+
+    // Reports an event to the host and runs its actions; nothing fires while a tool edits
+    private fireEvent(source: EventSource, name: string, actions: readonly Action[] | undefined) {
+        if (this.editing || !this.global.state.loaded) return;
+        this.global.events.fire('event', source, name);
+        if (actions?.length) this.runActions(actions, source);
+    }
+
+    // Whether a world point is inside a volume, in its node's space
+    private inVolume(volume: Volume, point: Vec3) {
+        inverse.copy(this.graph.entity(volume.node).getWorldTransform()).invert();
+        inverse.transformPoint(point, local);
+        return volumeContains(volume, local.x, local.y, local.z);
+    }
+
+    // The viewer camera's position (the head's, in XR) against each volume: entering or leaving
+    // one fires its event
+    private updateVolumes() {
+        const volumes = this.settings.elements?.volume ?? [];
+        if (!volumes.length || this.editing || !this.global.state.loaded) return;
+        const eye = this.global.camera.getPosition();
+        volumes.forEach((volume, index) => {
+            const inside = this.inVolume(volume, eye);
+            if (inside === this.volumesInside.has(index)) return;
+            if (inside) this.volumesInside.add(index);
+            else this.volumesInside.delete(index);
+            const name = inside ? 'enter' : 'exit';
+            this.fireEvent({ volume: index }, name, volume.on?.[name]);
+        });
+    }
+
+    // A click at a point of the view (0 to 1 across and down): its pick point, the splats under
+    // it, fires `click` on each volume with click actions that it lands in. Only picks when a
+    // volume has them
+    private async clickVolumes(x: number, y: number) {
+        const volumes = this.settings.elements?.volume ?? [];
+        if (this.editing || !this.global.state.loaded || !this.picker || !volumes.some((v) => v.on?.click)) return;
+        const point = await this.picker.pick(x, y);
+        if (!point || this.destroyed) return;
+        (this.settings.elements?.volume ?? []).forEach((volume, index) => {
+            if (volume.on?.click && this.inVolume(volume, point)) {
+                this.fireEvent({ volume: index }, 'click', volume.on.click);
+            }
+        });
     }
 
     /** Plays an animation, as a `playAnimation` action does; a controllable one is selected. */
@@ -1760,6 +1975,9 @@ class Viewer {
         }
         if (first) this.currentCamera = next.start?.camera ?? 0;
 
+        // volumes added or removed: which the camera is in starts over, as entries' runtime state does
+        if ((prevElements?.volume?.length ?? 0) !== (elements?.volume?.length ?? 0)) this.volumesInside.clear();
+
         if (!prev || prev.animations !== next.animations) {
             const animations = next.animations ?? [];
             const reset = !prev || remap.animations || (prev.animations?.length ?? 0) !== animations.length;
@@ -1811,9 +2029,10 @@ class Viewer {
             const loaded = this.splats[target.splat]?.loaded;
             if (name === 'time') {
                 loaded?.sequence?.setTime(value[0]);
-            } else if (name === 'opacity' && loaded) {
+            } else if (name === 'opacity') {
+                this.animatedOpacity.set(target.splat, value[0]);
                 // until per-splat opacity lands (phase 7), an opacity above 0 shows the splat, 0 hides it
-                loaded.entity.enabled = value[0] > 0;
+                if (loaded) loaded.entity.enabled = value[0] > 0;
             }
         } else if ('node' in target) {
             this.graph.setAnimated(target.node, name, value);
@@ -1829,6 +2048,36 @@ class Viewer {
             }
         }
         // sound gain and effect strength land with their phases
+    }
+
+    // A value as the scene shows it now, for a `set` to move from; null for one the viewer
+    // doesn't apply, which a `set` then jumps to
+    private readValue(target: TrackTarget, name: string): number[] | null {
+        if ('splat' in target) {
+            if (name === 'opacity') {
+                return [
+                    this.animatedOpacity.get(target.splat) ??
+                        this.settings.elements?.splat?.[target.splat]?.opacity ??
+                        1
+                ];
+            }
+            const sequence = this.splats[target.splat]?.loaded?.sequence;
+            return name === 'time' && sequence ? [sequence.time] : null;
+        }
+        if ('node' in target) return this.graph.animatedValue(target.node, name);
+        if ('camera' in target) return name === 'fade' ? [this.animatedFade.get(target.camera) ?? 0] : null;
+        if ('setting' in target) {
+            if (target.setting === 'background.skybox' && name in SKY_DEFAULTS) {
+                const key = name as keyof SkyValues;
+                const skybox = this.settings.background.skybox as SkyValues | undefined;
+                return [this.animatedSky[key] ?? skybox?.[key] ?? SKY_DEFAULTS[key]];
+            }
+            if (target.setting === 'rendering.fog' && name === 'distance') {
+                const distance = this.animatedFogDistance ?? this.settings.rendering.fog?.distance;
+                return distance === undefined ? null : [distance];
+            }
+        }
+        return null;
     }
 
     // A load for each splat element: an element whose asset changed loads its new one, and a

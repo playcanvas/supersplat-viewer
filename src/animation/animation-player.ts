@@ -8,6 +8,9 @@ const POSE_VALUES = ['position', 'lookAt', 'fov'];
 /** Receives the values a track writes, for the targets the viewer applies itself. */
 type ValueWriter = (target: TrackTarget, name: string, value: number[]) => void;
 
+/** Gives a value as the scene shows it now, for a `set` to move from; null for one it can't read. */
+type ValueReader = (target: TrackTarget, name: string) => number[] | null;
+
 // A track ready to evaluate, with the key each of its values is owned under
 type TrackRuntime = {
     target: TrackTarget;
@@ -27,6 +30,20 @@ type AnimationRuntime = {
     paused: boolean;
     // seconds since it started, which the clock maps into its duration
     elapsed: number;
+    // started from 0 and not yet advanced, so a marker at 0 fires on the first update
+    fresh: boolean;
+};
+
+// A `set` moving a value from where it was, while it still owns the value
+type Tween = {
+    owner: number;
+    target: TrackTarget;
+    name: string;
+    key: string;
+    from: number[];
+    to: number[];
+    elapsed: number;
+    duration: number;
 };
 
 /** A camera pose an animation writes, in the camera's node space. */
@@ -39,12 +56,33 @@ type AnimatedPose = {
 
 const targetKey = (target: TrackTarget) => JSON.stringify(target);
 
+// The elapsed times in (from, to] (or [from, to] when `inclusive`) at which a clock is at `base`
+// on a cycle of `period` seconds (Infinity for a clock that doesn't repeat)
+const passes = (base: number, period: number, from: number, to: number, inclusive: boolean, out: number[]) => {
+    let e = Number.isFinite(period) ? base + Math.ceil((from - base) / period) * period : base;
+    if (e < from || (e === from && !inclusive)) e += period;
+    for (; e <= to; e += period) out.push(e);
+};
+
+// Moves `from` toward `to` by a fraction; a quaternion takes the shorter way and stays unit length
+const blend = (from: number[], to: number[], f: number, quaternion: boolean) => {
+    const sign = quaternion && from.reduce((dot, v, i) => dot + v * to[i], 0) < 0 ? -1 : 1;
+    const out = from.map((v, i) => v + (to[i] * sign - v) * f);
+    if (quaternion) {
+        const length = Math.hypot(...out) || 1;
+        out.forEach((v, i) => (out[i] = v / length));
+    }
+    return out;
+};
+
 /**
  * Plays a document's animations, as `docs/experience-settings-v3.md` §2.5 describes. Each
  * animation's clock maps elapsed time into its duration; each track maps the clock onto its own
  * curve. Each value has one writer at a time, the last animation to start writing it: a newer one
  * silences the older on that value only, until the older restarts. An animation with camera pose
- * tracks drives the view while it plays, and only the last one started does.
+ * tracks drives the view while it plays, and only the last one started does. A `set` action is
+ * a writer too ({@link set}): the newest writer of the values it names, moving them there.
+ * Markers fire as playback passes them, never on seek.
  *
  * Holds no engine state: values go to the writer, and the view's pose is read from
  * {@link viewPose}.
@@ -53,20 +91,33 @@ class AnimationPlayer {
     /** Called with every value a playing animation owns, each update and on seek. */
     write: ValueWriter;
 
+    /** Reads a value as the scene shows it, for a `set` to move from. */
+    read: ValueReader;
+
     /** Called when an animation stops on its own: a `none` clock reaching its end. */
     onEnd: ((index: number) => void) | null = null;
 
+    /** Called when playback passes one of an animation's markers, by its index in `markers`. */
+    onMarker: ((index: number, marker: number) => void) | null = null;
+
     private runtimes: AnimationRuntime[] = [];
 
-    // value key to the animation that owns it
+    // value key to the animation that owns it, or to a `set` (negative)
     private owners = new Map<string, number>();
+
+    // the `set`s moving values
+    private tweens: Tween[] = [];
+
+    // the owner the next `set` writes under
+    private nextSet = -1;
 
     private _view: number | null = null;
 
     private pose: AnimatedPose = { camera: 0, position: [0, 0, 0], lookAt: [0, 0, -1], fov: 60 };
 
-    constructor(write: ValueWriter) {
+    constructor(write: ValueWriter, read: ValueReader = () => null) {
         this.write = write;
+        this.read = read;
     }
 
     /**
@@ -81,6 +132,7 @@ class AnimationPlayer {
         const previous = this.runtimes;
         if (reset) {
             this.owners.clear();
+            this.tweens = [];
             this._view = null;
         }
         this.runtimes = animations.map((animation, i) => {
@@ -105,7 +157,8 @@ class AnimationPlayer {
                 poseCamera,
                 playing: old?.playing ?? false,
                 paused: old?.paused ?? false,
-                elapsed: old?.elapsed ?? 0
+                elapsed: old?.elapsed ?? 0,
+                fresh: old?.fresh ?? false
             };
         });
         if (this._view !== null && this.runtimes[this._view]?.poseCamera === null) {
@@ -145,6 +198,12 @@ class AnimationPlayer {
         return !r || !r.playing || r.paused;
     }
 
+    /** Whether a `none` clock has reached its end. */
+    finished(index: number) {
+        const r = this.runtimes[index];
+        return !!r && r.animation.loopMode === 'none' && r.elapsed >= r.animation.duration;
+    }
+
     /** Whether an animation writes a camera's pose, and so drives the view while it plays. */
     drivesView(index: number) {
         const r = this.runtimes[index];
@@ -170,6 +229,7 @@ class AnimationPlayer {
         const finished = loopMode === 'none' && r.elapsed >= duration;
         if (!r.playing || finished) {
             r.elapsed = 0;
+            r.fresh = true;
             // the newest writer takes every value it writes
             r.tracks.forEach((track) => track.keys.forEach((key) => this.owners.set(key, index)));
         }
@@ -206,32 +266,89 @@ class AnimationPlayer {
         if (!r) return;
         const { duration, loopMode } = r.animation;
         r.elapsed = loopMode === 'repeat' ? loopTime(time, duration, 'repeat') : Math.max(0, Math.min(duration, time));
+        r.fresh = false;
         this.apply(index);
     }
 
     /**
-     * Advances every playing, unpaused animation.
+     * Sets values on a target, as a `set` action does: it becomes the newest writer of each, so an
+     * animation writing one stops until it restarts, and moves each from where the scene shows it
+     * over `duration` seconds (at once when 0, or when the value can't be read). A camera's pose
+     * isn't set this way; `setCamera` makes a camera current.
+     *
+     * @param target - The target, as a track's.
+     * @param values - Value name to its numbers.
+     * @param duration - Seconds to move there.
+     */
+    set(target: TrackTarget, values: Record<string, number[]>, duration = 0) {
+        const owner = this.nextSet--;
+        const key = targetKey(target);
+        Object.entries(values).forEach(([name, to]) => {
+            if ('camera' in target && POSE_VALUES.includes(name)) return;
+            const valueKey = `${key} ${name}`;
+            this.owners.set(valueKey, owner);
+            const from = duration > 0 ? this.read(target, name) : null;
+            if (from && from.length === to.length) {
+                this.tweens.push({ owner, target, name, key: valueKey, from, to, elapsed: 0, duration });
+            } else {
+                this.write(target, name, to.slice());
+            }
+        });
+    }
+
+    /**
+     * Advances every playing, unpaused animation and every `set` still moving a value. Markers
+     * passed and animations ended are reported once all have advanced.
      *
      * @param dt - Seconds since the last update.
      * @returns Whether anything advanced, so a frame is needed.
      */
     update(dt: number) {
         let advanced = false;
+        const reports: (() => void)[] = [];
         this.runtimes.forEach((r, i) => {
             if (!r.playing || r.paused) return;
-            const { duration, loopMode } = r.animation;
+            const { duration, loopMode, markers } = r.animation;
+            const from = r.elapsed;
             r.elapsed += dt;
             advanced = true;
             this.apply(i);
+            if (markers?.length && duration > 0) {
+                const to = loopMode === 'none' ? Math.min(r.elapsed, duration) : r.elapsed;
+                const period = loopMode === 'repeat' ? duration : loopMode === 'pingpong' ? duration * 2 : Infinity;
+                const passed: [number, number][] = [];
+                markers.forEach((marker, j) => {
+                    const t = Math.max(0, Math.min(duration, marker.time));
+                    // a pingpong clock is at t going out and coming back, once at either end
+                    const bases = loopMode === 'pingpong' && t > 0 && t < duration ? [t, 2 * duration - t] : [t];
+                    const times: number[] = [];
+                    bases.forEach((base) => passes(base, period, from, to, r.fresh, times));
+                    times.forEach((e) => passed.push([e, j]));
+                });
+                passed.sort((a, b) => a[0] - b[0]);
+                passed.forEach(([, j]) => reports.push(() => this.onMarker?.(i, j)));
+            }
+            r.fresh = false;
             if (loopMode === 'none' && r.elapsed >= duration) {
                 r.elapsed = duration;
                 r.paused = true;
-                this.onEnd?.(i);
+                reports.push(() => this.onEnd?.(i));
             } else if (loopMode !== 'none') {
                 // keep the number small; the clock is periodic
                 r.elapsed %= loopMode === 'repeat' ? duration : duration * 2;
             }
         });
+        // a set moves its values while it still owns them
+        this.tweens = this.tweens.filter((tween) => {
+            if (this.owners.get(tween.key) !== tween.owner) return false;
+            tween.elapsed += dt;
+            const f = Math.min(1, tween.elapsed / tween.duration);
+            const quaternion = 'node' in tween.target && tween.name === 'rotation';
+            this.write(tween.target, tween.name, blend(tween.from, tween.to, f, quaternion));
+            advanced = true;
+            return f < 1;
+        });
+        reports.forEach((report) => report());
         return advanced;
     }
 
@@ -291,5 +408,5 @@ class AnimationPlayer {
     }
 }
 
-export type { AnimatedPose, ValueWriter };
+export type { AnimatedPose, ValueReader, ValueWriter };
 export { AnimationPlayer };

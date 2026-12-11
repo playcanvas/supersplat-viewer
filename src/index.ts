@@ -634,6 +634,7 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
             viewer.playAnimation(byName('playAnimation', viewer.settings.animations ?? [], animation)),
         stopAnimation: (animation) =>
             viewer.stopAnimation(byName('stopAnimation', viewer.settings.animations ?? [], animation)),
+        runActions: (actions) => viewer.runActions(actions),
         captureFrame: (captureOptions) => viewer.captureFrame(captureOptions),
         seek: (time) => viewer.seek(time),
         frameScene: () => viewer.frameScene(),
@@ -697,5 +698,13 @@ console.log(`SuperSplat Viewer v${appVersion} | Engine v${engineVersion} (${engi
 
 export type { CaptureResult } from './capture';
 export type { CreateViewerOptions, ViewerAssets, ViewerFlags } from './options';
-export type { ApplySettingsOptions, CaptureOptions, QualityLevel, ViewerHandle, ViewerState, XrMode } from './types';
+export type {
+    ApplySettingsOptions,
+    CaptureOptions,
+    EventSource,
+    QualityLevel,
+    ViewerHandle,
+    ViewerState,
+    XrMode
+} from './types';
 export { createViewer };

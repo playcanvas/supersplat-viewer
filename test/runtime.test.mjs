@@ -1,0 +1,278 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+// Tests run against the built artifact. Run `npm run build` first (`npm test` does both).
+import { AnimationPlayer, volumeContains } from '../build/runtime-modules.js';
+
+describe('volumeContains', () => {
+    const inside = (volume, points) => points.map(([x, y, z]) => volumeContains(volume, x, y, z));
+
+    it('a box: within its half extents on every axis, the surface included', () => {
+        const box = { node: 0, shape: 'box', halfExtents: [1, 2, 3] };
+        assert.deepEqual(
+            inside(box, [
+                [0, 0, 0],
+                [1, 2, 3],
+                [-0.9, 1.9, -2.9],
+                [1.01, 0, 0],
+                [0, -2.01, 0],
+                [0, 0, 3.01]
+            ]),
+            [true, true, true, false, false, false]
+        );
+    });
+
+    it('a sphere: within its radius', () => {
+        const sphere = { node: 0, shape: 'sphere', radius: 2 };
+        assert.deepEqual(
+            inside(sphere, [
+                [0, 0, 0],
+                [2, 0, 0],
+                [1.15, 1.15, 1.15],
+                [1.2, 1.2, 1.2]
+            ]),
+            [true, true, true, false]
+        );
+    });
+
+    it('a cylinder: along +Y, its height the whole height', () => {
+        const cylinder = { node: 0, shape: 'cylinder', radius: 1, height: 4 };
+        assert.deepEqual(
+            inside(cylinder, [
+                [0, 2, 0],
+                [0.7, -1.9, 0.7],
+                [0, 2.01, 0],
+                [0.8, 0, 0.8]
+            ]),
+            [true, true, false, false]
+        );
+    });
+
+    it('a capsule: its caps within its height, rounded', () => {
+        const capsule = { node: 0, shape: 'capsule', radius: 1, height: 4 };
+        assert.deepEqual(
+            inside(capsule, [
+                [0, 2, 0], // the tip of the top cap
+                [0, -2, 0],
+                [1, 1, 0], // the side, where the cap meets it
+                [0.9, 1.9, 0], // the bounding cylinder's corner, outside the cap
+                [0, 2.01, 0]
+            ]),
+            [true, true, true, false, false]
+        );
+    });
+
+    it('a capsule shorter than its two caps is a sphere', () => {
+        const capsule = { node: 0, shape: 'capsule', radius: 1, height: 0.5 };
+        assert.deepEqual(
+            inside(capsule, [
+                [0, 1, 0],
+                [0, -1, 0],
+                [0.75, 0.6, 0],
+                [0, 1.01, 0]
+            ]),
+            [true, true, true, false]
+        );
+    });
+
+    it('a cone: its base at -height / 2, its apex at +height / 2', () => {
+        const cone = { node: 0, shape: 'cone', radius: 1, height: 2 };
+        assert.deepEqual(
+            inside(cone, [
+                [0.99, -1, 0], // the base's rim
+                [0, 1, 0], // the apex
+                [0.4, 0, 0], // halfway up, the radius is a half
+                [0.6, 0, 0],
+                [0.2, 0.9, 0],
+                [0, -1.01, 0]
+            ]),
+            [true, true, true, false, false, false]
+        );
+    });
+
+    it('an unknown shape contains nothing', () => {
+        assert.equal(volumeContains({ node: 0, shape: 'torus' }, 0, 0, 0), false);
+    });
+});
+
+describe('AnimationPlayer', () => {
+    const track = (target, values, duration = 2) => ({
+        target,
+        duration,
+        loopMode: 'none',
+        interpolation: 'linear',
+        keyframes: { times: [0, duration], values }
+    });
+    const animation = (fields) => ({ controllable: false, duration: 2, loopMode: 'none', tracks: [], ...fields });
+    // a player recording what it writes, reading back the last value written
+    const recorder = (read = () => null) => {
+        const written = [];
+        const player = new AnimationPlayer((target, name, value) => written.push({ target, name, value }), read);
+        const last = (name) => written.findLast((w) => w.name === name)?.value;
+        return { player, written, last };
+    };
+    const steps = (player, dt, n) => {
+        for (let i = 0; i < n; i++) player.update(dt);
+    };
+
+    describe('markers', () => {
+        const markers = [{ time: 0 }, { time: 1 }, { time: 2 }].map((m) => ({ ...m, actions: [] }));
+
+        it('fire as playback passes them, a marker at 0 on starting, then the end', () => {
+            const { player } = recorder();
+            const fired = [];
+            player.onMarker = (index, marker) => fired.push(`marker ${index}.${marker}`);
+            player.onEnd = (index) => fired.push(`end ${index}`);
+            player.setAnimations([animation({ markers })], true);
+            player.play(0);
+            player.update(0.5);
+            assert.deepEqual(fired, ['marker 0.0']);
+            steps(player, 0.5, 4);
+            assert.deepEqual(fired, ['marker 0.0', 'marker 0.1', 'marker 0.2', 'end 0']);
+        });
+
+        it('never on seek, nor once a seek has jumped past them', () => {
+            const { player } = recorder();
+            const fired = [];
+            player.onMarker = (index, marker) => fired.push(marker);
+            player.setAnimations([animation({ markers })], true);
+            player.play(0);
+            player.seek(0, 1.5);
+            player.update(0.25);
+            assert.deepEqual(fired, []);
+            player.update(0.5);
+            assert.deepEqual(fired, [2]);
+        });
+
+        it('fire on each loop of a repeating clock', () => {
+            const { player } = recorder();
+            const fired = [];
+            player.onMarker = (index, marker) => fired.push(marker);
+            player.setAnimations(
+                [animation({ duration: 1, loopMode: 'repeat', markers: [{ time: 0.5, actions: [] }] })],
+                true
+            );
+            player.play(0);
+            steps(player, 0.3, 7);
+            assert.equal(fired.length, 2);
+        });
+
+        it('fire going out and coming back on a pingpong clock, once at its far end', () => {
+            const { player } = recorder();
+            const fired = [];
+            player.onMarker = (index, marker) => fired.push(marker);
+            player.setAnimations(
+                [
+                    animation({
+                        duration: 1,
+                        loopMode: 'pingpong',
+                        markers: [
+                            { time: 0.25, actions: [] },
+                            { time: 1, actions: [] }
+                        ]
+                    })
+                ],
+                true
+            );
+            player.play(0);
+            steps(player, 0.1, 19);
+            assert.deepEqual(fired, [0, 1, 0]);
+        });
+
+        it('a paused animation passes none', () => {
+            const { player } = recorder();
+            const fired = [];
+            player.onMarker = (index, marker) => fired.push(marker);
+            player.setAnimations([animation({ markers })], true);
+            player.play(0);
+            player.update(0.1);
+            player.pause(0);
+            steps(player, 0.5, 4);
+            assert.deepEqual(fired, [0]);
+        });
+    });
+
+    describe('set', () => {
+        const opacityTrack = track({ splat: 0 }, { opacity: [1, 0] });
+
+        it('writes at once without a duration', () => {
+            const { player, last } = recorder();
+            player.set({ splat: 0 }, { opacity: [0.25] });
+            assert.deepEqual(last('opacity'), [0.25]);
+        });
+
+        it('moves from the value the scene shows over its duration', () => {
+            const { player, last } = recorder(() => [1]);
+            player.set({ splat: 0 }, { opacity: [0] }, 1);
+            player.update(0.25);
+            assert.deepEqual(last('opacity'), [0.75]);
+            steps(player, 0.25, 3);
+            assert.deepEqual(last('opacity'), [0]);
+            // done: it writes no more
+            const advanced = player.update(0.25);
+            assert.equal(advanced, false);
+        });
+
+        it('jumps to a value the scene can’t read', () => {
+            const { player, last } = recorder(() => null);
+            player.set({ splat: 0 }, { opacity: [0.5] }, 1);
+            assert.deepEqual(last('opacity'), [0.5]);
+        });
+
+        it('turns a quaternion the shorter way, keeping it unit length', () => {
+            const { player, last } = recorder(() => [0, 0, 0, 1]);
+            const half = Math.SQRT1_2;
+            // the same rotation as [0, half, 0, half], given the long way round
+            player.set({ node: 0 }, { rotation: [0, -half, 0, -half] }, 1);
+            player.update(0.5);
+            const q = last('rotation');
+            assert.ok(Math.abs(Math.hypot(...q) - 1) < 1e-9);
+            assert.ok(q[1] > 0 && q[3] > 0, JSON.stringify(q));
+        });
+
+        it('is the newest writer: an animation writing the value stops until it restarts', () => {
+            const { player, written, last } = recorder(() => [1]);
+            player.setAnimations([animation({ tracks: [opacityTrack] })], true);
+            player.play(0);
+            player.update(0.5);
+            player.set({ splat: 0 }, { opacity: [1] });
+            const count = written.length;
+            player.update(0.5);
+            assert.equal(written.length, count, 'the animation no longer writes it');
+            player.stop(0);
+            player.play(0);
+            assert.deepEqual(last('opacity'), [1], 'restarting takes it back, from its start');
+            player.update(1);
+            assert.deepEqual(last('opacity'), [0.5]);
+        });
+
+        it('a moving value stops when an animation takes it back', () => {
+            const { player, last } = recorder(() => [1]);
+            player.setAnimations([animation({ tracks: [opacityTrack] })], true);
+            player.set({ splat: 0 }, { opacity: [0] }, 2);
+            player.update(0.5);
+            assert.deepEqual(last('opacity'), [0.75]);
+            player.play(0);
+            player.update(1);
+            assert.deepEqual(last('opacity'), [0.5], 'the animation’s, not the set’s');
+        });
+
+        it('leaves a camera’s pose alone', () => {
+            const { player, written } = recorder();
+            player.set({ camera: 0 }, { position: [1, 2, 3], fade: [1] });
+            assert.deepEqual(
+                written.map((w) => w.name),
+                ['fade']
+            );
+        });
+
+        it('a reset forgets every set', () => {
+            const { player, written } = recorder(() => [1]);
+            player.set({ splat: 0 }, { opacity: [0] }, 1);
+            player.setAnimations([], true);
+            const count = written.length;
+            player.update(0.5);
+            assert.equal(written.length, count);
+        });
+    });
+});

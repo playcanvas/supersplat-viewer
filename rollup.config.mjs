@@ -285,6 +285,16 @@ const buildSettings = {
     plugins: [typescriptPlugin({ noEmit: true })]
 };
 
+// The runtime's pure modules for the unit tests, outside dist so they never ship
+const buildRuntimeModules = {
+    input: 'src/runtime-modules.ts',
+    output: {
+        file: 'build/runtime-modules.js',
+        format: 'esm'
+    },
+    plugins: [typescriptPlugin({ noEmit: true })]
+};
+
 // Declarations are bundled from the source, so the published types cannot drift from the
 // implementation. Each entry produces one flat .d.ts with no internal modules exposed.
 const buildDistTypes = {
@@ -336,6 +346,7 @@ export default [
     buildGsafDecoder,
     buildSettings,
     buildAuthoring,
+    buildRuntimeModules,
     buildDistTypes,
     buildViewerTypes,
     buildGsafDecoderTypes,

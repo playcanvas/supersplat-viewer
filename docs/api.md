@@ -98,7 +98,7 @@ scene is visible. It returns:
 | Member | Purpose |
 | --- | --- |
 | `state` | Observable state. Writable keys (`cameraMode`, `performanceMode`, `showAnnotations`, `gamingControls`, `animationPaused`, `collisionOverlayEnabled`, `controlsHidden`, `inputEnabled`) apply at once; the rest are the viewer's to report and are `readonly` in the types |
-| `events` | Fires `<key>:changed` with `(value, previous)` for every key of `state` |
+| `events` | Fires `<key>:changed` with `(value, previous)` for every key of `state`, and `event` and `action` for the scene's events ([Events and actions](#events-and-actions)) |
 | `annotations` | Annotation data in settings order, available as soon as creation resolves. Editing entries is unsupported |
 | `captureFrame(options?)` | Renders offscreen, supersampled, and resolves to `{ width, height, data }` with `data` base64. Waits for the first frame |
 | `seek(time)` | Selects the animation camera and seeks in seconds, preserving pause state; for an animated splat sequence, seeks the sequence and leaves the camera alone. Requires a loaded viewer with an animation; throws for non-finite time or after destruction. Requests rendering without waiting for a frame |
@@ -106,6 +106,7 @@ scene is visible. It returns:
 | `resetCamera()` | Restores the fly/walk entry spawn, or the authored initial view in orbit mode; requires `state.loaded` |
 | `toggleWalk()` | Enters walk mode or restores the previous mode. Does nothing if `walkAllowed` is false; requires `state.loaded` |
 | `selectAnnotation(index)` | Selects a zero-based annotation index and transitions to its orbit camera. Pass `null` to clear selection without starting another camera movement; requires `state.loaded` |
+| `runActions(actions)` | Runs a list of actions in order, as a scene event runs its list; requires `state.loaded` |
 | `setMoveInput(x, z)` | Holds normalized camera-relative movement in fly/walk, with positive x right and positive z forward. Send `(0, 0)` to stop; requires `state.loaded` |
 | `requestFullscreen()` / `exitFullscreen()` | Enter or leave fullscreen for this viewer. Return promises; available before scene readiness |
 | `startXR('ar' \| 'vr')` / `endXR()` | Start or end an immersive session. Return promises; starting requires `state.loaded` |
@@ -207,6 +208,24 @@ else viewer.events.once('loaded:changed', selectFirst);
 Selection switches to orbit and transitions to the annotation's authored camera without changing the animation pause flag. Selecting the same index again navigates again. `selectAnnotation(null)` clears selection while leaving the camera and any transition alone. Commands return immediately and throw before readiness, after destruction, or for an index that is not an integer in range. Clearing an empty annotation list is valid.
 
 With `ui: false`, the same data, selection and camera navigation are available; the host supplies presentation. `state.showAnnotations` controls built-in visibility and does not clear selection, so showing annotations again restores the selected panel. The built-in navigator retains its last title and navigation position after dismissal, greyed out while nothing is selected; clicking it selects that annotation again. Clicking elsewhere inside this viewer clears selection; clicking host controls or another viewer does not.
+
+### Events and actions
+
+A v3 scene's volumes, annotations and animations fire events that run lists of actions (`docs/experience-settings-v3.md` §2.6): the camera entering a volume plays an animation, an annotation's selection fades a splat, a marker on a tour's clock notifies the page. The viewer reports each while the experience plays:
+
+```ts
+viewer.events.on('event', (source, name) => {
+    // source is { volume }, { annotation } or { animation, marker? }; name is 'enter', 'exit',
+    // 'click', 'select', 'deselect', 'end', 'interrupt' or 'marker'
+    console.log('event', name, source);
+});
+viewer.events.on('action', (action, source) => {
+    // `custom` does nothing but this; wire its name to anything on the page
+    if (action.action === 'custom') console.log('custom action', action.name, 'from', source);
+});
+```
+
+`runActions(actions)` runs a list from the page, with `source` null: `viewer.runActions([{ action: 'playAnimation', animation: 1 }])`. Actions naming an entry that doesn't exist, and actions the viewer doesn't know, are skipped. `openScene` only notifies the page for now. Volume clicks are looked for only when a volume has click actions: the click's pick point, the splats under it, must land inside the volume.
 
 ### Fullscreen and XR
 

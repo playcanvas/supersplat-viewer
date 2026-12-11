@@ -9,7 +9,13 @@ import type { CaptureResult } from './capture';
 import type { Localize } from './localization';
 import type { ViewerAssets, ViewerFlags } from './options';
 import type { Quality } from './quality';
-import type { Annotation, ExperienceSettings, SceneBounds } from './settings';
+import type { Action, Annotation, ExperienceSettings, SceneBounds } from './settings';
+
+/**
+ * What fired an event: a volume (`enter`, `exit`, `click`), an annotation (`select`, `deselect`),
+ * or an animation (`end`, `interrupt`, and `marker` with the marker's index in its `markers`).
+ */
+type EventSource = { volume: number } | { annotation: number } | { animation: number; marker?: number };
 
 /** Options for {@link ViewerHandle.applySettings}. */
 type ApplySettingsOptions = {
@@ -192,7 +198,13 @@ type ViewerHandle = {
     readonly app: AppBase;
     /** Observable state. Writes to its writable keys take effect at once. */
     readonly state: ViewerState;
-    /** Fires `<key>:changed` with `(value, previous)` for every key of {@link ViewerState}. */
+    /**
+     * Fires `<key>:changed` with `(value, previous)` for every key of {@link ViewerState}. While
+     * the experience plays it also fires `event` with `(source, name)` for each event a volume,
+     * annotation or animation fires ({@link EventSource}), and `action` with `(action, source)`
+     * for each action run, `source` being null for {@link runActions}. `custom` and `openScene`
+     * actions do nothing else, for the host to act on.
+     */
     readonly events: EventHandler;
     /** Annotation data in settings order, as last applied. Positions are in their node's space. */
     readonly annotations: readonly Readonly<Annotation>[];
@@ -226,6 +238,12 @@ type ViewerHandle = {
     playAnimation(animation: number | string): void;
     /** Stop an animation by index or name; its values stay where they are. Requires `state.loaded`. */
     stopAnimation(animation: number | string): void;
+    /**
+     * Run actions in order, as an event runs its list (`docs/experience-settings-v3.md` §2.6).
+     * Each is reported on `events` as `action`. Actions naming an entry that doesn't exist, and
+     * unknown actions, are skipped. Requires `state.loaded`.
+     */
+    runActions(actions: readonly Action[]): void;
     /**
      * Render the scene, with post effects, into an offscreen supersampled target and return it
      * downsampled to the requested size, as base64. Waits for the first frame, and rejects if
@@ -325,6 +343,7 @@ export {
     XrMode,
     QualityLevel,
     Config,
+    EventSource,
     State,
     Global,
     ViewerState,
