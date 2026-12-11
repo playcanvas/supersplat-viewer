@@ -218,7 +218,6 @@ export type {
     Collision,
     Volume,
     Effect,
-    Trigger,
     Annotation,
     TrackTarget,
     Track,

@@ -14,7 +14,7 @@ import {
 //
 // Everything is referenced by its index in its array, as in glTF; names are optional (`Named`).
 // Nodes give spatial layout and grouping. Elements (splat, camera, sound, collision, volume, effect,
-// trigger, annotation) are grouped by type under `elements`, as assets are, each entry naming the
+// annotation) are grouped by type under `elements`, as assets are, each entry naming the
 // node (or volume) that places it. A reference's key names its table: `sound: 1` is
 // `elements.sound[1]`, `gsplat: 0` is `assets.gsplat[0]`. Assets are the shared data elements use.
 
@@ -118,7 +118,7 @@ type Action =
     /**
      * Sets values on a target, as a track would, moving to them over `duration` seconds (default
      * 0). A single-number value is a number, a multi-number value an array:
-     * `{ action: 'set', target: { splat: 1 }, values: { weight: 1 }, duration: 0.5 }`.
+     * `{ action: 'set', target: { splat: 1 }, values: { opacity: 1 }, duration: 0.5 }`.
      */
     | { action: 'set'; target: TrackTarget; values: Record<string, number | number[]>; duration?: number }
     /** Makes a camera the current one: the viewer moves to its pose and takes its constraints. */
@@ -141,13 +141,13 @@ type Events<E extends string> = Partial<Record<E, Action[]>>;
 // --- elements ---
 
 /**
- * A gaussian splat placed at `node`: `gsplat` indexes `assets.gsplat`. `weight` (0..1, default 1)
- * expresses switching, layering and blending.
+ * A gaussian splat placed at `node`: `gsplat` indexes `assets.gsplat`. `opacity` (0..1, default 1)
+ * scales every gaussian's opacity, and expresses switching, layering, fades and blending.
  */
 type Splat = Named & {
     node: number;
     gsplat: number;
-    weight?: number;
+    opacity?: number;
 };
 
 /** A camera mode the user can choose. Animation playback is not a user mode. */
@@ -213,8 +213,23 @@ type Sound = Named & {
  */
 type Collision = Named & { node: number } & ({ mesh: number } | { voxel: number });
 
-/** A region in its node's local space, used by effects and triggers. It may rotate freely. */
-type Volume = Named & { node: number } & ({ shape: 'box'; size: Vec3 } | { shape: 'sphere'; radius: number });
+/**
+ * A region centred on its node, in the node's space, so it moves, rotates and scales (uniformly)
+ * with it. Its shape is one of the engine's: a box, a sphere, or a capsule, cylinder or cone along
+ * the node's +Y, `height` being the whole height (a capsule's caps included, so at least twice its
+ * radius; a cone's apex at `+height / 2`). Effects act on the gaussians inside it, and its `on`
+ * events run when the viewer camera enters or leaves it, or a click's pick point lands in it.
+ */
+type Volume = Named & {
+    node: number;
+    /** How far beyond the shape its effects fade to nothing, as a fraction of its size; default 0. */
+    falloff?: number;
+    on?: Events<'enter' | 'exit' | 'click'>;
+} & (
+        | { shape: 'box'; halfExtents: Vec3 }
+        | { shape: 'sphere'; radius: number }
+        | { shape: 'capsule' | 'cylinder' | 'cone'; radius: number; height: number }
+    );
 
 /**
  * A built-in effect animating the gaussians whose centres are inside `volume`. Unknown types are
@@ -228,15 +243,6 @@ type Effect = Named & {
     strength?: number;
     /** Splats (indices into `elements.splat`) it applies to. Absent: every splat it overlaps. */
     splats?: number[];
-};
-
-/**
- * Runs actions when the viewer camera enters or leaves `volume`, or when the user clicks and the
- * pick hit lands inside it.
- */
-type Trigger = Named & {
-    volume: number;
-    on: Events<'enter' | 'exit' | 'click'>;
 };
 
 /**
@@ -262,7 +268,7 @@ type Annotation = Named & {
 
 /**
  * Keyframed values on one target. Value names are relative to the target (`position`, `lookAt`,
- * `fov`, `fade` on a camera; `weight` and `time` on a splat; `gain` on a sound; `strength` on an effect;
+ * `fov`, `fade` on a camera; `opacity` and `time` on a splat; `gain` on a sound; `strength` on an effect;
  * `position`, `rotation` (a quaternion, x y z w) and `scale` (uniform) on a node, in its parent's
  * space, in place of its `transform`; `timeOfDay` on `background.skybox`); the viewer ignores
  * targets and values it doesn't know. All
@@ -425,7 +431,6 @@ type Elements = {
     collision?: Collision[];
     volume?: Volume[];
     effect?: Effect[];
-    trigger?: Trigger[];
     annotation?: Annotation[];
 };
 
@@ -464,7 +469,7 @@ const TARGET_VALUES: Record<string, Map<string, number>> = {
         ['fade', 1]
     ]),
     splat: new Map([
-        ['weight', 1],
+        ['opacity', 1],
         ['time', 1]
     ]),
     sound: new Map([['gain', 1]]),
@@ -488,13 +493,13 @@ const SETTING_VALUES: Record<string, Map<string, number>> = {
     'rendering.fog': new Map([['distance', 1]])
 };
 // Known values that run from 0 to 1
-const UNIT_VALUES = new Set(['fade', 'weight', 'gain', 'strength', 'cloudCoverage']);
+const UNIT_VALUES = new Set(['fade', 'opacity', 'gain', 'strength', 'cloudCoverage']);
 
 // What this viewer supports, for the strict check. Shape validation accepts unknown names so new
 // features are additive; publishing checks against these so an older viewer can't silently drop one
-const ELEMENT_TYPES = ['splat', 'camera', 'sound', 'collision', 'volume', 'effect', 'trigger', 'annotation'];
+const ELEMENT_TYPES = ['splat', 'camera', 'sound', 'collision', 'volume', 'effect', 'annotation'];
 const EFFECT_TYPES = ['leaves', 'grass', 'water', 'flag'];
-const VOLUME_SHAPES = ['box', 'sphere'];
+const VOLUME_SHAPES = ['box', 'sphere', 'capsule', 'cylinder', 'cone'];
 const GSPLAT_FORMATS = ['sog', 'streamed-sog', 'ply', 'spz', 'lcc2', 'gsaf'];
 const ACTIONS = [
     'playAnimation',
@@ -508,7 +513,7 @@ const ACTIONS = [
     'custom'
 ];
 const SUPPORTED_TARGET_KINDS = ['camera', 'splat', 'sound', 'effect', 'node', 'setting'];
-const TRIGGER_EVENTS = ['enter', 'exit', 'click'];
+const VOLUME_EVENTS = ['enter', 'exit', 'click'];
 const ANNOTATION_EVENTS = ['select', 'deselect'];
 const ANIMATION_EVENTS = ['end', 'interrupt'];
 const CAMERA_POSE_VALUES = ['position', 'lookAt', 'fov'];
@@ -530,6 +535,14 @@ const assertPositive = (value: unknown, path: string): number => {
     const n = assertNumber(value, path);
     if (n <= 0) {
         throw new Error(`${path} must be greater than 0`);
+    }
+    return n;
+};
+
+const assertNonNegative = (value: unknown, path: string): number => {
+    const n = assertNumber(value, path);
+    if (n < 0) {
+        throw new Error(`${path} must be 0 or more`);
     }
     return n;
 };
@@ -757,7 +770,7 @@ const validateSplat = (data: unknown, path: string): Splat => {
     validateName(obj, path);
     assertIndex(obj.node, `${path}.node`);
     assertIndex(obj.gsplat, `${path}.gsplat`);
-    if (obj.weight !== undefined) assertUnit(obj.weight, `${path}.weight`);
+    if (obj.opacity !== undefined) assertUnit(obj.opacity, `${path}.opacity`);
     return data as Splat;
 };
 
@@ -798,7 +811,7 @@ const validateCollision = (data: unknown, path: string): Collision => {
     return data as Collision;
 };
 
-// Unknown shapes are accepted and ignored by the viewer, along with the effects and triggers that
+// Unknown shapes are accepted and ignored by the viewer, along with the effects and events that
 // use them, so new shapes are additive
 const validateVolume = (data: unknown, path: string): Volume => {
     const obj = assertObject(data, path);
@@ -806,13 +819,18 @@ const validateVolume = (data: unknown, path: string): Volume => {
     assertIndex(obj.node, `${path}.node`);
     const shape = assertString(obj.shape, `${path}.shape`);
     if (shape === 'box') {
-        const size = assertTuple3(obj.size, `${path}.size`);
-        if (size.some((v) => v <= 0)) {
-            throw new Error(`${path}.size must be greater than 0 on every axis`);
+        const halfExtents = assertTuple3(obj.halfExtents, `${path}.halfExtents`);
+        if (halfExtents.some((v) => v <= 0)) {
+            throw new Error(`${path}.halfExtents must be greater than 0 on every axis`);
         }
     } else if (shape === 'sphere') {
         assertPositive(obj.radius, `${path}.radius`);
+    } else if (shape === 'capsule' || shape === 'cylinder' || shape === 'cone') {
+        assertPositive(obj.radius, `${path}.radius`);
+        assertPositive(obj.height, `${path}.height`);
     }
+    if (obj.falloff !== undefined) assertNonNegative(obj.falloff, `${path}.falloff`);
+    if (obj.on !== undefined) validateEvents(obj.on, `${path}.on`, VOLUME_EVENTS);
     return data as Volume;
 };
 
@@ -825,14 +843,6 @@ const validateEffect = (data: unknown, path: string): Effect => {
     if (obj.strength !== undefined) assertUnit(obj.strength, `${path}.strength`);
     validateList(obj.splats, `${path}.splats`, assertIndex);
     return data as Effect;
-};
-
-const validateTrigger = (data: unknown, path: string): Trigger => {
-    const obj = assertObject(data, path);
-    validateName(obj, path);
-    assertIndex(obj.volume, `${path}.volume`);
-    validateEvents(obj.on, `${path}.on`, TRIGGER_EVENTS);
-    return data as Trigger;
 };
 
 const validateAnnotation = (data: unknown, path: string): Annotation => {
@@ -957,7 +967,6 @@ const validateElements = (data: unknown, path: string): Elements => {
     validateList(obj.collision, `${path}.collision`, validateCollision);
     validateList(obj.volume, `${path}.volume`, validateVolume);
     validateList(obj.effect, `${path}.effect`, validateEffect);
-    validateList(obj.trigger, `${path}.trigger`, validateTrigger);
     validateList(obj.annotation, `${path}.annotation`, validateAnnotation);
     return data as Elements;
 };
@@ -1057,7 +1066,6 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
         collision: collisions = [],
         volume: volumes = [],
         effect: effects = [],
-        trigger: triggers = [],
         annotation: annotations = []
     } = settings.elements ?? {};
 
@@ -1134,9 +1142,6 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
             checkIndex(s, splats.length, 'elements.splat', `settings.elements.effect[${i}].splats[${j}]`)
         );
     });
-    triggers.forEach((t, i) =>
-        checkIndex(t.volume, volumes.length, 'elements.volume', `settings.elements.trigger[${i}].volume`)
-    );
     annotations.forEach((a, i) => checkNode(a.node, `settings.elements.annotation[${i}].node`));
 
     const skybox = settings.background.skybox;
@@ -1181,7 +1186,7 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
     const checkEvents = (on: Events<string> | undefined, path: string) => {
         Object.entries(on ?? {}).forEach(([name, list]) => checkActions(list, `${path}.${name}`));
     };
-    triggers.forEach((t, i) => checkEvents(t.on, `settings.elements.trigger[${i}].on`));
+    volumes.forEach((v, i) => checkEvents(v.on, `settings.elements.volume[${i}].on`));
     annotations.forEach((a, i) => checkEvents(a.on, `settings.elements.annotation[${i}].on`));
 
     // animations: targets resolve, and one camera's pose per animation, because the viewer looks
@@ -1281,7 +1286,7 @@ const checkSupported = (settings: ExperienceSettingsV3) => {
         });
     };
 
-    (elements.trigger ?? []).forEach((t, i) => checkEvents(t.on, TRIGGER_EVENTS, `settings.elements.trigger[${i}].on`));
+    (elements.volume ?? []).forEach((v, i) => checkEvents(v.on, VOLUME_EVENTS, `settings.elements.volume[${i}].on`));
     (elements.annotation ?? []).forEach((a, i) =>
         checkEvents(a.on, ANNOTATION_EVENTS, `settings.elements.annotation[${i}].on`)
     );
@@ -1355,7 +1360,6 @@ export type {
     Collision,
     Volume,
     Effect,
-    Trigger,
     Annotation,
     TrackTarget,
     Track,

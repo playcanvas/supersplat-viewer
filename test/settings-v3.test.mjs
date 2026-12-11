@@ -52,8 +52,8 @@ describe('validateV3', () => {
         ],
         elements: {
             splat: [
-                { node: 1, gsplat: 0, weight: 1 },
-                { node: 1, gsplat: 1, weight: 0 }
+                { node: 1, gsplat: 0, opacity: 1 },
+                { node: 1, gsplat: 1, opacity: 0 }
             ],
             camera: [{ node: 2, ...pose, constraints: { modes: ['orbit', 'walk'], mode: 'walk' } }],
             sound: [
@@ -62,25 +62,24 @@ describe('validateV3', () => {
             ],
             collision: [{ node: 1, voxel: 0 }],
             volume: [
-                { node: 1, shape: 'box', size: [2, 5, 2] },
-                { node: 1, shape: 'sphere', radius: 3 }
-            ],
-            effect: [
-                { volume: 0, type: 'leaves', strength: 0.5, splats: [0] },
-                { volume: 0, type: 'grass' }
-            ],
-            trigger: [
+                { node: 1, shape: 'box', halfExtents: [1, 2.5, 1], falloff: 0.2 },
                 {
-                    volume: 1,
+                    node: 1,
+                    shape: 'sphere',
+                    radius: 3,
                     on: {
                         enter: [
                             { action: 'playSound', sound: 1 },
-                            { action: 'set', target: { splat: 1 }, values: { weight: 1 }, duration: 0.5 }
+                            { action: 'set', target: { splat: 1 }, values: { opacity: 1 }, duration: 0.5 }
                         ],
                         exit: [{ action: 'stopSound', sound: 1 }],
                         click: [{ action: 'selectAnnotation', annotation: 0 }]
                     }
                 }
+            ],
+            effect: [
+                { volume: 0, type: 'leaves', strength: 0.5, splats: [0] },
+                { volume: 0, type: 'grass' }
             ],
             annotation: [
                 {
@@ -101,7 +100,7 @@ describe('validateV3', () => {
                 duration: 10,
                 loopMode: 'repeat',
                 tracks: [track],
-                markers: [{ time: 3, actions: [{ action: 'set', target: { splat: 1 }, values: { weight: 1 } }] }],
+                markers: [{ time: 3, actions: [{ action: 'set', target: { splat: 1 }, values: { opacity: 1 } }] }],
                 on: { end: [{ action: 'setCamera', camera: 0 }], interrupt: [] }
             }
         ],
@@ -288,9 +287,9 @@ describe('validateV3', () => {
         })
     );
     expectErr(
-        'splat weight > 1',
+        'splat opacity > 1',
         mod((s) => {
-            el(s).splat[0].weight = 2;
+            el(s).splat[0].opacity = 2;
         })
     );
     expectErr(
@@ -428,9 +427,15 @@ describe('validateV3', () => {
         })
     );
     expectErr(
-        'box with zero size',
+        'box with a zero half-extent',
         mod((s) => {
-            el(s).volume[0].size = [2, 0, 2];
+            el(s).volume[0].halfExtents = [1, 0, 1];
+        })
+    );
+    expectErr(
+        'box without halfExtents',
+        mod((s) => {
+            delete el(s).volume[0].halfExtents;
         })
     );
     expectErr(
@@ -440,15 +445,54 @@ describe('validateV3', () => {
         })
     );
     expectOk(
+        'capsule, cylinder and cone volumes',
+        mod((s) => {
+            el(s).volume.push(
+                { node: 1, shape: 'capsule', radius: 0.5, height: 2 },
+                { node: 1, shape: 'cylinder', radius: 1, height: 2 },
+                { node: 2, shape: 'cone', radius: 1, height: 1.5, on: { exit: [] } }
+            );
+        })
+    );
+    expectOk(
+        'every engine shape is supported',
+        mod((s) => {
+            el(s).volume.push(
+                { node: 1, shape: 'capsule', radius: 0.5, height: 2 },
+                { node: 1, shape: 'cylinder', radius: 1, height: 2 },
+                { node: 2, shape: 'cone', radius: 1, height: 1.5 }
+            );
+        }),
+        true
+    );
+    expectErr(
+        'cone without height',
+        mod((s) => {
+            el(s).volume.push({ node: 1, shape: 'cone', radius: 1 });
+        })
+    );
+    expectErr(
+        'cylinder with zero radius',
+        mod((s) => {
+            el(s).volume.push({ node: 1, shape: 'cylinder', radius: 0, height: 2 });
+        })
+    );
+    expectErr(
+        'negative falloff',
+        mod((s) => {
+            el(s).volume[0].falloff = -0.1;
+        })
+    );
+    expectOk(
         'unknown volume shape accepted',
         mod((s) => {
-            el(s).volume.push({ node: 1, shape: 'cylinder', radius: 1, height: 2 });
+            el(s).volume.push({ node: 1, shape: 'torus', radius: 1 });
         })
     );
     expectStrictErr(
         'unknown volume shape',
         mod((s) => {
-            el(s).volume.push({ node: 1, shape: 'cylinder', radius: 1, height: 2 });
+            el(s).volume.push({ node: 1, shape: 'torus', radius: 1 });
         })
     );
     expectErr(
@@ -481,16 +525,22 @@ describe('validateV3', () => {
             el(s).effect[1].type = 'smoke';
         })
     );
-    expectErr(
-        'trigger without on',
+    expectOk(
+        'volume without events',
         mod((s) => {
-            delete el(s).trigger[0].on;
+            delete el(s).volume[1].on;
         })
     );
     expectErr(
-        'trigger volume out of range',
+        'volume events not an object',
         mod((s) => {
-            el(s).trigger[0].volume = 2;
+            el(s).volume[1].on = [];
+        })
+    );
+    expectOk(
+        'triggers are not part of v3 (ignored)',
+        mod((s) => {
+            el(s).trigger = [{ volume: 9, on: { enter: [{ action: 'playSound', sound: 9 }] } }];
         })
     );
     expectErr(
@@ -565,48 +615,48 @@ describe('validateV3', () => {
     // --- actions and events ---
     const setOn = (a) =>
         mod((s) => {
-            el(s).trigger[0].on.enter = [a];
+            el(s).volume[1].on.enter = [a];
         });
     expectErr(
         'playSound out of range',
         mod((s) => {
-            el(s).trigger[0].on.enter[0].sound = 3;
+            el(s).volume[1].on.enter[0].sound = 3;
         })
     );
     expectErr(
         'set splat out of range',
         mod((s) => {
-            el(s).trigger[0].on.enter[1].target = { splat: 4 };
+            el(s).volume[1].on.enter[1].target = { splat: 4 };
         })
     );
     expectErr(
-        'set weight > 1',
+        'set opacity > 1',
         mod((s) => {
-            el(s).trigger[0].on.enter[1].values = { weight: 2 };
+            el(s).volume[1].on.enter[1].values = { opacity: 2 };
         })
     );
     expectErr(
-        'set weight as array',
+        'set opacity as array',
         mod((s) => {
-            el(s).trigger[0].on.enter[1].values = { weight: [1] };
+            el(s).volume[1].on.enter[1].values = { opacity: [1] };
         })
     );
     expectErr(
         'set negative duration',
         mod((s) => {
-            el(s).trigger[0].on.enter[1].duration = -1;
+            el(s).volume[1].on.enter[1].duration = -1;
         })
     );
     expectErr(
         'set with no values',
         mod((s) => {
-            el(s).trigger[0].on.enter[1].values = {};
+            el(s).volume[1].on.enter[1].values = {};
         })
     );
     expectErr(
         'set without target',
         mod((s) => {
-            delete el(s).trigger[0].on.enter[1].target;
+            delete el(s).volume[1].on.enter[1].target;
         })
     );
     expectOk('set sound gain (fade)', setOn({ action: 'set', target: { sound: 0 }, values: { gain: 0 }, duration: 2 }));
@@ -630,7 +680,7 @@ describe('validateV3', () => {
     expectErr(
         'selectAnnotation out of range',
         mod((s) => {
-            el(s).trigger[0].on.click[0].annotation = 3;
+            el(s).volume[1].on.click[0].annotation = 3;
         })
     );
     expectOk('openScene', setOn({ action: 'openScene', scene: 'abc123' }));
@@ -664,20 +714,20 @@ describe('validateV3', () => {
     expectOk(
         'unknown action and event ignored',
         mod((s) => {
-            el(s).trigger[0].on.enter.push({ action: 'shake', strength: 3 });
-            el(s).trigger[0].on.gaze = [{ action: 'whatever' }];
+            el(s).volume[1].on.enter.push({ action: 'shake', strength: 3 });
+            el(s).volume[1].on.gaze = [{ action: 'whatever' }];
         })
     );
     expectStrictErr(
         'unknown action',
         mod((s) => {
-            el(s).trigger[0].on.enter.push({ action: 'shake' });
+            el(s).volume[1].on.enter.push({ action: 'shake' });
         })
     );
     expectStrictErr(
         'unknown event',
         mod((s) => {
-            el(s).trigger[0].on.gaze = [];
+            el(s).volume[1].on.gaze = [];
         })
     );
     expectStrictErr(
@@ -689,7 +739,7 @@ describe('validateV3', () => {
     expectErr(
         'action without a name',
         mod((s) => {
-            el(s).trigger[0].on.enter.push({ sound: 0 });
+            el(s).volume[1].on.enter.push({ sound: 0 });
         })
     );
     expectOk(
@@ -740,10 +790,10 @@ describe('validateV3', () => {
         });
     const fade = { ...T, target: { camera: 0 }, keyframes: { times: [4.5, 5, 5.5], values: { fade: [0, 1, 0] } } };
     expectOk(
-        'camera + fade + weight + time + gain + strength + setting tracks',
+        'camera + fade + opacity + time + gain + strength + setting tracks',
         withTracks([
             fade,
-            { ...T, target: { splat: 1 }, keyframes: { times: [0, 10], values: { weight: [0, 1] } } },
+            { ...T, target: { splat: 1 }, keyframes: { times: [0, 10], values: { opacity: [0, 1] } } },
             {
                 ...T,
                 target: { splat: 0 },
@@ -795,7 +845,7 @@ describe('validateV3', () => {
     expectStrictErr('unknown target kind', withTracks([{ ...fade, target: { light: 0 } }]));
     expectStrictErr(
         'unknown value on a known target',
-        withTracks([{ ...T, target: { splat: 0 }, keyframes: { times: [0], values: { opacity: [1] } } }])
+        withTracks([{ ...T, target: { splat: 0 }, keyframes: { times: [0], values: { brightness: [1] } } }])
     );
     expectStrictErr(
         'unknown setting',
@@ -821,12 +871,12 @@ describe('validateV3', () => {
         })
     );
     expectErr(
-        'weight with 3 values per key',
-        withTracks([{ ...T, target: { splat: 0 }, keyframes: { times: [0], values: { weight: [0, 1, 0] } } }])
+        'opacity with 3 values per key',
+        withTracks([{ ...T, target: { splat: 0 }, keyframes: { times: [0], values: { opacity: [0, 1, 0] } } }])
     );
     expectErr(
-        'weight key > 1',
-        withTracks([{ ...T, target: { splat: 0 }, keyframes: { times: [0], values: { weight: [1.5] } } }])
+        'opacity key > 1',
+        withTracks([{ ...T, target: { splat: 0 }, keyframes: { times: [0], values: { opacity: [1.5] } } }])
     );
     expectErr(
         'skybox setting value with 2 per key',
@@ -862,13 +912,13 @@ describe('validateV3', () => {
         target: { splat: 0 },
         duration: 20,
         loopMode: 'repeat',
-        keyframes: { times: [0, 20], values: { weight: [0, 1] } }
+        keyframes: { times: [0, 20], values: { opacity: [0, 1] } }
     };
     const short5 = {
         ...T,
         target: { splat: 1 },
         duration: 5,
-        keyframes: { times: [0, 5], values: { weight: [0, 1] } }
+        keyframes: { times: [0, 5], values: { opacity: [0, 1] } }
     };
     const A = { name: 'A', controllable: true };
     expectOk(
@@ -903,7 +953,7 @@ describe('validateV3', () => {
             ...A,
             duration: 20,
             loopMode: 'none',
-            tracks: [loop20, { ...loop20, duration: 10, keyframes: { times: [0], values: { weight: [1] } } }]
+            tracks: [loop20, { ...loop20, duration: 10, keyframes: { times: [0], values: { opacity: [1] } } }]
         })
     );
     expectOk('pose and fade tracks on one camera', withTracks([fade]));
@@ -940,7 +990,7 @@ describe('validateV3', () => {
             el(s).effect.forEach((e) => delete e.splats);
             s.animations = [];
             delete s.start;
-            el(s).trigger[0].on.enter = [];
+            el(s).volume[1].on.enter = [];
         })
     );
     expectErr(
@@ -1064,7 +1114,7 @@ describe('migration from v2', () => {
     it('puts everything under one top-level node with no transform', () => {
         const v3 = importSettings(v2(), { contentUrl: 'scene/lod-meta.json' });
         assert.deepStrictEqual(v3.nodes, [{}]);
-        assert.deepStrictEqual(v3.elements.splat, [{ node: 0, gsplat: 0, weight: 1 }]);
+        assert.deepStrictEqual(v3.elements.splat, [{ node: 0, gsplat: 0, opacity: 1 }]);
         assert.deepStrictEqual(v3.assets.gsplat, [{ url: 'scene/lod-meta.json', format: 'streamed-sog' }]);
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
     });

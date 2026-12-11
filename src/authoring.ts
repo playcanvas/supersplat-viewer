@@ -111,7 +111,7 @@ const setEditView = (
 
 /**
  * Shows an animation at a time while editing, for a tool's timeline: every value it writes (splat
- * weights and sequence times, node transforms, the sky, the fog, camera fades), at that time on
+ * opacity and sequence times, node transforms, the sky, the fog, camera fades), at that time on
  * its clock, whatever else would own them. Camera poses are left to the tool, which places the
  * view and can sample them with {@link sampleTrack}. A camera's fade shows only while the tool
  * looks through that camera (`through`), so the view isn't blacked out while it looks around.

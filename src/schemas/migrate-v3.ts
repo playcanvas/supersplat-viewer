@@ -148,7 +148,7 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
     // the splat, at the top-level node
     if (contentUrl) {
         assets.gsplat = [{ url: contentUrl, format: gsplatFormatOf(contentUrl, contentFilename) }];
-        elements.splat = [{ node: 0, gsplat: 0, weight: 1 }];
+        elements.splat = [{ node: 0, gsplat: 0, opacity: 1 }];
     }
 
     // cameras keep their indices. With none, the v2 viewer framed the bounds; without the

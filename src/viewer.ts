@@ -1336,7 +1336,7 @@ class Viewer {
     }
 
     // The values animations write, back to the document's: the sky, the fog distance, each
-    // splat's weight and sequence time, each node's transform, each camera's fade. Nothing is
+    // splat's opacity and sequence time, each node's transform, each camera's fade. Nothing is
     // previewed after
     private restoreValues() {
         this.previewing = null;
@@ -1352,7 +1352,7 @@ class Viewer {
         this.splats.forEach((slot, index) => {
             const loaded = slot.loaded;
             if (!loaded) return;
-            loaded.entity.enabled = (elements[index]?.weight ?? 1) > 0;
+            loaded.entity.enabled = (elements[index]?.opacity ?? 1) > 0;
             loaded.sequence?.setTime(0);
         });
     }
@@ -1811,8 +1811,8 @@ class Viewer {
             const loaded = this.splats[target.splat]?.loaded;
             if (name === 'time') {
                 loaded?.sequence?.setTime(value[0]);
-            } else if (name === 'weight' && loaded) {
-                // until per-splat weights land (phase 7), a weight shows or hides the splat
+            } else if (name === 'opacity' && loaded) {
+                // until per-splat opacity lands (phase 7), an opacity above 0 shows the splat, 0 hides it
                 loaded.entity.enabled = value[0] > 0;
             }
         } else if ('node' in target) {
@@ -1914,7 +1914,7 @@ class Viewer {
         this.global.app.renderNextFrame = true;
     }
 
-    // Each loaded splat entity under its node, at the weight the document gives it
+    // Each loaded splat entity under its node, at the opacity the document gives it
     private placeSplats() {
         const elements = this.settings.elements?.splat ?? [];
         this.splats.forEach((slot, index) => {
@@ -1927,7 +1927,7 @@ class Viewer {
                 entity.parent?.removeChild(entity);
                 node.addChild(entity);
             }
-            entity.enabled = (splat.weight ?? 1) > 0;
+            entity.enabled = (splat.opacity ?? 1) > 0;
         });
         if (this.splatsLanded) this.updateBounds();
     }
