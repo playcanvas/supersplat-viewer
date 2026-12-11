@@ -282,7 +282,7 @@ const initUI = (
     };
 
     // the panel fills itself: the current camera mode's controls, or the global keyboard shortcuts
-    const controlsHint = initControlsHint(viewer, root, localize);
+    const controlsHint = initControlsHint(viewer, root, localize, global.config.lockCameraMode);
     disposers.push(controlsHint.destroy);
 
     // the toolbar button toggles what it shows, so opening the panel from under settings
@@ -510,7 +510,7 @@ const initUI = (
     on('selectedAnnotation:changed', showUI);
 
     disposers.push(initPlayback(viewer, root, showUI));
-    disposers.push(initCameraControls(viewer, root));
+    disposers.push(initCameraControls(viewer, root, global.config.lockCameraMode));
     disposers.push(initFullscreenControls(viewer, root));
     disposers.push(initXrControls(viewer, root));
     if (visionPro) {

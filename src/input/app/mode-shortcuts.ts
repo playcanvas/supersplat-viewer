@@ -87,7 +87,7 @@ class ModeShortcuts {
                     if (!isCaptureMode(state.cameraMode)) {
                         events.fire('inputEvent', 'requestFirstPerson');
                     }
-                    if (!state.gamingControls) {
+                    if (!state.gamingControls && (!global.config.lockCameraMode || isCaptureMode(state.cameraMode))) {
                         state.gamingControls = true;
                     }
                 }
