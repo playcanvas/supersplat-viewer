@@ -62,11 +62,10 @@ describe('validateV3', () => {
             ],
             collision: [{ node: 1, voxel: 0 }],
             volume: [
-                { node: 1, shape: 'box', halfExtents: [1, 2.5, 1], falloff: 0.2 },
+                { node: 0, shapes: [{ node: 1, shape: 'box', halfExtents: [1, 2.5, 1] }], falloff: 0.2 },
                 {
-                    node: 1,
-                    shape: 'sphere',
-                    radius: 3,
+                    node: 0,
+                    shapes: [{ node: 2, shape: 'sphere', radius: 3 }],
                     on: {
                         enter: [
                             { action: 'playSound', sound: 1 },
@@ -429,52 +428,101 @@ describe('validateV3', () => {
     expectErr(
         'box with a zero half-extent',
         mod((s) => {
-            el(s).volume[0].halfExtents = [1, 0, 1];
+            el(s).volume[0].shapes[0].halfExtents = [1, 0, 1];
         })
     );
     expectErr(
         'box without halfExtents',
         mod((s) => {
-            delete el(s).volume[0].halfExtents;
+            delete el(s).volume[0].shapes[0].halfExtents;
         })
     );
     expectErr(
         'sphere without radius',
         mod((s) => {
-            delete el(s).volume[1].radius;
+            delete el(s).volume[1].shapes[0].radius;
         })
     );
     expectOk(
         'capsule, cylinder and cone volumes',
         mod((s) => {
             el(s).volume.push(
-                { node: 1, shape: 'capsule', radius: 0.5, height: 2 },
-                { node: 1, shape: 'cylinder', radius: 1, height: 2 },
-                { node: 2, shape: 'cone', radius: 1, height: 1.5, on: { exit: [] } }
+                { node: 0, shapes: [{ node: 1, shape: 'capsule', radius: 0.5, height: 2 }] },
+                { node: 0, shapes: [{ node: 1, shape: 'cylinder', radius: 1, height: 2 }] },
+                { node: 0, shapes: [{ node: 2, shape: 'cone', radius: 1, height: 1.5 }], on: { exit: [] } }
             );
         })
     );
     expectOk(
         'every engine shape is supported',
         mod((s) => {
-            el(s).volume.push(
-                { node: 1, shape: 'capsule', radius: 0.5, height: 2 },
-                { node: 1, shape: 'cylinder', radius: 1, height: 2 },
-                { node: 2, shape: 'cone', radius: 1, height: 1.5 }
-            );
+            el(s).volume.push({
+                node: 0,
+                shapes: [
+                    { node: 1, shape: 'capsule', radius: 0.5, height: 2 },
+                    { node: 2, shape: 'cylinder', radius: 1, height: 2 }
+                ]
+            });
+            el(s).volume.push({ node: 0, shapes: [{ node: 2, shape: 'cone', radius: 1, height: 1.5 }] });
         }),
         true
     );
     expectErr(
         'cone without height',
         mod((s) => {
-            el(s).volume.push({ node: 1, shape: 'cone', radius: 1 });
+            el(s).volume.push({ node: 0, shapes: [{ node: 1, shape: 'cone', radius: 1 }] });
         })
     );
     expectErr(
         'cylinder with zero radius',
         mod((s) => {
-            el(s).volume.push({ node: 1, shape: 'cylinder', radius: 0, height: 2 });
+            el(s).volume.push({ node: 0, shapes: [{ node: 1, shape: 'cylinder', radius: 0, height: 2 }] });
+        })
+    );
+    expectOk(
+        'a volume of two shapes',
+        mod((s) => {
+            el(s).volume[0].shapes.push({ node: 2, shape: 'sphere', radius: 1 });
+        })
+    );
+    expectErr(
+        'a volume without shapes',
+        mod((s) => {
+            el(s).volume[0].shapes = [];
+        })
+    );
+    expectErr(
+        'a volume of more than 8 shapes',
+        mod((s) => {
+            s.nodes[0].children.push(3, 4, 5, 6, 7, 8, 9);
+            for (let i = 3; i <= 9; i++) s.nodes.push({});
+            el(s).volume[0].shapes = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((node) => ({ node, shape: 'sphere', radius: 1 }));
+        })
+    );
+    expectOk(
+        'a volume of 8 shapes',
+        mod((s) => {
+            s.nodes[0].children.push(3, 4, 5, 6, 7, 8);
+            for (let i = 3; i <= 8; i++) s.nodes.push({});
+            el(s).volume[0].shapes = [1, 2, 3, 4, 5, 6, 7, 8].map((node) => ({ node, shape: 'sphere', radius: 1 }));
+        })
+    );
+    expectErr(
+        'a shape not on a child of its volume’s node',
+        mod((s) => {
+            el(s).volume[0].shapes[0].node = 0;
+        })
+    );
+    expectErr(
+        'two shapes of a volume on one node',
+        mod((s) => {
+            el(s).volume[0].shapes.push({ node: 1, shape: 'sphere', radius: 1 });
+        })
+    );
+    expectErr(
+        'a shape’s node out of range',
+        mod((s) => {
+            el(s).volume[0].shapes[0].node = 9;
         })
     );
     expectErr(
@@ -486,13 +534,13 @@ describe('validateV3', () => {
     expectOk(
         'unknown volume shape accepted',
         mod((s) => {
-            el(s).volume.push({ node: 1, shape: 'torus', radius: 1 });
+            el(s).volume.push({ node: 0, shapes: [{ node: 1, shape: 'torus', radius: 1 }] });
         })
     );
     expectStrictErr(
         'unknown volume shape',
         mod((s) => {
-            el(s).volume.push({ node: 1, shape: 'torus', radius: 1 });
+            el(s).volume.push({ node: 0, shapes: [{ node: 1, shape: 'torus', radius: 1 }] });
         })
     );
     expectErr(

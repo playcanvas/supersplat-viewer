@@ -216,6 +216,7 @@ export type {
     Camera,
     Sound,
     Collision,
+    VolumeShape,
     Volume,
     Effect,
     Annotation,
@@ -255,6 +256,6 @@ export {
 } from './schemas/defaults';
 
 export { gsplatFormatOf } from './schemas/migrate-v3';
-export { validateV3 } from './schemas/v3';
+export { MAX_VOLUME_SHAPES, validateV3 } from './schemas/v3';
 
 export { importSettings, validateSettings };

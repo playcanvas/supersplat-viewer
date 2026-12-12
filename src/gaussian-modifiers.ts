@@ -19,7 +19,7 @@
 // Scaling each gaussian's alpha isn't a linear fade: where gaussians overlap, coverage holds near
 // solid until the opacity is low. `fadeScale` bends it closer to linear; a per-pixel screen-door,
 // which is linear by construction, can replace it without changing the rest.
-import { ADDRESS_CLAMP_TO_EDGE, FILTER_NEAREST, Mat4, PIXELFORMAT_RGBA32F, Texture } from 'playcanvas';
+import { ADDRESS_CLAMP_TO_EDGE, FILTER_NEAREST, Mat4, PIXELFORMAT_RGBA32F, Texture, Vec3 } from 'playcanvas';
 import type { AppBase, GraphNode, GSplatComponent } from 'playcanvas';
 
 import { effectType } from './effects/registry';
@@ -30,6 +30,8 @@ import {
     MAX_EFFECTS,
     MAX_ELEMENTS,
     SHAPE_CODES,
+    SHAPE_VEC4S,
+    SHAPES_AT,
     TEXTURE_WIDTH,
     fadeScale,
     copyGlsl,
@@ -38,8 +40,7 @@ import {
     renderGlsl,
     renderWgsl
 } from './effects/shaders';
-import { volumeFalloff } from './scene/volume-shape';
-import type { Effect, Volume } from './settings';
+import type { Effect, Volume, VolumeShape } from './settings';
 
 /** PIXELFORMAT_RG32U, which the engine doesn't export by name in every build. */
 const PIXELFORMAT_RG32U = 43;
@@ -47,10 +48,20 @@ const PIXELFORMAT_RG32U = 43;
 /** WORKBUFFER_UPDATE_ONCE: a splat's gaussians copied again, once. */
 const WORKBUFFER_UPDATE_ONCE = 1;
 
-// the inputs to an effect's tags: its transform rows, shape and size, falloff and invert
-const TAG_INPUTS = 18;
+// the inputs to an effect's tags: all its data but its strength, the first value
+const TAG_INPUTS = EFFECT_VEC4S * 4;
 
 const inverse = new Mat4();
+
+const worldScale = new Vec3();
+
+// A shape's size in the shaders' order: half extents, or radius and height
+const shapeSize = (shape: VolumeShape) =>
+    shape.shape === 'box'
+        ? shape.halfExtents
+        : shape.shape === 'sphere'
+          ? [shape.radius, 0, 0]
+          : [shape.radius, shape.height, 0];
 
 // An RGBA32F texture of `rows` rows of `TEXTURE_WIDTH` texels, read texel by texel
 const dataTexture = (app: AppBase, name: string, rows: number) =>
@@ -111,6 +122,9 @@ class GaussianModifiers {
     private effects: Effect[] = [];
 
     private volumes: Volume[] = [];
+
+    /** Each effect's volume's shapes of a known kind. */
+    private shapes: VolumeShape[][] = [];
 
     /** Effect strengths an animation or a `set` wrote. */
     private strengths = new Map<number, number>();
@@ -239,22 +253,18 @@ class GaussianModifiers {
         const types: EffectType[] = [];
         let used = 0;
         this.data.fill(0);
+        this.shapes = [];
         effects.slice(0, MAX_EFFECTS).forEach((effect, k) => {
             const type = effectType(effect.type);
-            const volume = volumes[effect.volume];
-            const shape = volume ? SHAPE_CODES[volume.shape] : undefined;
-            if (!type || !volume || shape === undefined) return;
+            const shapes = (volumes[effect.volume]?.shapes ?? []).filter((shape) => shape.shape in SHAPE_CODES);
+            if (!type || !shapes.length) return;
             used |= 1 << k;
+            this.shapes[k] = shapes;
             if (!types.includes(type)) types.push(type);
-            const b = (k * EFFECT_VEC4S + 3) * 4;
-            const size =
-                volume.shape === 'box'
-                    ? volume.halfExtents
-                    : volume.shape === 'sphere'
-                      ? [volume.radius, 0, 0]
-                      : [volume.radius, volume.height, 0];
-            this.data.set([shape, size[0], size[1], size[2]], b);
-            this.data.set([0, volumeFalloff(volume), effect.invert ? 1 : 0, types.indexOf(type)], b + 4);
+            // the falloff and the shapes' transforms and sizes each frame, in world units
+            const b = k * EFFECT_VEC4S * 4;
+            this.data.set([0, 0, effect.invert ? 1 : 0, types.indexOf(type)], b);
+            this.data[b + 12] = shapes.length;
         });
         this.used = used;
         // each element's effects: those not limited to some splats, and those naming it
@@ -313,7 +323,7 @@ class GaussianModifiers {
         let active = 0;
         for (let k = 0; k < MAX_EFFECTS; k++) {
             const strength = this.used & (1 << k) ? this.strength(k) : 0;
-            this.data[(k * EFFECT_VEC4S + 4) * 4] = strength;
+            this.data[k * EFFECT_VEC4S * 4] = strength;
             if (strength > 0) active |= 1 << k;
         }
         this.active = active;
@@ -336,17 +346,27 @@ class GaussianModifiers {
         for (let k = 0; k < MAX_EFFECTS; k++) {
             if (!(this.used & (1 << k))) continue;
             const volume = this.volumes[this.effects[k].volume];
-            inverse.copy(this.nodeEntity(volume.node).getWorldTransform()).invert();
-            const m = inverse.data;
             const b = k * EFFECT_VEC4S * 4;
-            for (let row = 0; row < 3; row++) {
-                this.data.set([m[row], m[4 + row], m[8 + row], m[12 + row]], b + row * 4);
-            }
-            // the transform rows and the shape, then the falloff and invert
+            // the falloff, a distance in the volume node's space
+            const scale = this.nodeEntity(volume.node).getWorldTransform().getScale(worldScale).x;
+            this.data[b + 1] = (volume.falloff ?? 0) * scale;
+            // each shape's world-to-node rows and size, scaled by its node's world scale so its
+            // distances are in world units (scale is uniform)
+            this.shapes[k].forEach((shape, j) => {
+                const world = this.nodeEntity(shape.node).getWorldTransform();
+                const s = world.getScale(worldScale).x;
+                inverse.copy(world).invert();
+                const m = inverse.data;
+                const at = b + (SHAPES_AT + j * SHAPE_VEC4S) * 4;
+                for (let row = 0; row < 3; row++) {
+                    this.data.set([m[row] * s, m[4 + row] * s, m[8 + row] * s, m[12 + row] * s], at + row * 4);
+                }
+                const size = shapeSize(shape);
+                this.data.set([SHAPE_CODES[shape.shape], size[0] * s, size[1] * s, size[2] * s], at + 12);
+            });
+            // everything but the strength
             const inputs = k * TAG_INPUTS;
-            for (let i = 0; i < 16; i++) moved |= this.compare(inputs + i, this.data[b + i]) << k;
-            moved |= this.compare(inputs + 16, this.data[b + 17]) << k;
-            moved |= this.compare(inputs + 17, this.data[b + 18]) << k;
+            for (let i = 1; i < TAG_INPUTS; i++) moved |= this.compare(inputs + i, this.data[b + i]) << k;
         }
         for (let i = 0; i < MAX_ELEMENTS; i++) {
             moved |= this.elementEffects[i] ^ this.prevElementEffects[i];

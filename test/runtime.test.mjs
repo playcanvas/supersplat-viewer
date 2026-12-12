@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 // Tests run against the built artifact. Run `npm run build` first (`npm test` does both).
-import { AnimationPlayer, volumeContains, volumeDistance, volumeFalloff } from '../build/runtime-modules.js';
+import { AnimationPlayer, shapeContains, shapeDistance } from '../build/runtime-modules.js';
 
-describe('volumeContains', () => {
-    const inside = (volume, points) => points.map(([x, y, z]) => volumeContains(volume, x, y, z));
+describe('shapeContains', () => {
+    const inside = (volume, points) => points.map(([x, y, z]) => shapeContains(volume, x, y, z));
 
     it('a box: within its half extents on every axis, the surface included', () => {
         const box = { node: 0, shape: 'box', halfExtents: [1, 2, 3] };
@@ -91,11 +91,11 @@ describe('volumeContains', () => {
     });
 
     it('an unknown shape contains nothing', () => {
-        assert.equal(volumeContains({ node: 0, shape: 'torus' }, 0, 0, 0), false);
+        assert.equal(shapeContains({ node: 0, shape: 'torus' }, 0, 0, 0), false);
     });
 });
 
-describe('volumeDistance', () => {
+describe('shapeDistance', () => {
     const shapes = [
         { node: 0, shape: 'box', halfExtents: [1, 2, 3] },
         { node: 0, shape: 'sphere', radius: 2 },
@@ -114,41 +114,31 @@ describe('volumeDistance', () => {
         for (const volume of shapes) {
             for (let i = 0; i < 2000; i++) {
                 const [x, y, z] = [random() * 8 - 4, random() * 8 - 4, random() * 8 - 4];
-                const d = volumeDistance(volume, x, y, z);
+                const d = shapeDistance(volume, x, y, z);
                 if (Math.abs(d) < 1e-6) continue;
-                assert.equal(d <= 0, volumeContains(volume, x, y, z), `${volume.shape} at ${x}, ${y}, ${z}: ${d}`);
+                assert.equal(d <= 0, shapeContains(volume, x, y, z), `${volume.shape} at ${x}, ${y}, ${z}: ${d}`);
             }
         }
     });
 
     it('is the distance to the surface', () => {
         const [box, sphere, cylinder, capsule, cone] = shapes;
-        assert.equal(volumeDistance(box, 0, 0, 0), -1);
-        assert.equal(volumeDistance(box, 2, 0, 0), 1);
-        assert.equal(volumeDistance(box, 4, 6, 3), 5);
-        assert.equal(volumeDistance(sphere, 0, 3, 0), 1);
-        assert.equal(volumeDistance(sphere, 0, 0, 0), -2);
-        assert.equal(volumeDistance(cylinder, 0, 3, 0), 1);
-        assert.equal(volumeDistance(cylinder, 3, 0, 0), 2);
-        assert.equal(volumeDistance(capsule, 0, 4, 0), 2);
-        assert.equal(volumeDistance(capsule, 2, 0, 0), 1);
+        assert.equal(shapeDistance(box, 0, 0, 0), -1);
+        assert.equal(shapeDistance(box, 2, 0, 0), 1);
+        assert.equal(shapeDistance(box, 4, 6, 3), 5);
+        assert.equal(shapeDistance(sphere, 0, 3, 0), 1);
+        assert.equal(shapeDistance(sphere, 0, 0, 0), -2);
+        assert.equal(shapeDistance(cylinder, 0, 3, 0), 1);
+        assert.equal(shapeDistance(cylinder, 3, 0, 0), 2);
+        assert.equal(shapeDistance(capsule, 0, 4, 0), 2);
+        assert.equal(shapeDistance(capsule, 2, 0, 0), 1);
         // the cone's apex is at +1.5, its base at -1.5
-        assert.ok(Math.abs(volumeDistance(cone, 0, 2.5, 0) - 1) < 1e-9);
-        assert.ok(Math.abs(volumeDistance(cone, 0, -2.5, 0) - 1) < 1e-9);
+        assert.ok(Math.abs(shapeDistance(cone, 0, 2.5, 0) - 1) < 1e-9);
+        assert.ok(Math.abs(shapeDistance(cone, 0, -2.5, 0) - 1) < 1e-9);
     });
 
     it('is Infinity for an unknown shape', () => {
-        assert.equal(volumeDistance({ node: 0, shape: 'torus' }, 0, 0, 0), Infinity);
-    });
-});
-
-describe('volumeFalloff', () => {
-    it('is the falloff by the largest half extent, radius or half height', () => {
-        assert.equal(volumeFalloff({ node: 0, shape: 'box', halfExtents: [1, 2, 3], falloff: 0.5 }), 1.5);
-        assert.equal(volumeFalloff({ node: 0, shape: 'sphere', radius: 2, falloff: 0.5 }), 1);
-        assert.equal(volumeFalloff({ node: 0, shape: 'capsule', radius: 1, height: 4, falloff: 1 }), 2);
-        assert.equal(volumeFalloff({ node: 0, shape: 'cone', radius: 3, height: 4, falloff: 1 }), 3);
-        assert.equal(volumeFalloff({ node: 0, shape: 'sphere', radius: 2 }), 0);
+        assert.equal(shapeDistance({ node: 0, shape: 'torus' }, 0, 0, 0), Infinity);
     });
 });
 

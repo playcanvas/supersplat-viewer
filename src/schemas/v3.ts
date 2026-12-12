@@ -214,22 +214,31 @@ type Sound = Named & {
 type Collision = Named & { node: number } & ({ mesh: number } | { voxel: number });
 
 /**
- * A region centred on its node, in the node's space, so it moves, rotates and scales (uniformly)
- * with it. Its shape is one of the engine's: a box, a sphere, or a capsule, cylinder or cone along
- * the node's +Y, `height` being the whole height (a capsule's caps included, so at least twice its
- * radius; a cone's apex at `+height / 2`). Effects act on the gaussians inside it, and its `on`
- * events run when the viewer camera enters or leaves it, or a click's pick point lands in it.
+ * One of a volume's shapes, centred on its own node, in that node's space, so it moves, rotates and
+ * scales (uniformly) with it. The shapes are the engine's: a box, a sphere, or a capsule, cylinder
+ * or cone along the node's +Y, `height` being the whole height (a capsule's caps included, so at
+ * least twice its radius; a cone's apex at `+height / 2`).
+ */
+type VolumeShape = { node: number } & (
+    | { shape: 'box'; halfExtents: Vec3 }
+    | { shape: 'sphere'; radius: number }
+    | { shape: 'capsule' | 'cylinder' | 'cone'; radius: number; height: number }
+);
+
+/**
+ * A region: the union of its shapes, each on its own node, a child of the volume's node, so the
+ * whole moves with the volume's node and each shape with its own. Effects act on the gaussians
+ * inside it, and its `on` events run when the viewer camera enters or leaves it, or a click's pick
+ * point lands in it.
  */
 type Volume = Named & {
     node: number;
-    /** How far beyond the shape its effects fade to nothing, as a fraction of its size; default 0. */
+    /** One to `MAX_VOLUME_SHAPES`. */
+    shapes: VolumeShape[];
+    /** How far beyond its shapes its effects fade to nothing, a distance in its node's space; default 0. */
     falloff?: number;
     on?: Events<'enter' | 'exit' | 'click'>;
-} & (
-        | { shape: 'box'; halfExtents: Vec3 }
-        | { shape: 'sphere'; radius: number }
-        | { shape: 'capsule' | 'cylinder' | 'cone'; radius: number; height: number }
-    );
+};
 
 /**
  * A built-in effect on the gaussians whose centres are inside `volume`, at full weight inside it
@@ -503,6 +512,9 @@ const UNIT_VALUES = new Set(['fade', 'opacity', 'gain', 'strength', 'cloudCovera
 const ELEMENT_TYPES = ['splat', 'camera', 'sound', 'collision', 'volume', 'effect', 'annotation'];
 const EFFECT_TYPES = ['hide'];
 const VOLUME_SHAPES = ['box', 'sphere', 'capsule', 'cylinder', 'cone'];
+
+/** The most shapes a volume may have. */
+const MAX_VOLUME_SHAPES = 8;
 const GSPLAT_FORMATS = ['sog', 'streamed-sog', 'ply', 'spz', 'lcc2', 'gsaf'];
 const ACTIONS = [
     'playAnimation',
@@ -814,11 +826,9 @@ const validateCollision = (data: unknown, path: string): Collision => {
     return data as Collision;
 };
 
-// Unknown shapes are accepted and ignored by the viewer, along with the effects and events that
-// use them, so new shapes are additive
-const validateVolume = (data: unknown, path: string): Volume => {
+// Unknown shapes are accepted and ignored by the viewer, so new shapes are additive
+const validateVolumeShape = (data: unknown, path: string): VolumeShape => {
     const obj = assertObject(data, path);
-    validateName(obj, path);
     assertIndex(obj.node, `${path}.node`);
     const shape = assertString(obj.shape, `${path}.shape`);
     if (shape === 'box') {
@@ -832,6 +842,17 @@ const validateVolume = (data: unknown, path: string): Volume => {
         assertPositive(obj.radius, `${path}.radius`);
         assertPositive(obj.height, `${path}.height`);
     }
+    return data as VolumeShape;
+};
+
+const validateVolume = (data: unknown, path: string): Volume => {
+    const obj = assertObject(data, path);
+    validateName(obj, path);
+    assertIndex(obj.node, `${path}.node`);
+    if (!Array.isArray(obj.shapes) || obj.shapes.length < 1 || obj.shapes.length > MAX_VOLUME_SHAPES) {
+        throw new Error(`${path}.shapes must be a list of 1 to ${MAX_VOLUME_SHAPES} shapes`);
+    }
+    validateList(obj.shapes, `${path}.shapes`, validateVolumeShape);
     if (obj.falloff !== undefined) assertNonNegative(obj.falloff, `${path}.falloff`);
     if (obj.on !== undefined) validateEvents(obj.on, `${path}.on`, VOLUME_EVENTS);
     return data as Volume;
@@ -1139,7 +1160,22 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
             throw new Error(`${cp}: collision may only be rotated about the vertical axis`);
         }
     });
-    volumes.forEach((v, i) => checkNode(v.node, `settings.elements.volume[${i}].node`));
+    // a volume's shapes each on a node of its own, a child of the volume's node
+    volumes.forEach((v, i) => {
+        const vp = `settings.elements.volume[${i}]`;
+        checkNode(v.node, `${vp}.node`);
+        const children = nodes[v.node].children ?? [];
+        v.shapes.forEach((shape, j) => {
+            const sp = `${vp}.shapes[${j}].node`;
+            checkNode(shape.node, sp);
+            if (!children.includes(shape.node)) {
+                throw new Error(`${sp} must be a child of the volume's node ${v.node}, got ${shape.node}`);
+            }
+            if (v.shapes.findIndex((other) => other.node === shape.node) !== j) {
+                throw new Error(`${sp}: node ${shape.node} already places another of its shapes`);
+            }
+        });
+    });
     effects.forEach((e, i) => {
         checkIndex(e.volume, volumes.length, 'elements.volume', `settings.elements.effect[${i}].volume`);
         (e.splats ?? []).forEach((s, j) =>
@@ -1260,8 +1296,10 @@ const checkSupported = (settings: ExperienceSettingsV3) => {
         if (!EFFECT_TYPES.includes(e.type)) unsupported('effect type', e.type, `settings.elements.effect[${i}].type`);
     });
     (elements.volume ?? []).forEach((v, i) => {
-        if (!VOLUME_SHAPES.includes(v.shape))
-            unsupported('volume shape', v.shape, `settings.elements.volume[${i}].shape`);
+        v.shapes.forEach((shape, j) => {
+            if (!VOLUME_SHAPES.includes(shape.shape))
+                unsupported('volume shape', shape.shape, `settings.elements.volume[${i}].shapes[${j}].shape`);
+        });
     });
 
     const checkTarget = (target: TrackTarget, names: string[], path: string) => {
@@ -1340,7 +1378,7 @@ const validateV3 = (data: unknown, options: { strict?: boolean } = {}): Experien
     return settings;
 };
 
-export { validateV3 };
+export { MAX_VOLUME_SHAPES, validateV3 };
 export type {
     Vec3,
     Named,
@@ -1362,6 +1400,7 @@ export type {
     Camera,
     Sound,
     Collision,
+    VolumeShape,
     Volume,
     Effect,
     Annotation,

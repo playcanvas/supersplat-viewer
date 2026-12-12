@@ -58,7 +58,7 @@ import { FrameDepthPicker } from './picker-frame-depth';
 import { StochasticSplatRenderer } from './render/stochastic-splat-renderer';
 import type { AssetResolver } from './scene/assets';
 import { SceneGraph } from './scene/scene-graph';
-import { volumeContains } from './scene/volume-shape';
+import { shapeContains } from './scene/volume-shape';
 import type {
     Action,
     CameraPose,
@@ -1615,11 +1615,13 @@ class Viewer {
         if (actions?.length) this.runActions(actions, source);
     }
 
-    // Whether a world point is inside a volume, in its node's space
+    // Whether a world point is inside a volume: inside any of its shapes, each in its node's space
     private inVolume(volume: Volume, point: Vec3) {
-        inverse.copy(this.graph.entity(volume.node).getWorldTransform()).invert();
-        inverse.transformPoint(point, local);
-        return volumeContains(volume, local.x, local.y, local.z);
+        return volume.shapes.some((shape) => {
+            inverse.copy(this.graph.entity(shape.node).getWorldTransform()).invert();
+            inverse.transformPoint(point, local);
+            return shapeContains(shape, local.x, local.y, local.z);
+        });
     }
 
     // The viewer camera's position (the head's, in XR) against each volume: entering or leaving

@@ -78,10 +78,13 @@ v2 describes exactly one splat, at most one sound and at most one skybox, with n
   "nodes": [
     { "name": "Scene", "transform": { "position": [0, 0, 0], "rotation": [0, 0, 0], "scale": 1 },
       "children": [1, 2, 3, 4] },                                        // 0
-    { "name": "Garden" },                                                // 1
+    { "name": "Garden", "children": [5, 6] },                            // 1
     { "name": "Furniture", "transform": { "rotation": [0, 90, 0] } },    // 2
-    { "name": "Fountain", "transform": { "position": [1, 0.5, -2] } },   // 3
-    { "name": "Entrance" }                                               // 4
+    { "name": "Fountain", "transform": { "position": [1, 0.5, -2] }, "children": [7] },  // 3
+    { "name": "Entrance" },                                              // 4
+    { "name": "Trunk", "transform": { "position": [2, 1, 0] } },         // 5
+    { "name": "Crown", "transform": { "position": [2, 3, 0] } },         // 6
+    { "name": "Basin" }                                                  // 7
   ],
 
   // Elements: what is in the scene, grouped by type as assets are, each
@@ -127,12 +130,15 @@ v2 describes exactly one splat, at most one sound and at most one skybox, with n
     // At most one for now; names the table it indexes.
     "collision": [ { "node": 1, "voxel": 0 } ],
 
-    // Volumes are regions centred on their node, in the engine's shapes, for
-    // effects and events. Their events run actions when the camera enters or
-    // leaves them, or a click's pick point lands inside (§2.6).
+    // Volumes are regions for effects and events: the union of their shapes,
+    // each in the engine's shapes, centred on its own node, a child of the
+    // volume's. Their events run actions when the camera enters or leaves
+    // them, or a click's pick point lands inside (§2.6).
     "volume": [
-      { "node": 1, "shape": "box", "halfExtents": [1, 2.5, 1], "falloff": 0.2 },  // 0 around a tree
-      { "node": 3, "shape": "sphere", "radius": 3, "on": {                         // 1 around the fountain
+      { "node": 1, "falloff": 0.3, "shapes": [                                      // 0 around a tree:
+          { "node": 5, "shape": "cylinder", "radius": 0.4, "height": 2 },           //   its trunk
+          { "node": 6, "shape": "sphere", "radius": 1.5 } ] },                      //   and its crown
+      { "node": 3, "shapes": [ { "node": 7, "shape": "sphere", "radius": 3 } ], "on": {  // 1 around the fountain
           "enter": [ { "action": "playSound", "sound": 1 },
                      { "action": "set", "target": { "splat": 1 }, "values": { "opacity": 1 }, "duration": 0.5 } ],
           "exit":  [ { "action": "stopSound", "sound": 1 },
@@ -244,7 +250,7 @@ v2 describes exactly one splat, at most one sound and at most one skybox, with n
   - `orbit.pitch` (elevation above the world horizon, degrees), `orbit.yaw` (degrees either side of this camera's view), `orbit.distance` (node units, min > 0), `orbit.pan` (default true). These map onto the engine `OrbitController`'s `pitchRange`, `yawRange` and `zoomRange`; pan is viewer logic. Constraints limit only what the user does (§2.5). Fly and walk limits are a follow-on.
 - **`sound`:** `{ node?, audio, gain, loop, autoplay, distance? }`. A `distance` makes the sound spatial: it sits at its node (then required) and is heard up to `distance` (node units). Without one it is non-spatial. `gain` (0..1) is its loudness and is animatable, so sounds fade with a track or a `set` action. The viewer picks the falloff: `maxDistance = distance`, a `linear` model (the only Web Audio model reaching silence), `refDistance` about a tenth of `distance`, `rollOffFactor: 1`. Sounds at one node share a `SoundComponent` as slots. `autoplay` means at the first user gesture; `autoplay: false` waits for `playSound`.
 - **`collision`:** `{ node, mesh }` or `{ node, voxel }`, the table naming the implementation (no extension sniffing). At most one entry for now. Its node's world transform may only rotate about the vertical axis, because `queryCapsule` assumes an upright capsule; a tilt means regenerating collision.
-- **`volume`:** `{ node, shape, …size, falloff?, on? }`, a region centred on its node, in its space, so it moves, rotates freely and scales (uniformly) with it. The shapes are the engine's (its primitives, collision shapes and shape gizmos): `box` with `halfExtents`; `sphere` with `radius`; `capsule`, `cylinder` and `cone` with `radius` and `height`, along the node's +Y, `height` being the whole height (a capsule's caps included, so at least twice its radius, the larger used if not; a cone's apex at `+height / 2`, its base at `-height / 2`). One volume type with a shape, so a tool switches shape without the volume's references changing. `falloff` (0 or more, default 0) is how far beyond the shape its effects fade to nothing, as a fraction of its size (the largest of its half extents, radius and half height), linearly by the distance from the surface; events ignore it. `on: { enter, exit, click }` runs actions (§2.6). Inside is one rule, the same for events and effects.
+- **`volume`:** `{ node, shapes, falloff?, on? }`, a region: the union of its `shapes` (1 to 8), each `{ node, shape, …size }` centred on its own node, in that node's space. A shape's node is a child of the volume's node (one shape to a node), so the whole region moves, rotates freely and scales (uniformly) with the volume's node, and each shape with its own. The shapes are the engine's (its primitives, collision shapes and shape gizmos): `box` with `halfExtents`; `sphere` with `radius`; `capsule`, `cylinder` and `cone` with `radius` and `height`, along the node's +Y, `height` being the whole height (a capsule's caps included, so at least twice its radius, the larger used if not; a cone's apex at `+height / 2`, its base at `-height / 2`). `falloff` (0 or more, default 0) is how far beyond the shapes its effects fade to nothing, a distance in the volume node's space, linearly by the distance from the nearest surface, so the fade is even where shapes meet; events ignore it. `on: { enter, exit, click }` runs actions (§2.6). Inside is one rule, the same for events and effects: inside any of its shapes.
 - **`effect`:** `{ volume, type, strength?, invert?, splats? }`, a built-in effect on the gaussians whose centres are inside the volume: at full weight inside, fading to nothing over the volume's `falloff` beyond it. `invert` acts on those outside instead. `strength` (0..1, default 1) scales the weight and is animatable; `splats` limits it to some splats. One volume can drive several effects, applied in document order. Types: `hide` fades the gaussians out (at strength 1 and full weight, entirely). A type's own values are fields beside these; unknown fields are ignored, so new types and values are additive. A viewer applies the first 16 effects.
 - **`annotation`:** `{ node, position, title, text, view?, link?, on? }`. `view` is an optional inline pose, not a camera element. `link: { scene }` links to another scene, shown in the panel for the user to follow (§2.6). Selecting an annotation moves the camera to its `view`, if it has one (without, it shows the annotation in place), and runs `on.select`. The annotation API keeps addressing by index (`selectAnnotation(index)`, as released in 1.43.x), and also by name (§4).
 
