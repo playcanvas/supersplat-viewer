@@ -3,6 +3,8 @@
 // themselves to a dense cache with one global atomic per workgroup. The chunk table and node
 // visibility come from the cpu (resident-set rebuild on version change, frustum cull per frame).
 
+import { DATA_SIZE } from '../../effects/shaders';
+
 import { warpWGSL } from './warp';
 
 /** Words per cache entry: ndc, depth, axis1, len2 | alpha | bucket, rgb, id (or the coverage draw). */
@@ -328,7 +330,8 @@ const projectorWGSL = (
     coverage: CoverageMode,
     warp: boolean,
     stereo: boolean,
-    antiAlias: AntiAliasMode
+    antiAlias: AntiAliasMode,
+    effects: string | null
 ) => {
     const aa = antiAlias !== 'off';
     // the coverage thresholds, drawn from the splat's alpha: before the projection, or with
@@ -477,7 +480,15 @@ struct ProjectorUniforms {
     antiAliasFilterSize: f32,
     fileAntiAlias: u32,
     // the dispatched file's splat opacity, which scales its alpha (1 for a single dispatch)
-    fileOpacity: f32
+    fileOpacity: f32${
+        effects
+            ? `,
+    // the effects acting on the dispatched file, a bit each, and every effect's data
+    // (effects/shaders.ts)
+    fileEffects: u32,
+    effectData: array<vec4f, ${DATA_SIZE}>`
+            : ''
+    }
 }
 
 // chunk table entry: slotBase, count, node, lod | file << 16
@@ -562,6 +573,7 @@ struct Projected {
     words: array<u32, ${CACHE_WORDS}>
 }
 ${occlusion ? occlusionWGSL('', warp) : ''}${occlusion && stereo ? occlusionWGSL('Eye1', warp) : ''}${stereo ? footprintEye1WGSL(warp) : ''}
+${effects ?? ''}
 fn project(slot: u32, file: u32${stereo ? ', local: u32' : ''}) -> Projected {
     var result: Projected;
     result.valid = false;
@@ -571,7 +583,11 @@ fn project(slot: u32, file: u32${stereo ? ', local: u32' : ''}) -> Projected {
     let center = srcCenter();
     // the file's alpha at its splat's opacity; the compensation for anti-aliasing (aa) only lowers
     // it, after the culls
-    let opacityRaw = srcOpacity() * uniforms.fileOpacity;
+    let opacityRaw = ${
+        effects
+            ? 'applyEffectsOpacity(uniforms.fileEffects, center, srcOpacity() * uniforms.fileOpacity)'
+            : 'srcOpacity() * uniforms.fileOpacity'
+    };
     if (opacityRaw < uniforms.alphaClip) {
         return result;
     }

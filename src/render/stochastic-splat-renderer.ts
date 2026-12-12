@@ -305,6 +305,14 @@ type StochasticRendererOptions = {
     requestFrame?: () => void;
     // each file's alpha scale, by the entity it belongs to (a splat's opacity); 1 by default
     opacity?: (node: GraphNode) => number;
+    // the effects acting in volumes (gaussian-modifiers.ts): the projector's code for the types in
+    // use and a key naming it (null while none acts), each file's effects by the entity it
+    // belongs to, a bit each, and their data; none by default
+    effects?: {
+        code(): { key: string; wgsl: string } | null;
+        mask(node: GraphNode): number;
+        data(): Float32Array;
+    };
 };
 
 // the engine internals this file drives directly
@@ -1008,9 +1016,13 @@ class StochasticSplatRenderer {
 
     private opacityOf: (node: GraphNode) => number;
 
-    // an opacity changed since the last frame: the frame counts as a changed scene, whose history
-    // is kept with its weight capped, so a fade shows within taaMoveMax frames
-    private opacityChanged = false;
+    private effects: StochasticRendererOptions['effects'] | null;
+
+    // frames left after an opacity or an effect changed: each counts as a changed scene, whose
+    // history is kept with its weight capped, so a fade shows within taaMoveMax frames. One frame
+    // capped would leave taaMoveMax / n of the old image n frames on, as the history regrows;
+    // capped for four times as many, (taaMoveMax / (taaMoveMax + 1))^(4 taaMoveMax), about 2%
+    private splatsSettling = 0;
 
     private onFrameEnd = () => {
         this.source.frameEnd();
@@ -1155,6 +1167,7 @@ class StochasticSplatRenderer {
                 this.app.renderNextFrame = true;
             });
         this.opacityOf = options.opacity ?? (() => 1);
+        this.effects = options.effects ?? null;
         this.modeName = options.mode ?? 'pixel';
         this.modeVariant = MODE_VARIANTS[this.modeName];
         this.variantText = options.variant ?? '';
@@ -1480,9 +1493,9 @@ class StochasticSplatRenderer {
         this.applyVariant();
     }
 
-    /** A splat's opacity changed: the next frame shows it within taaMoveMax frames. */
-    markOpacityChanged() {
-        this.opacityChanged = true;
+    /** A splat's opacity or an effect changed: the next frame shows it within taaMoveMax frames. */
+    markChanged() {
+        this.splatsSettling = 4 * this.variant.taaMoveMax;
     }
 
     /**
@@ -1739,8 +1752,8 @@ class StochasticSplatRenderer {
             }
         }
 
-        const sceneChanged = changed || this.opacityChanged;
-        this.opacityChanged = false;
+        const sceneChanged = changed || this.splatsSettling > 0;
+        if (this.splatsSettling > 0 && --this.splatsSettling > 0) this.requestFrame();
         for (let i = 0; i < count; i++) {
             const role = shared ? (i === 0 ? 'lead' : 'follow') : 'own';
             this.frameView(this.views[i], i, set, sceneChanged, viewOf(i), projectionOf(i), !!eyes, role, {
@@ -1987,11 +2000,21 @@ class StochasticSplatRenderer {
                 Math.abs(otherProjection.data[5]) * height * 0.5
             ];
             const antiAlias = this.antiAliasMode(set);
+            const effects = this.effects?.code() ?? null;
             const groups = this.source.dispatchPlan(set, this.numChunks);
             for (const group of groups) {
                 // a file with no node in the frustum has nothing to dispatch
                 if (group.fileIndex >= 0 && !this.anyNodeVisible(view, set.files[group.fileIndex].nodes)) continue;
-                const projector = this.ensureProjector(view, culling, coverage, warped, !!eye1, antiAlias, group);
+                const projector = this.ensureProjector(
+                    view,
+                    culling,
+                    coverage,
+                    warped,
+                    !!eye1,
+                    antiAlias,
+                    effects,
+                    group
+                );
                 this.source.bind(projector, group, set);
                 projector.setParameter('chunks', this.chunkBuffer!);
                 projector.setParameter('nodeVisible', view.nodeVisibleBuffer!);
@@ -2050,6 +2073,14 @@ class StochasticSplatRenderer {
                     'fileOpacity',
                     group.fileIndex >= 0 ? this.opacityOf(set.files[group.fileIndex].node) : 1
                 );
+                if (effects) {
+                    // the work-buffer source dispatches every file at once, so takes no effects
+                    projector.setParameter(
+                        'fileEffects',
+                        group.fileIndex >= 0 ? this.effects!.mask(set.files[group.fileIndex].node) : 0
+                    );
+                    projector.setParameter('effectData[0]', this.effects!.data());
+                }
                 Compute.calcDispatchSize(group.chunkCount, tmpVec2);
                 projector.setupDispatch(tmpVec2.x, tmpVec2.y, 1);
                 device.computeDispatch([projector], 'sse-splat-project');
@@ -2471,11 +2502,12 @@ class StochasticSplatRenderer {
         warp: boolean,
         stereo: boolean,
         antiAlias: AntiAliasMode,
+        effects: { key: string; wgsl: string } | null,
         group: DispatchGroup
     ) {
-        const sourceKey = this.source.shaderKey();
+        const sourceKey = `${this.source.shaderKey()}|${effects?.key ?? ''}`;
         if (this.projectorSourceKey !== sourceKey) {
-            // a different source: every specialisation and the bind group format go
+            // a different source or effect types: every specialisation and the bind group format go
             this.destroyProjector();
             this.projectorSourceKey = sourceKey;
         }
@@ -2483,7 +2515,7 @@ class StochasticSplatRenderer {
         const computeKey = `${key}:${group.fileIndex}`;
         const existing = view.projectorComputes.get(computeKey);
         if (existing) return existing;
-        const shader = this.ensureProjectorShader(key, occlusion, coverage, warp, stereo, antiAlias);
+        const shader = this.ensureProjectorShader(key, occlusion, coverage, warp, stereo, antiAlias, effects);
         const compute = new Compute(this.device, shader, 'sse-splat-project');
         view.projectorComputes.set(computeKey, compute);
         return compute;
@@ -2508,7 +2540,8 @@ class StochasticSplatRenderer {
         coverage: CoverageMode,
         warp: boolean,
         stereo: boolean,
-        antiAlias: AntiAliasMode
+        antiAlias: AntiAliasMode,
+        effects: { key: string; wgsl: string } | null
     ) {
         const existing = this.projectorShaders.get(key);
         if (existing) return existing;
@@ -2533,7 +2566,15 @@ class StochasticSplatRenderer {
         const shader = new Shader(device, {
             name: `sse-splat-project-${key}`,
             shaderLanguage: SHADERLANGUAGE_WGSL,
-            cshader: projectorWGSL(this.source.readChunk(fixed.length), occlusion, coverage, warp, stereo, antiAlias),
+            cshader: projectorWGSL(
+                this.source.readChunk(fixed.length),
+                occlusion,
+                coverage,
+                warp,
+                stereo,
+                antiAlias,
+                effects?.wgsl ?? null
+            ),
             cincludes: this.source.shaderIncludes(),
             cdefines: this.source.shaderDefines(),
             computeUniformBufferFormats: {
@@ -2583,7 +2624,13 @@ class StochasticSplatRenderer {
                     new UniformFormat('warpBaseEye1', UNIFORMTYPE_UINT),
                     new UniformFormat('antiAliasFilterSize', UNIFORMTYPE_FLOAT),
                     new UniformFormat('fileAntiAlias', UNIFORMTYPE_UINT),
-                    new UniformFormat('fileOpacity', UNIFORMTYPE_FLOAT)
+                    new UniformFormat('fileOpacity', UNIFORMTYPE_FLOAT),
+                    ...(effects
+                        ? [
+                              new UniformFormat('fileEffects', UNIFORMTYPE_UINT),
+                              new UniformFormat('effectData', UNIFORMTYPE_VEC4, this.effects!.data().length / 4)
+                          ]
+                        : [])
                 ])
             },
             computeBindGroupFormat: this.projectorBindGroupFormat

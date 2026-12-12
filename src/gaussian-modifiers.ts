@@ -1,0 +1,399 @@
+// Splat opacity and volume effects: one system modifying gaussians (gaussian-modifiers-design.md).
+// Nothing is installed until a splat is shown at an opacity between 0 and 1 or an effect is in
+// use, so a document with neither renders exactly as before.
+//
+// The engine's renderer draws every splat with one material, so per element and per effect values
+// are looked up by a tag on each gaussian: a copy-stage modifier on each splat writes its element's
+// index and a bit per effect whose volume it may be in into an extra work-buffer stream as its
+// gaussians arrive (streamed detail levels inherit it), and a render-stage chunk applies the
+// element's opacity and the tagged effects every frame, with nothing copied again. An effect whose
+// volume moves or changes is tested in the render stage while it does, and tagged again once it
+// has rested a frame: copying on consecutive frames is ruinous on WebGL2.
+//
+// The stochastic renderer reads each file in place and dispatches per file, so it takes the
+// opacity per file (`opacityOf`) and tests the file's effects every frame (`direct`).
+//
+// Scaling each gaussian's alpha isn't a linear fade: where gaussians overlap, coverage holds near
+// solid until the opacity is low. `fadeScale` bends it closer to linear; a per-pixel screen-door,
+// which is linear by construction, can replace it without changing the rest.
+import { Mat4 } from 'playcanvas';
+import type { AppBase, GraphNode, GSplatComponent } from 'playcanvas';
+
+import { effectType } from './effects/registry';
+import type { EffectType } from './effects/registry';
+import {
+    DATA_SIZE,
+    EFFECT_VEC4S,
+    MAX_EFFECTS,
+    MAX_ELEMENTS,
+    SHAPE_CODES,
+    fadeScale,
+    copyGlsl,
+    copyWgsl,
+    directWgsl,
+    renderGlsl,
+    renderWgsl
+} from './effects/shaders';
+import { volumeFalloff } from './scene/volume-shape';
+import type { Effect, Volume } from './settings';
+
+/** PIXELFORMAT_RG32U, which the engine doesn't export by name in every build. */
+const PIXELFORMAT_RG32U = 43;
+
+/** WORKBUFFER_UPDATE_ONCE: a splat's gaussians copied again, once. */
+const WORKBUFFER_UPDATE_ONCE = 1;
+
+// the inputs to an effect's tags: its transform rows, shape and size, falloff and invert
+const TAG_INPUTS = 18;
+
+const inverse = new Mat4();
+
+/** What the stochastic renderer needs to apply effects in its projector. */
+type DirectEffects = {
+    /** The projector's effect code and a key naming it; null while no effect acts. */
+    code(): { key: string; wgsl: string } | null;
+    /** The effects acting on a splat entity's gaussians, a bit each. */
+    mask(node: GraphNode): number;
+    /** The effect data, `EFFECT_VEC4S` vec4s per effect. */
+    data(): Float32Array;
+};
+
+class GaussianModifiers {
+    private app: AppBase;
+
+    /** Every loaded splat by its element index: each needs its modifier once installed. */
+    private loaded: () => Iterable<[number, GSplatComponent]>;
+
+    /** A node's entity, by its index into `nodes`. */
+    private nodeEntity: (node: number) => GraphNode;
+
+    private installed = false;
+
+    /** The engine material is due its parameters. */
+    private dirty = false;
+
+    /** Each element's alpha scale, as the render stage reads it. */
+    private alpha = new Float32Array(MAX_ELEMENTS).fill(1);
+
+    /** Each splat entity's alpha scale, for the renderer that takes it per file. */
+    private byNode = new WeakMap<GraphNode, number>();
+
+    /** Each splat entity's element index, for the effects acting on it. */
+    private elementByNode = new WeakMap<GraphNode, number>();
+
+    /** The element index each component's modifier writes, once it has one. */
+    private elements = new WeakMap<GSplatComponent, number>();
+
+    private effects: Effect[] = [];
+
+    private volumes: Volume[] = [];
+
+    /** Effect strengths an animation or a `set` wrote. */
+    private strengths = new Map<number, number>();
+
+    /** The types in use, their index in this list the one in each effect's data. */
+    private types: EffectType[] = [];
+
+    /** The projector's effect code for the types in use; null with none. */
+    private directCode: { key: string; wgsl: string } | null = null;
+
+    /** The effects in use (a known type in a volume of a known shape), a bit each. */
+    private used = 0;
+
+    /** The effects in use with any strength. */
+    private active = 0;
+
+    /** The effects tested in the render stage while they move or change, their tags stale. */
+    private live = 0;
+
+    /** Frames each live effect has rested. */
+    private rested = new Int32Array(MAX_EFFECTS);
+
+    /** The effect data now, for the render stage and the stochastic renderer. */
+    private data = new Float32Array(DATA_SIZE * 4);
+
+    /** The effect data as gaussians were last tagged with, for the copy stage. */
+    private tagData = new Float32Array(DATA_SIZE * 4);
+
+    /** Each effect's tag inputs last frame, to see it move or change. */
+    private tagInputs = new Float32Array(MAX_EFFECTS * TAG_INPUTS);
+
+    /** Each element's effects, a bit each (all of them for one past `MAX_ELEMENTS`). */
+    private elementEffects = new Float32Array(MAX_ELEMENTS);
+
+    /** Each element's effects last frame. */
+    private prevElementEffects = new Float32Array(MAX_ELEMENTS);
+
+    /** Called when what's drawn changes, for a renderer whose history must know. */
+    onChange: (() => void) | null = null;
+
+    /** For the stochastic renderer's projector. */
+    readonly direct: DirectEffects = {
+        code: () => this.directCode,
+        mask: (node) => {
+            const element = this.elementByNode.get(node);
+            if (element === undefined) return 0;
+            return this.active & (element < MAX_ELEMENTS ? this.elementEffects[element] : this.used);
+        },
+        data: () => this.data
+    };
+
+    constructor(
+        app: AppBase,
+        loaded: () => Iterable<[number, GSplatComponent]>,
+        nodeEntity: (node: number) => GraphNode
+    ) {
+        this.app = app;
+        this.loaded = loaded;
+        this.nodeEntity = nodeEntity;
+        // after the frame's animations have placed the volumes, before it draws
+        app.on('prerender', this.update, this);
+    }
+
+    destroy() {
+        this.app.off('prerender', this.update, this);
+    }
+
+    /**
+     * Shows a splat element at an opacity.
+     *
+     * @param index - Index into `elements.splat`.
+     * @param opacity - 0 to 1; 0 is the caller's to hide by disabling the entity.
+     * @param component - The element's splat, if it has loaded; each loaded one is shown here once
+     * it has loaded, so its gaussians are tagged with its index.
+     */
+    setOpacity(index: number, opacity: number, component: GSplatComponent | null) {
+        const scale = fadeScale(opacity);
+        if (scale < 1 && opacity > 0) this.install();
+        const node = component?.entity;
+        const changed =
+            (index < MAX_ELEMENTS && this.alpha[index] !== scale) || (node && this.byNode.get(node) !== scale);
+        if (node) {
+            this.byNode.set(node, scale);
+            this.elementByNode.set(node, index);
+        }
+        if (index < MAX_ELEMENTS) this.alpha[index] = scale;
+        if (this.installed && component) this.attach(index, component);
+        if (changed) this.changed();
+    }
+
+    /**
+     * A splat entity's alpha scale; 1 for one never shown at a lower opacity.
+     *
+     * @param node - The entity a splat's files belong to.
+     * @returns The scale its gaussians' alpha draws with.
+     */
+    opacityOf(node: GraphNode) {
+        return this.byNode.get(node) ?? 1;
+    }
+
+    /**
+     * The document's effects and the volumes they act in. Those past `MAX_EFFECTS`, of an unknown
+     * type, or in a volume of an unknown shape do nothing.
+     *
+     * @param effects - `elements.effect`.
+     * @param volumes - `elements.volume`.
+     */
+    setEffects(effects: Effect[], volumes: Volume[]) {
+        this.effects = effects;
+        this.volumes = volumes;
+        const types: EffectType[] = [];
+        let used = 0;
+        this.data.fill(0);
+        effects.slice(0, MAX_EFFECTS).forEach((effect, k) => {
+            const type = effectType(effect.type);
+            const volume = volumes[effect.volume];
+            const shape = volume ? SHAPE_CODES[volume.shape] : undefined;
+            if (!type || !volume || shape === undefined) return;
+            used |= 1 << k;
+            if (!types.includes(type)) types.push(type);
+            const b = (k * EFFECT_VEC4S + 3) * 4;
+            const size =
+                volume.shape === 'box'
+                    ? volume.halfExtents
+                    : volume.shape === 'sphere'
+                      ? [volume.radius, 0, 0]
+                      : [volume.radius, volume.height, 0];
+            this.data.set([shape, size[0], size[1], size[2]], b);
+            this.data.set([0, volumeFalloff(volume), effect.invert ? 1 : 0, types.indexOf(type)], b + 4);
+        });
+        this.used = used;
+        // each element's effects: those not limited to some splats, and those naming it
+        for (let i = 0; i < MAX_ELEMENTS; i++) {
+            let mask = 0;
+            for (let k = 0; k < MAX_EFFECTS; k++) {
+                const splats = effects[k]?.splats;
+                if (used & (1 << k) && (!splats || splats.includes(i))) mask |= 1 << k;
+            }
+            this.elementEffects[i] = mask;
+        }
+        const typesChanged = types.length !== this.types.length || types.some((t, i) => t !== this.types[i]);
+        this.types = types;
+        if (typesChanged) {
+            this.directCode = types.length
+                ? { key: `fx-${types.map((t) => t.name).join('-')}`, wgsl: directWgsl(types) }
+                : null;
+        }
+        this.writeStrengths();
+        if (used) this.install();
+        if (this.installed && typesChanged) this.setRenderChunk();
+        this.update();
+        this.changed();
+    }
+
+    /**
+     * Shows an effect at a strength an animation or a `set` wrote.
+     *
+     * @param index - Index into `elements.effect`.
+     * @param strength - 0 to 1.
+     */
+    setStrength(index: number, strength: number) {
+        this.strengths.set(index, strength);
+        this.writeStrengths();
+        this.changed();
+    }
+
+    /**
+     * An effect's strength as shown.
+     *
+     * @param index - Index into `elements.effect`.
+     * @returns The strength an animation or a `set` wrote, else the effect's own.
+     */
+    strength(index: number) {
+        return this.strengths.get(index) ?? this.effects[index]?.strength ?? 1;
+    }
+
+    /** Every effect back at its own strength. */
+    clearStrengths() {
+        this.strengths.clear();
+        this.writeStrengths();
+        this.changed();
+    }
+
+    private writeStrengths() {
+        let active = 0;
+        for (let k = 0; k < MAX_EFFECTS; k++) {
+            const strength = this.used & (1 << k) ? this.strength(k) : 0;
+            this.data[(k * EFFECT_VEC4S + 4) * 4] = strength;
+            if (strength > 0) active |= 1 << k;
+        }
+        this.active = active;
+    }
+
+    private changed() {
+        this.dirty = true;
+        this.app.renderNextFrame = true;
+        this.onChange?.();
+    }
+
+    // Each frame: the volumes' transforms; an effect whose tag inputs changed tested live, and
+    // tagged again once it has rested a frame; the material's parameters if anything changed
+    private update() {
+        if (!this.installed) return;
+        if (this.used) {
+            for (const [index, component] of this.loaded()) this.elementByNode.set(component.entity, index);
+        }
+        let moved = 0;
+        for (let k = 0; k < MAX_EFFECTS; k++) {
+            if (!(this.used & (1 << k))) continue;
+            const volume = this.volumes[this.effects[k].volume];
+            inverse.copy(this.nodeEntity(volume.node).getWorldTransform()).invert();
+            const m = inverse.data;
+            const b = k * EFFECT_VEC4S * 4;
+            for (let row = 0; row < 3; row++) {
+                this.data.set([m[row], m[4 + row], m[8 + row], m[12 + row]], b + row * 4);
+            }
+            // the transform rows and the shape, then the falloff and invert
+            const inputs = k * TAG_INPUTS;
+            for (let i = 0; i < 16; i++) moved |= this.compare(inputs + i, this.data[b + i]) << k;
+            moved |= this.compare(inputs + 16, this.data[b + 17]) << k;
+            moved |= this.compare(inputs + 17, this.data[b + 18]) << k;
+        }
+        for (let i = 0; i < MAX_ELEMENTS; i++) {
+            moved |= this.elementEffects[i] ^ this.prevElementEffects[i];
+            this.prevElementEffects[i] = this.elementEffects[i];
+        }
+        moved &= this.used;
+        this.live = (this.live | moved) & this.used;
+        let retag = false;
+        for (let k = 0; k < MAX_EFFECTS; k++) {
+            const bit = 1 << k;
+            if (!(this.live & bit)) continue;
+            if (moved & bit) {
+                this.rested[k] = 0;
+                continue;
+            }
+            this.rested[k]++;
+            // tagged again the frame it rests, and tested live for that frame, until the copy lands
+            if (this.rested[k] === 1) retag = true;
+            else this.live &= ~bit;
+        }
+        if (retag) {
+            this.tagData.set(this.data);
+            for (const [index, component] of this.loaded()) {
+                this.attach(index, component);
+                component.workBufferUpdate = WORKBUFFER_UPDATE_ONCE;
+            }
+        }
+        if (moved) this.dirty = true;
+        if (this.live) {
+            this.app.renderNextFrame = true;
+            this.dirty = true;
+        }
+        if (this.dirty) {
+            this.dirty = false;
+            const material = this.app.scene.gsplat.material;
+            material.setParameter('uSplatAlpha[0]', this.alpha);
+            material.setParameter('uSplatEffects[0]', this.elementEffects);
+            material.setParameter('uEffectActive', this.active);
+            material.setParameter('uEffectLive', this.live);
+            material.setParameter('uEffectData[0]', this.data);
+            material.update();
+            if (moved) this.onChange?.();
+        }
+    }
+
+    // 1 if a tag input changed, and keeps it
+    private compare(i: number, value: number) {
+        if (this.tagInputs[i] === value) return 0;
+        this.tagInputs[i] = value;
+        return 1;
+    }
+
+    // The tag stream, the render-stage chunk and every loaded splat's modifier, once: a splat
+    // copied without one would read another element's opacity
+    private install() {
+        if (this.installed) return;
+        this.installed = true;
+        this.app.scene.gsplat.format.addExtraStreams([{ name: 'splatTag', format: PIXELFORMAT_RG32U }]);
+        this.setRenderChunk();
+        for (const [index, component] of this.loaded()) this.attach(index, component);
+        this.dirty = true;
+    }
+
+    private setRenderChunk() {
+        const material = this.app.scene.gsplat.material;
+        material.shaderChunks.glsl.set('gsplatModifyVS', renderGlsl(this.types));
+        material.shaderChunks.wgsl.set('gsplatModifyVS', renderWgsl(this.types));
+        this.dirty = true;
+    }
+
+    // A component's modifier, tagging its gaussians with its element and effects as they're
+    // copied; copied again here only when its index changes
+    private attach(index: number, component: GSplatComponent) {
+        component.setParameter('uEffectCandidates', index < MAX_ELEMENTS ? this.elementEffects[index] : this.used);
+        component.setParameter('uEffectData[0]', this.tagData);
+        const had = this.elements.get(component);
+        if (had === index) return;
+        this.elements.set(component, index);
+        component.setParameter('uSplatElement', index);
+        if (had === undefined) {
+            component.setWorkBufferModifier({ glsl: copyGlsl, wgsl: copyWgsl });
+        } else {
+            component.workBufferUpdate = WORKBUFFER_UPDATE_ONCE;
+        }
+    }
+}
+
+export { GaussianModifiers };
+export type { DirectEffects };

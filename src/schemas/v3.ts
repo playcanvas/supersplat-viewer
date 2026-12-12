@@ -232,15 +232,18 @@ type Volume = Named & {
     );
 
 /**
- * A built-in effect animating the gaussians whose centres are inside `volume`. Unknown types are
- * ignored, so new effects are additive. Per-type parameters are defined after the effects
- * performance spike; unknown fields are ignored, so adding them is backward compatible.
+ * A built-in effect on the gaussians whose centres are inside `volume`, at full weight inside it
+ * and fading to nothing over the volume's `falloff` beyond it. Unknown types are ignored, so new
+ * effects are additive; each type's own values are fields beside these.
  */
 type Effect = Named & {
     volume: number;
-    type: 'leaves' | 'grass' | 'water' | 'flag';
+    /** `hide` fades the gaussians out. */
+    type: 'hide';
     /** 0..1, default 1. Animatable. */
     strength?: number;
+    /** Acts on the gaussians outside the volume instead; default false. */
+    invert?: boolean;
     /** Splats (indices into `elements.splat`) it applies to. Absent: every splat it overlaps. */
     splats?: number[];
 };
@@ -498,7 +501,7 @@ const UNIT_VALUES = new Set(['fade', 'opacity', 'gain', 'strength', 'cloudCovera
 // What this viewer supports, for the strict check. Shape validation accepts unknown names so new
 // features are additive; publishing checks against these so an older viewer can't silently drop one
 const ELEMENT_TYPES = ['splat', 'camera', 'sound', 'collision', 'volume', 'effect', 'annotation'];
-const EFFECT_TYPES = ['leaves', 'grass', 'water', 'flag'];
+const EFFECT_TYPES = ['hide'];
 const VOLUME_SHAPES = ['box', 'sphere', 'capsule', 'cylinder', 'cone'];
 const GSPLAT_FORMATS = ['sog', 'streamed-sog', 'ply', 'spz', 'lcc2', 'gsaf'];
 const ACTIONS = [
@@ -841,6 +844,7 @@ const validateEffect = (data: unknown, path: string): Effect => {
     assertIndex(obj.volume, `${path}.volume`);
     assertString(obj.type, `${path}.type`);
     if (obj.strength !== undefined) assertUnit(obj.strength, `${path}.strength`);
+    if (obj.invert !== undefined) assertBoolean(obj.invert, `${path}.invert`);
     validateList(obj.splats, `${path}.splats`, assertIndex);
     return data as Effect;
 };

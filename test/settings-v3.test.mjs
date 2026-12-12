@@ -78,8 +78,8 @@ describe('validateV3', () => {
                 }
             ],
             effect: [
-                { volume: 0, type: 'leaves', strength: 0.5, splats: [0] },
-                { volume: 0, type: 'grass' }
+                { volume: 0, type: 'hide', strength: 0.5, splats: [0] },
+                { volume: 0, type: 'hide', invert: true }
             ],
             annotation: [
                 {
@@ -511,6 +511,18 @@ describe('validateV3', () => {
         'effect strength > 1',
         mod((s) => {
             el(s).effect[0].strength = 2;
+        })
+    );
+    expectErr(
+        'effect invert not a boolean',
+        mod((s) => {
+            el(s).effect[1].invert = 1;
+        })
+    );
+    expectStrictErr(
+        'placeholder effect type',
+        mod((s) => {
+            el(s).effect[1].type = 'leaves';
         })
     );
     expectOk(

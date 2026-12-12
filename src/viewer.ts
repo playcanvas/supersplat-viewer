@@ -46,6 +46,7 @@ import { nearlyEquals } from './core/math';
 import { DebugPanel } from './debug';
 import { FrameGate } from './frame-gate';
 import { initFullscreen } from './fullscreen';
+import { GaussianModifiers } from './gaussian-modifiers';
 import type { GsafPlayer } from './gsaf/gsaf-player';
 import { TAP_EPSILON } from './input/shared';
 import { InputController } from './input-controller';
@@ -71,7 +72,6 @@ import type {
     TrackTarget,
     Volume
 } from './settings';
-import { SplatOpacity } from './splat-opacity';
 import type { CaptureOptions, Config, EventSource, Global, XrMode } from './types';
 import { VoxelDebugOverlay } from './voxel-debug-overlay';
 import { initXr } from './xr';
@@ -499,8 +499,8 @@ class Viewer {
     /** Draws the fade of the camera the view is through. */
     private fade: CameraFade;
 
-    /** Draws each splat at its opacity. */
-    private opacity: SplatOpacity;
+    /** Draws each splat at its opacity, and the effects in volumes. */
+    private modifiers: GaussianModifiers;
 
     /** Resolves once the first image skybox has loaded or failed; the reveal waits for it. */
     private skyboxReady: Promise<void> = initialSkyboxReady;
@@ -642,12 +642,16 @@ class Viewer {
         this.onDestroy(() => this.graph.destroy());
         this.fade = new CameraFade(app, camera.camera);
         this.onDestroy(() => this.fade.destroy());
-        this.opacity = new SplatOpacity(app, () =>
-            this.splats.flatMap((slot, index): [number, GSplatComponent][] =>
-                slot.loaded?.entity.gsplat ? [[index, slot.loaded.entity.gsplat]] : []
-            )
+        this.modifiers = new GaussianModifiers(
+            app,
+            () =>
+                this.splats.flatMap((slot, index): [number, GSplatComponent][] =>
+                    slot.loaded?.entity.gsplat ? [[index, slot.loaded.entity.gsplat]] : []
+                ),
+            (node) => this.graph.entity(node)
         );
-        this.opacity.onChange = () => this.splatRenderer?.markOpacityChanged();
+        this.onDestroy(() => this.modifiers.destroy());
+        this.modifiers.onChange = () => this.splatRenderer?.markChanged();
         this.player = new AnimationPlayer(
             (target, name, value) => this.writeValue(target, name, value),
             (target, name) => this.readValue(target, name)
@@ -1299,7 +1303,8 @@ class Viewer {
                     mode: quality.stochasticMode,
                     variant: config.variant,
                     requestFrame: () => this.frameGate.request(),
-                    opacity: (node) => this.opacity.of(node)
+                    opacity: (node) => this.modifiers.opacityOf(node),
+                    effects: this.modifiers.direct
                 });
             }
         }
@@ -1450,13 +1455,14 @@ class Viewer {
     }
 
     // The values animations write, back to the document's: the sky, the fog distance, each
-    // splat's opacity and sequence time, each node's transform, each camera's fade. Nothing is
-    // previewed after
+    // splat's opacity and sequence time, each effect's strength, each node's transform, each
+    // camera's fade. Nothing is previewed after
     private restoreValues() {
         this.previewing = null;
         this.previewThrough = null;
         this.animatedFade.clear();
         this.animatedOpacity.clear();
+        this.modifiers.clearStrengths();
         this.global.app.renderNextFrame = true;
         this.graph.restore();
         this.animatedSky = {};
@@ -1985,6 +1991,10 @@ class Viewer {
 
         // volumes added or removed: which the camera is in starts over, as entries' runtime state does
         if ((prevElements?.volume?.length ?? 0) !== (elements?.volume?.length ?? 0)) this.volumesInside.clear();
+        // the effects, and the volumes they act in
+        if (!prev || prevElements?.effect !== elements?.effect || prevElements?.volume !== elements?.volume) {
+            this.modifiers.setEffects(elements?.effect ?? [], elements?.volume ?? []);
+        }
 
         if (!prev || prev.animations !== next.animations) {
             const animations = next.animations ?? [];
@@ -2043,6 +2053,8 @@ class Viewer {
             }
         } else if ('node' in target) {
             this.graph.setAnimated(target.node, name, value);
+        } else if ('effect' in target && name === 'strength') {
+            this.modifiers.setStrength(target.effect, value[0]);
         } else if ('camera' in target && name === 'fade') {
             this.animatedFade.set(target.camera, value[0]);
         } else if ('setting' in target) {
@@ -2054,7 +2066,7 @@ class Viewer {
                 this.applyFog();
             }
         }
-        // sound gain and effect strength land with their phases
+        // sound gain lands with its phase
     }
 
     // A value as the scene shows it now, for a `set` to move from; null for one the viewer
@@ -2072,6 +2084,7 @@ class Viewer {
             return name === 'time' && sequence ? [sequence.time] : null;
         }
         if ('node' in target) return this.graph.animatedValue(target.node, name);
+        if ('effect' in target) return name === 'strength' ? [this.modifiers.strength(target.effect)] : null;
         if ('camera' in target) return name === 'fade' ? [this.animatedFade.get(target.camera) ?? 0] : null;
         if ('setting' in target) {
             if (target.setting === 'background.skybox' && name in SKY_DEFAULTS) {
@@ -2194,7 +2207,7 @@ class Viewer {
         const opacity = this.animatedOpacity.get(index) ?? this.settings.elements?.splat?.[index]?.opacity ?? 1;
         const entity = this.splats[index]?.loaded?.entity ?? null;
         if (entity) entity.enabled = opacity > 0;
-        this.opacity.set(index, opacity, entity?.gsplat ?? null);
+        this.modifiers.setOpacity(index, opacity, entity?.gsplat ?? null);
     }
 
     /**
