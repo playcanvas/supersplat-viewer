@@ -10,13 +10,16 @@
 // volume moves or changes is tested in the render stage while it does, and tagged again once it
 // has rested a frame: copying on consecutive frames is ruinous on WebGL2.
 //
+// Per element and per effect values reach the render stage, and the effect data the copy stage, in
+// RGBA32F textures rather than uniform arrays, whose space WebGL2 guarantees little of.
+//
 // The stochastic renderer reads each file in place and dispatches per file, so it takes the
 // opacity per file (`opacityOf`) and tests the file's effects every frame (`direct`).
 //
 // Scaling each gaussian's alpha isn't a linear fade: where gaussians overlap, coverage holds near
 // solid until the opacity is low. `fadeScale` bends it closer to linear; a per-pixel screen-door,
 // which is linear by construction, can replace it without changing the rest.
-import { Mat4 } from 'playcanvas';
+import { ADDRESS_CLAMP_TO_EDGE, FILTER_NEAREST, Mat4, PIXELFORMAT_RGBA32F, Texture } from 'playcanvas';
 import type { AppBase, GraphNode, GSplatComponent } from 'playcanvas';
 
 import { effectType } from './effects/registry';
@@ -27,6 +30,7 @@ import {
     MAX_EFFECTS,
     MAX_ELEMENTS,
     SHAPE_CODES,
+    TEXTURE_WIDTH,
     fadeScale,
     copyGlsl,
     copyWgsl,
@@ -47,6 +51,26 @@ const WORKBUFFER_UPDATE_ONCE = 1;
 const TAG_INPUTS = 18;
 
 const inverse = new Mat4();
+
+// An RGBA32F texture of `rows` rows of `TEXTURE_WIDTH` texels, read texel by texel
+const dataTexture = (app: AppBase, name: string, rows: number) =>
+    new Texture(app.graphicsDevice, {
+        name,
+        width: TEXTURE_WIDTH,
+        height: rows,
+        format: PIXELFORMAT_RGBA32F,
+        mipmaps: false,
+        minFilter: FILTER_NEAREST,
+        magFilter: FILTER_NEAREST,
+        addressU: ADDRESS_CLAMP_TO_EDGE,
+        addressV: ADDRESS_CLAMP_TO_EDGE
+    });
+
+// Writes values into a texture from its first texel
+const upload = (texture: Texture, values: Float32Array) => {
+    texture.lock().set(values);
+    texture.unlock();
+};
 
 /** What the stochastic renderer needs to apply effects in its projector. */
 type DirectEffects = {
@@ -124,6 +148,18 @@ class GaussianModifiers {
     /** Each element's effects last frame. */
     private prevElementEffects = new Float32Array(MAX_ELEMENTS);
 
+    /** Each element's texel (alpha scale, effects), for the render stage. */
+    private splatTex: Texture | null = null;
+
+    /** `data`, for the render stage. */
+    private effectTex: Texture | null = null;
+
+    /** `tagData`, for the copy stage. */
+    private tagTex: Texture | null = null;
+
+    /** The element texels, built from `alpha` and `elementEffects`. */
+    private splatTexels = new Float32Array(MAX_ELEMENTS * 4);
+
     /** Called when what's drawn changes, for a renderer whose history must know. */
     onChange: (() => void) | null = null;
 
@@ -152,6 +188,9 @@ class GaussianModifiers {
 
     destroy() {
         this.app.off('prerender', this.update, this);
+        this.splatTex?.destroy();
+        this.effectTex?.destroy();
+        this.tagTex?.destroy();
     }
 
     /**
@@ -330,6 +369,7 @@ class GaussianModifiers {
         }
         if (retag) {
             this.tagData.set(this.data);
+            upload(this.tagTex!, this.tagData);
             for (const [index, component] of this.loaded()) {
                 this.attach(index, component);
                 component.workBufferUpdate = WORKBUFFER_UPDATE_ONCE;
@@ -342,12 +382,17 @@ class GaussianModifiers {
         }
         if (this.dirty) {
             this.dirty = false;
+            for (let i = 0; i < MAX_ELEMENTS; i++) {
+                this.splatTexels[i * 4] = this.alpha[i];
+                this.splatTexels[i * 4 + 1] = this.elementEffects[i];
+            }
+            upload(this.splatTex!, this.splatTexels);
+            upload(this.effectTex!, this.data);
             const material = this.app.scene.gsplat.material;
-            material.setParameter('uSplatAlpha[0]', this.alpha);
-            material.setParameter('uSplatEffects[0]', this.elementEffects);
+            material.setParameter('uSplatTex', this.splatTex!);
             material.setParameter('uEffectActive', this.active);
             material.setParameter('uEffectLive', this.live);
-            material.setParameter('uEffectData[0]', this.data);
+            material.setParameter('uEffectTex', this.effectTex!);
             material.update();
             if (moved) this.onChange?.();
         }
@@ -365,6 +410,10 @@ class GaussianModifiers {
     private install() {
         if (this.installed) return;
         this.installed = true;
+        this.splatTex = dataTexture(this.app, 'SplatModifierElements', MAX_ELEMENTS / TEXTURE_WIDTH);
+        this.effectTex = dataTexture(this.app, 'SplatModifierEffects', Math.ceil(DATA_SIZE / TEXTURE_WIDTH));
+        this.tagTex = dataTexture(this.app, 'SplatModifierTags', Math.ceil(DATA_SIZE / TEXTURE_WIDTH));
+        upload(this.tagTex, this.tagData);
         this.app.scene.gsplat.format.addExtraStreams([{ name: 'splatTag', format: PIXELFORMAT_RG32U }]);
         this.setRenderChunk();
         for (const [index, component] of this.loaded()) this.attach(index, component);
@@ -382,7 +431,7 @@ class GaussianModifiers {
     // copied; copied again here only when its index changes
     private attach(index: number, component: GSplatComponent) {
         component.setParameter('uEffectCandidates', index < MAX_ELEMENTS ? this.elementEffects[index] : this.used);
-        component.setParameter('uEffectData[0]', this.tagData);
+        component.setParameter('uEffectTex', this.tagTex!);
         const had = this.elements.get(component);
         if (had === index) return;
         this.elements.set(component, index);

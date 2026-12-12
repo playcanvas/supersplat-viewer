@@ -4,7 +4,13 @@
 // element's opacity and the tagged effects every frame, and the same effects for the stochastic
 // renderer's projector, which tests the volumes every frame instead of reading tags.
 //
-// Every effect's data is 7 vec4s in one array, `EFFECT_VEC4S` apart:
+// The engine's renderer reads its data from RGBA32F textures, a texel a vec4, `TEXTURE_WIDTH`
+// texels to a row, rather than uniform arrays, whose space WebGL2 guarantees little of: each
+// element's texel in one (its alpha scale, then its effects as a bit mask), the effects' data in
+// another. The projector reads the same effect data from its uniform buffer. Each stage reads an
+// effect vec4 by index through `effectVec`.
+//
+// Every effect's data is 7 vec4s, `EFFECT_VEC4S` apart:
 //   0..2  the volume's world-to-node transform, as rows
 //   3     shape (0 box, 1 sphere, 2 capsule, 3 cylinder, 4 cone), then its size: half extents, or
 //         radius and height
@@ -15,8 +21,11 @@ import type { EffectType } from './registry';
 /** Effects with their own bit in a gaussian's tag; later ones are ignored. */
 const MAX_EFFECTS = 16;
 
+/** Texels to a row of the data textures. */
+const TEXTURE_WIDTH = 256;
+
 /** Elements with their own opacity and effect list; later ones are opaque and take every effect. */
-const MAX_ELEMENTS = 128;
+const MAX_ELEMENTS = TEXTURE_WIDTH * 4;
 
 const EFFECT_VEC4S = 7;
 
@@ -39,7 +48,7 @@ const fadeScale = (t: number) => (t >= 1 ? 1 : t <= 0 ? 0 : Math.exp(-5 * (1 - t
 
 // --- shared: the volume distance (the same as `volumeDistance`), weight and candidate test ---
 
-const preludeGlsl = (data: string) => /* glsl */ `
+const preludeGlsl = /* glsl */ `
 float fadeScale(float t) {
     return t >= 1.0 ? 1.0 : (t <= 0.0 ? 0.0 : exp(-5.0 * (1.0 - t)));
 }
@@ -47,8 +56,8 @@ float fadeScale(float t) {
 float effectDistance(int k, vec3 world) {
     int b = k * ${EFFECT_VEC4S};
     vec4 p = vec4(world, 1.0);
-    vec3 q = vec3(dot(${data}[b], p), dot(${data}[b + 1], p), dot(${data}[b + 2], p));
-    vec4 shape = ${data}[b + 3];
+    vec3 q = vec3(dot(effectVec(b), p), dot(effectVec(b + 1), p), dot(effectVec(b + 2), p));
+    vec4 shape = effectVec(b + 3);
     vec3 s = shape.yzw;
     if (shape.x < 0.5) {
         vec3 a = abs(q) - s;
@@ -74,7 +83,7 @@ float effectDistance(int k, vec3 world) {
 
 // 1 inside, falling to 0 at the falloff distance beyond, inverted if the effect is, by its strength
 float effectWeight(int k, vec3 world) {
-    vec4 params = ${data}[k * ${EFFECT_VEC4S} + 4];
+    vec4 params = effectVec(k * ${EFFECT_VEC4S} + 4);
     float d = effectDistance(k, world);
     float w = d <= 0.0 ? 1.0 : (params.y > 0.0 ? clamp(1.0 - d / params.y, 0.0, 1.0) : 0.0);
     if (params.z > 0.5) w = 1.0 - w;
@@ -83,13 +92,13 @@ float effectWeight(int k, vec3 world) {
 
 // whether the effect can reach the point at some strength
 bool effectCandidate(int k, vec3 world) {
-    vec4 params = ${data}[k * ${EFFECT_VEC4S} + 4];
+    vec4 params = effectVec(k * ${EFFECT_VEC4S} + 4);
     float d = effectDistance(k, world);
     return params.z > 0.5 ? d > 0.0 : d <= params.y;
 }
 `;
 
-const preludeWgsl = (data: string) => /* wgsl */ `
+const preludeWgsl = /* wgsl */ `
 fn fadeScale(t: f32) -> f32 {
     if (t >= 1.0) {
         return 1.0;
@@ -100,8 +109,8 @@ fn fadeScale(t: f32) -> f32 {
 fn effectDistance(k: u32, world: vec3f) -> f32 {
     let b = k * ${EFFECT_VEC4S}u;
     let p = vec4f(world, 1.0);
-    let q = vec3f(dot(${data}[b], p), dot(${data}[b + 1u], p), dot(${data}[b + 2u], p));
-    let shape = ${data}[b + 3u];
+    let q = vec3f(dot(effectVec(b), p), dot(effectVec(b + 1u), p), dot(effectVec(b + 2u), p));
+    let shape = effectVec(b + 3u);
     let s = shape.yzw;
     if (shape.x < 0.5) {
         let a = abs(q) - s;
@@ -128,7 +137,7 @@ fn effectDistance(k: u32, world: vec3f) -> f32 {
 }
 
 fn effectWeight(k: u32, world: vec3f) -> f32 {
-    let params = ${data}[k * ${EFFECT_VEC4S}u + 4u];
+    let params = effectVec(k * ${EFFECT_VEC4S}u + 4u);
     let d = effectDistance(k, world);
     var w = 0.0;
     if (d <= 0.0) {
@@ -143,7 +152,7 @@ fn effectWeight(k: u32, world: vec3f) -> f32 {
 }
 
 fn effectCandidate(k: u32, world: vec3f) -> bool {
-    let params = ${data}[k * ${EFFECT_VEC4S}u + 4u];
+    let params = effectVec(k * ${EFFECT_VEC4S}u + 4u);
     let d = effectDistance(k, world);
     return select(d <= params.y, d > 0.0, params.z > 0.5);
 }
@@ -151,7 +160,7 @@ fn effectCandidate(k: u32, world: vec3f) -> bool {
 
 // --- the effects applied, per stage: each type's bodies, and a loop over the tagged effects ---
 
-const opacityGlsl = (types: readonly EffectType[], data: string) => {
+const opacityGlsl = (types: readonly EffectType[]) => {
     const fns = types
         .map((t, i) =>
             t.opacity
@@ -162,7 +171,7 @@ const opacityGlsl = (types: readonly EffectType[], data: string) => {
     const calls = types
         .map((t, i) =>
             t.opacity
-                ? `        if (kind == ${i}) alpha = fx${i}_opacity(alpha, w, ${data}[b + 5], ${data}[b + 6]);\n`
+                ? `        if (kind == ${i}) alpha = fx${i}_opacity(alpha, w, effectVec(b + 5), effectVec(b + 6));\n`
                 : ''
         )
         .join('');
@@ -174,14 +183,14 @@ float applyEffectsOpacity(uint bits, vec3 p, float alpha) {
         float w = effectWeight(k, p);
         if (w <= 0.0) continue;
         int b = k * ${EFFECT_VEC4S};
-        int kind = int(${data}[b + 4].w + 0.5);
+        int kind = int(effectVec(b + 4).w + 0.5);
 ${calls}    }
     return alpha;
 }
 `;
 };
 
-const opacityWgsl = (types: readonly EffectType[], data: string) => {
+const opacityWgsl = (types: readonly EffectType[]) => {
     const fns = types
         .map((t, i) =>
             t.opacity
@@ -192,7 +201,7 @@ const opacityWgsl = (types: readonly EffectType[], data: string) => {
     const calls = types
         .map((t, i) =>
             t.opacity
-                ? `        if (kind == ${i}u) { a = fx${i}_opacity(a, w, ${data}[b + 5u], ${data}[b + 6u]); }\n`
+                ? `        if (kind == ${i}u) { a = fx${i}_opacity(a, w, effectVec(b + 5u), effectVec(b + 6u)); }\n`
                 : ''
         )
         .join('');
@@ -209,7 +218,7 @@ fn applyEffectsOpacity(bits: u32, p: vec3f, alpha: f32) -> f32 {
             continue;
         }
         let b = k * ${EFFECT_VEC4S}u;
-        let kind = u32(${data}[b + 4u].w + 0.5);
+        let kind = u32(effectVec(b + 4u).w + 0.5);
 ${calls}    }
     return a;
 }
@@ -228,14 +237,29 @@ fn modifySplatCenter(center: ptr<function, vec3f>) {}
 fn modifySplatRotationScale(originalCenter: vec3f, modifiedCenter: vec3f, rotation: ptr<function, vec4f>, scale: ptr<function, vec3f>) {}
 `;
 
+const effectTexGlsl = /* glsl */ `
+uniform highp sampler2D uEffectTex;
+vec4 effectVec(int i) {
+    uint u = uint(i);
+    return texelFetch(uEffectTex, ivec2(int(u % ${TEXTURE_WIDTH}u), int(u / ${TEXTURE_WIDTH}u)), 0);
+}
+`;
+
+const effectTexWgsl = /* wgsl */ `
+var uEffectTex: texture_2d<f32>;
+fn effectVec(i: u32) -> vec4f {
+    return textureLoad(uEffectTex, vec2i(i32(i % ${TEXTURE_WIDTH}u), i32(i / ${TEXTURE_WIDTH}u)), 0);
+}
+`;
+
 // Tags each gaussian as it's copied: its element, and a bit per effect it may be in. Takes the
 // splat's element (`uSplatElement`), the effects that act on it (`uEffectCandidates`, a bit mask)
-// and the effect data as of the last tagging
+// and the effect data as of the last tagging (`uEffectTex`)
 const copyGlsl = /* glsl */ `
 uniform float uSplatElement;
 uniform float uEffectCandidates;
-uniform vec4 uEffectData[${DATA_SIZE}];
-${preludeGlsl('uEffectData')}
+${effectTexGlsl}
+${preludeGlsl}
 ${EMPTY_GLSL}
 void modifySplatColor(vec3 center, inout vec4 color) {
     uint candidates = uint(uEffectCandidates);
@@ -252,8 +276,8 @@ void modifySplatColor(vec3 center, inout vec4 color) {
 const copyWgsl = /* wgsl */ `
 uniform uSplatElement: f32;
 uniform uEffectCandidates: f32;
-uniform uEffectData: array<vec4f, ${DATA_SIZE}>;
-${preludeWgsl('uniform.uEffectData')}
+${effectTexWgsl}
+${preludeWgsl}
 ${EMPTY_WGSL}
 fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
     let candidates = u32(uniform.uEffectCandidates);
@@ -271,24 +295,24 @@ fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
 
 // Every frame, on what's drawn: the element's opacity, then the effects tagged, except that an
 // effect being moved or reshaped (`uEffectLive`) is tested here instead, its tags being stale until
-// it rests and is tagged again. `uSplatAlpha` and `uSplatEffects` are per element, four to a vec4;
-// `uEffectActive` the effects with any strength
+// it rests and is tagged again. `uSplatTex` holds each element's texel (its alpha scale and its
+// effects), `uEffectTex` the effect data now; `uEffectActive` is the effects with any strength
 const renderGlsl = (types: readonly EffectType[]) => /* glsl */ `
-uniform vec4 uSplatAlpha[${MAX_ELEMENTS / 4}];
-uniform vec4 uSplatEffects[${MAX_ELEMENTS / 4}];
+uniform highp sampler2D uSplatTex;
 uniform float uEffectActive;
 uniform float uEffectLive;
-uniform vec4 uEffectData[${DATA_SIZE}];
-${preludeGlsl('uEffectData')}
-${opacityGlsl(types, 'uEffectData')}
+${effectTexGlsl}
+${preludeGlsl}
+${opacityGlsl(types)}
 ${EMPTY_GLSL}
 void modifySplatColor(vec3 center, inout vec4 color) {
     uvec4 tag = loadSplatTag();
     uint element = tag.x;
     uint candidates = ${(1 << MAX_EFFECTS) - 1}u;
     if (element < ${MAX_ELEMENTS}u) {
-        color.a *= uSplatAlpha[element >> 2u][element & 3u];
-        candidates = uint(uSplatEffects[element >> 2u][element & 3u]);
+        vec4 e = texelFetch(uSplatTex, ivec2(int(element % ${TEXTURE_WIDTH}u), int(element / ${TEXTURE_WIDTH}u)), 0);
+        color.a *= e.x;
+        candidates = uint(e.y);
     }
     uint live = uint(uEffectLive) & candidates;
     uint bits = tag.y & ~live;
@@ -303,13 +327,12 @@ void modifySplatColor(vec3 center, inout vec4 color) {
 `;
 
 const renderWgsl = (types: readonly EffectType[]) => /* wgsl */ `
-uniform uSplatAlpha: array<vec4f, ${MAX_ELEMENTS / 4}>;
-uniform uSplatEffects: array<vec4f, ${MAX_ELEMENTS / 4}>;
+var uSplatTex: texture_2d<f32>;
 uniform uEffectActive: f32;
 uniform uEffectLive: f32;
-uniform uEffectData: array<vec4f, ${DATA_SIZE}>;
-${preludeWgsl('uniform.uEffectData')}
-${opacityWgsl(types, 'uniform.uEffectData')}
+${effectTexWgsl}
+${preludeWgsl}
+${opacityWgsl(types)}
 ${EMPTY_WGSL}
 fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
     let tag = loadSplatTag();
@@ -317,8 +340,9 @@ fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
     var candidates = ${(1 << MAX_EFFECTS) - 1}u;
     var alpha = (*color).a;
     if (element < ${MAX_ELEMENTS}u) {
-        alpha = alpha * uniform.uSplatAlpha[element >> 2u][element & 3u];
-        candidates = u32(uniform.uSplatEffects[element >> 2u][element & 3u]);
+        let e = textureLoad(uSplatTex, vec2i(i32(element % ${TEXTURE_WIDTH}u), i32(element / ${TEXTURE_WIDTH}u)), 0);
+        alpha = alpha * e.x;
+        candidates = u32(e.y);
     }
     let live = u32(uniform.uEffectLive) & candidates;
     var bits = tag.y & ~live;
@@ -346,8 +370,11 @@ fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
  * @param types - The types in use, in the order their indices in the data name them.
  * @returns The WGSL.
  */
-const directWgsl = (types: readonly EffectType[]) =>
-    `${preludeWgsl('uniforms.effectData')}${opacityWgsl(types, 'uniforms.effectData')}`;
+const directWgsl = (types: readonly EffectType[]) => /* wgsl */ `
+fn effectVec(i: u32) -> vec4f {
+    return uniforms.effectData[i];
+}
+${preludeWgsl}${opacityWgsl(types)}`;
 
 export {
     DATA_SIZE,
@@ -355,6 +382,7 @@ export {
     MAX_EFFECTS,
     MAX_ELEMENTS,
     SHAPE_CODES,
+    TEXTURE_WIDTH,
     fadeScale,
     copyGlsl,
     copyWgsl,
