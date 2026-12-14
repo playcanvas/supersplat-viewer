@@ -679,6 +679,12 @@ describe('validateV3', () => {
         })
     );
     expectErr(
+        'tonemapping none, which v3 leaves to linear',
+        mod((s) => {
+            s.rendering.tonemapping = 'none';
+        })
+    );
+    expectErr(
         'bad tonemapping',
         mod((s) => {
             s.rendering.tonemapping = 'agx';

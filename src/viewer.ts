@@ -16,7 +16,6 @@ import {
     ShaderChunks,
     PIXELFORMAT_RGBA16F,
     PIXELFORMAT_RGBA32F,
-    TONEMAP_NONE,
     TONEMAP_LINEAR,
     TONEMAP_FILMIC,
     TONEMAP_HEJL,
@@ -287,7 +286,6 @@ type SplatSlot = {
 const box = new BoundingBox();
 
 const tonemapTable: Record<string, number> = {
-    none: TONEMAP_NONE,
     linear: TONEMAP_LINEAR,
     filmic: TONEMAP_FILMIC,
     hejl: TONEMAP_HEJL,

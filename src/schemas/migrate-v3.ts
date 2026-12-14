@@ -262,7 +262,8 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
         version: 3,
         assets,
         rendering: {
-            tonemapping: v2.tonemapping,
+            // `none` renders as `linear` does, the viewer's exposure being 1, so v3 has only `linear`
+            tonemapping: v2.tonemapping === 'none' ? 'linear' : v2.tonemapping,
             highPrecisionRendering: v2.highPrecisionRendering,
             postEffects: structuredClone(v2.postEffectSettings)
         },

@@ -383,7 +383,7 @@ type Fog = {
 
 /** How the scene is presented. */
 type Rendering = {
-    tonemapping: 'none' | 'linear' | 'filmic' | 'hejl' | 'aces' | 'aces2' | 'neutral';
+    tonemapping: 'linear' | 'filmic' | 'hejl' | 'aces' | 'aces2' | 'neutral';
     highPrecisionRendering: boolean;
     postEffects: PostEffects;
     /** Absent means no fog. */
@@ -468,7 +468,7 @@ type ExperienceSettingsV3 = {
     start?: Start;
 };
 
-const TONEMAPPING = ['none', 'linear', 'filmic', 'hejl', 'aces', 'aces2', 'neutral'] as const;
+const TONEMAPPING = ['linear', 'filmic', 'hejl', 'aces', 'aces2', 'neutral'] as const;
 const LOOP_MODES = ['none', 'repeat', 'pingpong'] as const;
 const INTERPOLATIONS = ['step', 'linear', 'spline'] as const;
 const CAMERA_MODES = ['orbit', 'fly', 'walk'] as const;

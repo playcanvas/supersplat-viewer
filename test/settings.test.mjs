@@ -278,8 +278,8 @@ describe('importSettings', () => {
         assert.throws(() => validateSettings(doc, { limits: true }), /fov/);
     });
 
-    it('keeps tonemapping at none, since it applies unconditionally', () => {
-        assert.strictEqual(importSettings(v1()).rendering.tonemapping, 'none');
+    it('makes tonemapping none linear, which renders the same at an exposure of 1', () => {
+        assert.strictEqual(importSettings(v1()).rendering.tonemapping, 'linear');
     });
 
     it('checks v1 fields the migration would coerce, before it coerces them', () => {

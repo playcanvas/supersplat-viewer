@@ -334,7 +334,7 @@ Mechanical and deterministic; v2 indices stay v3 indices. One top-level node wit
 
 | v2 | v3 |
 | --- | --- |
-| `tonemapping`, `highPrecisionRendering`, `postEffectSettings` | `rendering.*`, `rendering.postEffects` |
+| `tonemapping`, `highPrecisionRendering`, `postEffectSettings` | `rendering.*`, `rendering.postEffects`; `tonemapping: 'none'` becomes `'linear'`, which renders the same (the viewer's exposure is 1), so v3 has no `none` |
 | bootstrap `skyboxUrl` | `assets.image[0]` + `background.skybox: { type: 'image', image: 0 }` |
 | `soundUrl` | `assets.audio[0]` + `elements.sound[0]` with no node or distance (non-spatial), `gain: 1`, not looping (v1.44.0 played it once), autoplay (from the first click, as v1.44.0) |
 | bootstrap `contentUrl` | `assets.gsplat[0]`, its `format` read from the url's extension (the only place a format is inferred, once, at migration): `lod-meta.json` is streamed SOG, any other `.json` or `.sog` is SOG, then `.ply`, `.spz`, `.lcc2`, `.gsaf`, the formats v1.44.0 loads. Plus `elements.splat[0]` on node 0, opacity 1 |
@@ -415,9 +415,8 @@ Prerequisites: the shared control API (phase 3c) completes; the React binding is
 2. **Residency:** decided for phase 6: hidden (`opacity: 0`) splats are loaded and kept, and count in the bounds, so switching to one is instant and the framing doesn't jump. Revisit with phase 7's runtime opacity if memory says otherwise.
 3. **"Full detail" for captures** of streamed content: what a capture waits for, and for how long.
 4. **Engine checks:** fog in the `CameraFrame` override and the stochastic renderer; opacity and effects on the stochastic renderer's direct path, which bypasses the work buffer; the dynamic sky in XR.
-5. **Editor `tonemapping: 'none'`:** deliberate, or adopt the shared default (`'linear'`)?
-6. **Bound camera `fov` values in tracks** to `CAMERA_FOV_RANGE`? Only together with the monorepo, after checking published animations.
-7. **Legacy `window.*` hooks:** keep until thumbnail and telemetry consumers have a supported migration.
+5. **Bound camera `fov` values in tracks** to `CAMERA_FOV_RANGE`? Only together with the monorepo, after checking published animations.
+6. **Legacy `window.*` hooks:** keep until thumbnail and telemetry consumers have a supported migration.
 
 ## 9. Out of scope
 
