@@ -77,7 +77,7 @@ describe('validateV3', () => {
                 }
             ],
             effect: [
-                { volume: 0, type: 'hide', strength: 0.5, splats: [0] },
+                { volume: 0, type: 'hide', enabled: false, splats: [0] },
                 { volume: 0, type: 'hide', invert: true }
             ],
             annotation: [
@@ -556,9 +556,9 @@ describe('validateV3', () => {
         })
     );
     expectErr(
-        'effect strength > 1',
+        'effect enabled not a boolean',
         mod((s) => {
-            el(s).effect[0].strength = 2;
+            el(s).effect[0].enabled = 1;
         })
     );
     expectErr(
@@ -721,7 +721,9 @@ describe('validateV3', () => {
     );
     expectOk('set sound gain (fade)', setOn({ action: 'set', target: { sound: 0 }, values: { gain: 0 }, duration: 2 }));
     expectErr('set sound out of range', setOn({ action: 'set', target: { sound: 5 }, values: { gain: 0 } }));
-    expectOk('set effect strength', setOn({ action: 'set', target: { effect: 1 }, values: { strength: 0.2 } }));
+    expectOk('set effect enabled', setOn({ action: 'set', target: { effect: 1 }, values: { enabled: 1 } }));
+    expectErr('set effect enabled > 1', setOn({ action: 'set', target: { effect: 1 }, values: { enabled: 2 } }));
+    expectStrictErr('set effect strength', setOn({ action: 'set', target: { effect: 1 }, values: { strength: 0.2 } }));
     expectOk(
         'set camera position (array) and fade',
         setOn({ action: 'set', target: { camera: 0 }, values: { position: [1, 2, 3], fade: 1 } })
@@ -850,7 +852,7 @@ describe('validateV3', () => {
         });
     const fade = { ...T, target: { camera: 0 }, keyframes: { times: [4.5, 5, 5.5], values: { fade: [0, 1, 0] } } };
     expectOk(
-        'camera + fade + opacity + time + gain + strength + setting tracks',
+        'camera + fade + opacity + time + gain + enabled + setting tracks',
         withTracks([
             fade,
             { ...T, target: { splat: 1 }, keyframes: { times: [0, 10], values: { opacity: [0, 1] } } },
@@ -868,7 +870,7 @@ describe('validateV3', () => {
                 duration: 2,
                 loopMode: 'repeat',
                 interpolation: 'step',
-                keyframes: { times: [0, 1], values: { strength: [0, 1] } }
+                keyframes: { times: [0, 1], values: { enabled: [0, 1] } }
             },
             {
                 ...T,
@@ -917,7 +919,7 @@ describe('validateV3', () => {
     expectErr('camera target out of range', withTracks([{ ...fade, target: { camera: 2 } }]));
     expectErr(
         'effect target out of range',
-        withTracks([{ ...T, target: { effect: 5 }, keyframes: { times: [0], values: { strength: [1] } } }])
+        withTracks([{ ...T, target: { effect: 5 }, keyframes: { times: [0], values: { enabled: [1] } } }])
     );
     expectErr(
         'sound track out of range',

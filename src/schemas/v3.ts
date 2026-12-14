@@ -249,8 +249,8 @@ type Effect = Named & {
     volume: number;
     /** `hide` fades the gaussians out. */
     type: 'hide';
-    /** 0..1, default 1. Animatable. */
-    strength?: number;
+    /** Whether it acts; default true. A value like any other: `set` and tracks write it as 0 or 1 (0.5 or more is on). */
+    enabled?: boolean;
     /** Acts on the gaussians outside the volume instead; default false. */
     invert?: boolean;
     /** Splats (indices into `elements.splat`) it applies to. Absent: every splat it overlaps. */
@@ -280,7 +280,7 @@ type Annotation = Named & {
 
 /**
  * Keyframed values on one target. Value names are relative to the target (`position`, `lookAt`,
- * `fov`, `fade` on a camera; `opacity` and `time` on a splat; `gain` on a sound; `strength` on an effect;
+ * `fov`, `fade` on a camera; `opacity` and `time` on a splat; `gain` on a sound; `enabled` on an effect;
  * `position`, `rotation` (a quaternion, x y z w) and `scale` (uniform) on a node, in its parent's
  * space, in place of its `transform`; `timeOfDay` on `background.skybox`); the viewer ignores
  * targets and values it doesn't know. All
@@ -485,7 +485,7 @@ const TARGET_VALUES: Record<string, Map<string, number>> = {
         ['time', 1]
     ]),
     sound: new Map([['gain', 1]]),
-    effect: new Map([['strength', 1]]),
+    effect: new Map([['enabled', 1]]),
     // a node's transform in its parent's space: rotation as a quaternion (x, y, z, w), scale uniform
     node: new Map([
         ['position', 3],
@@ -505,7 +505,7 @@ const SETTING_VALUES: Record<string, Map<string, number>> = {
     'rendering.fog': new Map([['distance', 1]])
 };
 // Known values that run from 0 to 1
-const UNIT_VALUES = new Set(['fade', 'opacity', 'gain', 'strength', 'cloudCoverage']);
+const UNIT_VALUES = new Set(['fade', 'opacity', 'gain', 'enabled', 'cloudCoverage']);
 
 // What this viewer supports, for the strict check. Shape validation accepts unknown names so new
 // features are additive; publishing checks against these so an older viewer can't silently drop one
@@ -864,7 +864,7 @@ const validateEffect = (data: unknown, path: string): Effect => {
     validateName(obj, path);
     assertIndex(obj.volume, `${path}.volume`);
     assertString(obj.type, `${path}.type`);
-    if (obj.strength !== undefined) assertUnit(obj.strength, `${path}.strength`);
+    if (obj.enabled !== undefined) assertBoolean(obj.enabled, `${path}.enabled`);
     if (obj.invert !== undefined) assertBoolean(obj.invert, `${path}.invert`);
     validateList(obj.splats, `${path}.splats`, assertIndex);
     return data as Effect;

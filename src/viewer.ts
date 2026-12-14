@@ -1455,14 +1455,14 @@ class Viewer {
     }
 
     // The values animations write, back to the document's: the sky, the fog distance, each
-    // splat's opacity and sequence time, each effect's strength, each node's transform, each
+    // splat's opacity and sequence time, whether each effect acts, each node's transform, each
     // camera's fade. Nothing is previewed after
     private restoreValues() {
         this.previewing = null;
         this.previewThrough = null;
         this.animatedFade.clear();
         this.animatedOpacity.clear();
-        this.modifiers.clearStrengths();
+        this.modifiers.clearEnabled();
         this.global.app.renderNextFrame = true;
         this.graph.restore();
         this.animatedSky = {};
@@ -2055,8 +2055,8 @@ class Viewer {
             }
         } else if ('node' in target) {
             this.graph.setAnimated(target.node, name, value);
-        } else if ('effect' in target && name === 'strength') {
-            this.modifiers.setStrength(target.effect, value[0]);
+        } else if ('effect' in target && name === 'enabled') {
+            this.modifiers.setEnabled(target.effect, value[0] >= 0.5);
         } else if ('camera' in target && name === 'fade') {
             this.animatedFade.set(target.camera, value[0]);
         } else if ('setting' in target) {
@@ -2072,7 +2072,7 @@ class Viewer {
     }
 
     // A value as the scene shows it now, for a `set` to move from; null for one the viewer
-    // doesn't apply, which a `set` then jumps to
+    // doesn't apply or that switches (an effect's `enabled`), which a `set` then jumps to
     private readValue(target: TrackTarget, name: string): number[] | null {
         if ('splat' in target) {
             if (name === 'opacity') {
@@ -2086,7 +2086,6 @@ class Viewer {
             return name === 'time' && sequence ? [sequence.time] : null;
         }
         if ('node' in target) return this.graph.animatedValue(target.node, name);
-        if ('effect' in target) return name === 'strength' ? [this.modifiers.strength(target.effect)] : null;
         if ('camera' in target) return name === 'fade' ? [this.animatedFade.get(target.camera) ?? 0] : null;
         if ('setting' in target) {
             if (target.setting === 'background.skybox' && name in SKY_DEFAULTS) {

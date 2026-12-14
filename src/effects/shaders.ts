@@ -11,8 +11,8 @@
 // effect vec4 by index through `effectVec`.
 //
 // Every effect's data is `EFFECT_VEC4S` vec4s, its volume's shapes among them:
-//   0     strength, falloff distance (world units), invert (0 or 1), the type's index in the types
-//         in use
+//   0     amount (1 enabled, 0 off), falloff distance (world units), invert (0 or 1), the type's
+//         index in the types in use
 //   1, 2  the type's values
 //   3     how many shapes its volume has
 //   4..   each shape, `SHAPE_VEC4S` apart: its world-to-node transform as rows, scaled by the node's
@@ -104,7 +104,7 @@ float effectDistance(int k, vec3 world) {
     return d;
 }
 
-// 1 inside, falling to 0 at the falloff distance beyond, inverted if the effect is, by its strength
+// 1 inside, falling to 0 at the falloff distance beyond, inverted if the effect is, by its amount
 float effectWeight(int k, vec3 world) {
     vec4 params = effectVec(k * ${EFFECT_VEC4S});
     float d = effectDistance(k, world);
@@ -113,7 +113,7 @@ float effectWeight(int k, vec3 world) {
     return w * params.x;
 }
 
-// whether the effect can reach the point at some strength
+// whether the effect can reach the point when enabled
 bool effectCandidate(int k, vec3 world) {
     vec4 params = effectVec(k * ${EFFECT_VEC4S});
     float d = effectDistance(k, world);
@@ -331,7 +331,7 @@ fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
 // Every frame, on what's drawn: the element's opacity, then the effects tagged, except that an
 // effect being moved or reshaped (`uEffectLive`) is tested here instead, its tags being stale until
 // it rests and is tagged again. `uSplatTex` holds each element's texel (its alpha scale and its
-// effects), `uEffectTex` the effect data now; `uEffectActive` is the effects with any strength
+// effects), `uEffectTex` the effect data now; `uEffectActive` is the effects enabled
 const renderGlsl = (types: readonly EffectType[]) => /* glsl */ `
 uniform highp sampler2D uSplatTex;
 uniform float uEffectActive;

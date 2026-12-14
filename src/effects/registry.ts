@@ -5,7 +5,7 @@ import { hide } from './hide';
 
 /**
  * A stage body: a function body over the stage's arguments, in both shading languages. Bodies run
- * only where the effect's weight `w` (its strength times the volume's falloff weight, inverted if
+ * only where the effect's weight `w` (its amount times the volume's falloff weight, inverted if
  * the effect is) is above 0, with the effect's values in `v0` and `v1`, and can call `fadeScale(t)`,
  * the alpha scale that shows a fraction `t` of a gaussian's coverage.
  */

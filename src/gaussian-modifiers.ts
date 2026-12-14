@@ -48,7 +48,7 @@ const PIXELFORMAT_RG32U = 43;
 /** WORKBUFFER_UPDATE_ONCE: a splat's gaussians copied again, once. */
 const WORKBUFFER_UPDATE_ONCE = 1;
 
-// the inputs to an effect's tags: all its data but its strength, the first value
+// the inputs to an effect's tags: all its data but its amount, the first value
 const TAG_INPUTS = EFFECT_VEC4S * 4;
 
 const inverse = new Mat4();
@@ -126,8 +126,8 @@ class GaussianModifiers {
     /** Each effect's volume's shapes of a known kind. */
     private shapes: VolumeShape[][] = [];
 
-    /** Effect strengths an animation or a `set` wrote. */
-    private strengths = new Map<number, number>();
+    /** Whether each effect acts, as an animation or a `set` wrote it. */
+    private switched = new Map<number, boolean>();
 
     /** The types in use, their index in this list the one in each effect's data. */
     private types: EffectType[] = [];
@@ -138,7 +138,7 @@ class GaussianModifiers {
     /** The effects in use (a known type in a volume of a known shape), a bit each. */
     private used = 0;
 
-    /** The effects in use with any strength. */
+    /** The effects in use and enabled. */
     private active = 0;
 
     /** The effects tested in the render stage while they move or change, their tags stale. */
@@ -283,7 +283,7 @@ class GaussianModifiers {
                 ? { key: `fx-${types.map((t) => t.name).join('-')}`, wgsl: directWgsl(types) }
                 : null;
         }
-        this.writeStrengths();
+        this.writeAmounts();
         if (used) this.install();
         if (this.installed && typesChanged) this.setRenderChunk();
         this.update();
@@ -291,40 +291,41 @@ class GaussianModifiers {
     }
 
     /**
-     * Shows an effect at a strength an animation or a `set` wrote.
+     * Switches an effect on or off, as an animation or a `set` wrote it.
      *
      * @param index - Index into `elements.effect`.
-     * @param strength - 0 to 1.
+     * @param enabled - Whether it acts.
      */
-    setStrength(index: number, strength: number) {
-        this.strengths.set(index, strength);
-        this.writeStrengths();
+    setEnabled(index: number, enabled: boolean) {
+        this.switched.set(index, enabled);
+        this.writeAmounts();
         this.changed();
     }
 
     /**
-     * An effect's strength as shown.
+     * Whether an effect acts, as shown.
      *
      * @param index - Index into `elements.effect`.
-     * @returns The strength an animation or a `set` wrote, else the effect's own.
+     * @returns As an animation or a `set` wrote it, else as the effect is.
      */
-    strength(index: number) {
-        return this.strengths.get(index) ?? this.effects[index]?.strength ?? 1;
+    enabled(index: number) {
+        return this.switched.get(index) ?? this.effects[index]?.enabled ?? true;
     }
 
-    /** Every effect back at its own strength. */
-    clearStrengths() {
-        this.strengths.clear();
-        this.writeStrengths();
+    /** Every effect back as it is in the document. */
+    clearEnabled() {
+        this.switched.clear();
+        this.writeAmounts();
         this.changed();
     }
 
-    private writeStrengths() {
+    // Each effect's amount, 1 in use and enabled, else 0
+    private writeAmounts() {
         let active = 0;
         for (let k = 0; k < MAX_EFFECTS; k++) {
-            const strength = this.used & (1 << k) ? this.strength(k) : 0;
-            this.data[k * EFFECT_VEC4S * 4] = strength;
-            if (strength > 0) active |= 1 << k;
+            const on = !!(this.used & (1 << k)) && this.enabled(k);
+            this.data[k * EFFECT_VEC4S * 4] = on ? 1 : 0;
+            if (on) active |= 1 << k;
         }
         this.active = active;
     }
@@ -364,7 +365,7 @@ class GaussianModifiers {
                 const size = shapeSize(shape);
                 this.data.set([SHAPE_CODES[shape.shape], size[0] * s, size[1] * s, size[2] * s], at + 12);
             });
-            // everything but the strength
+            // everything but the amount
             const inputs = k * TAG_INPUTS;
             for (let i = 1; i < TAG_INPUTS; i++) moved |= this.compare(inputs + i, this.data[b + i]) << k;
         }
