@@ -12,6 +12,8 @@ import {
 } from 'playcanvas';
 import type { AppBase, CameraComponent, GraphicsDevice, Shader } from 'playcanvas';
 
+import { applyViewerFov } from './cameras/projection';
+
 type CaptureFrame = { update(): void };
 
 // scrub advances the (paused) animation to `time` before the capture render
@@ -19,6 +21,7 @@ type GrabOptions = {
     time?: number;
     width: number;
     height: number;
+    fov: number;
     supersample?: number;
     scrub?: (time: number) => void | Promise<void>;
 };
@@ -193,7 +196,7 @@ class Capture {
         }
     }
 
-    async grab({ time, width, height, supersample = 2, scrub }: GrabOptions): Promise<CaptureResult> {
+    async grab({ time, width, height, fov, supersample = 2, scrub }: GrabOptions): Promise<CaptureResult> {
         const device = this.device;
         // clamp to the box shaders' 8x8 sample cap: a larger ratio would sum at most 64
         // texels yet still divide by ss*ss, producing an under-exposed (too dark) frame.
@@ -216,12 +219,13 @@ class Capture {
             renderTarget: camera.renderTarget,
             aspectRatioMode: camera.aspectRatioMode,
             aspectRatio: camera.aspectRatio,
+            fov: camera.fov,
             horizontalFov: camera.horizontalFov
         };
 
         try {
             camera.aspectRatioMode = ASPECT_AUTO; // aspect follows the target dims
-            camera.horizontalFov = srcW >= srcH;
+            applyViewerFov(camera, fov, srcW, srcH);
             this.setCameraTarget(srcRT);
 
             if (time !== undefined && scrub) {
@@ -257,6 +261,7 @@ class Capture {
             if (!this.destroyed) {
                 camera.aspectRatioMode = saved.aspectRatioMode;
                 camera.aspectRatio = saved.aspectRatio;
+                camera.fov = saved.fov;
                 camera.horizontalFov = saved.horizontalFov;
                 this.setCameraTarget(saved.renderTarget);
                 this.app.renderNextFrame = true;
