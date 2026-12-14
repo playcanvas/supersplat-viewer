@@ -195,6 +195,8 @@ type Camera = Named & {
     /** Distance ahead to the focus point, orbit's centre, in the node's units. Greater than 0. */
     focus: number;
     constraints?: CameraConstraints;
+    /** How the view through it looks: an index into `looks`. Default 0. */
+    look?: number;
     /**
      * How black the view through it is, 0 clear to 1 black; default 0. Animatable: tracks and
      * `set` change it, and it comes back when they stop.
@@ -388,11 +390,18 @@ type Fog = {
     distance: number;
 };
 
-/** How the scene is presented. */
-type Rendering = {
+/**
+ * A look: tone mapping and post effects, a preset cameras share. The view takes the look of the
+ * camera it is through.
+ */
+type Look = Named & {
     tonemapping: 'linear' | 'filmic' | 'hejl' | 'aces' | 'aces2' | 'neutral';
-    highPrecisionRendering: boolean;
     postEffects: PostEffects;
+};
+
+/** How the whole scene is rendered, whatever camera it is seen through. */
+type Rendering = {
+    highPrecisionRendering: boolean;
     /** Absent means no fog. */
     fog?: Fog;
 };
@@ -464,6 +473,8 @@ type ExperienceSettingsV3 = {
     baseUrl?: string;
     assets: Assets;
     rendering: Rendering;
+    /** The looks cameras take, at least one; a camera with no `look` takes the first. */
+    looks: Look[];
     background: {
         color: Vec3;
         skybox?: Skybox;
@@ -814,6 +825,7 @@ const validateCamera = (data: unknown, path: string): Camera => {
     assertNumber(obj.fov, `${path}.fov`);
     assertPositive(obj.focus, `${path}.focus`);
     if (obj.constraints !== undefined) validateCameraConstraints(obj.constraints, `${path}.constraints`);
+    if (obj.look !== undefined) assertIndex(obj.look, `${path}.look`);
     if (obj.fade !== undefined) assertUnit(obj.fade, `${path}.fade`);
     return data as Camera;
 };
@@ -1058,11 +1070,17 @@ const validateFog = (data: unknown, path: string): Fog => {
 
 const validateRendering = (data: unknown, path: string): Rendering => {
     const obj = assertObject(data, path);
-    assertEnum(obj.tonemapping, TONEMAPPING, `${path}.tonemapping`);
     assertBoolean(obj.highPrecisionRendering, `${path}.highPrecisionRendering`);
-    validatePostEffects(obj.postEffects, `${path}.postEffects`);
     if (obj.fog !== undefined) validateFog(obj.fog, `${path}.fog`);
     return data as Rendering;
+};
+
+const validateLook = (data: unknown, path: string): Look => {
+    const obj = assertObject(data, path);
+    validateName(obj, path);
+    assertEnum(obj.tonemapping, TONEMAPPING, `${path}.tonemapping`);
+    validatePostEffects(obj.postEffects, `${path}.postEffects`);
+    return data as Look;
 };
 
 const validateSkybox = (data: unknown, path: string): Skybox => {
@@ -1172,6 +1190,9 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
             throw new Error(`${cp}: node ${c.node} already places camera ${nodeCamera.get(c.node)}`);
         }
         nodeCamera.set(c.node, i);
+        if (c.look !== undefined) {
+            checkIndex(c.look, settings.looks.length, 'looks', `settings.elements.camera[${i}].look`);
+        }
     });
     sounds.forEach((s, i) => {
         if (s.node !== undefined) checkNode(s.node, `settings.elements.sound[${i}].node`);
@@ -1388,6 +1409,10 @@ const validateV3 = (data: unknown, options: { strict?: boolean } = {}): Experien
 
     validateAssets(obj.assets, 'settings.assets');
     validateRendering(obj.rendering, 'settings.rendering');
+    if (assertArray(obj.looks, 'settings.looks').length === 0) {
+        throw new Error('settings.looks must have at least one look');
+    }
+    validateList(obj.looks, 'settings.looks', validateLook);
 
     const bg = assertObject(obj.background, 'settings.background');
     assertTuple3(bg.color, 'settings.background.color');
@@ -1440,6 +1465,7 @@ export type {
     Animation,
     PostEffects,
     Fog,
+    Look,
     Rendering,
     SkyboxControls,
     ImageSkybox,

@@ -44,19 +44,28 @@ v2 describes exactly one splat, at most one sound and at most one skybox, with n
     "voxel": [{ "url": "scene.voxel.json" }]                 // 0, the .bin sits beside it
   },
 
+  // How the whole scene renders, whatever camera it is seen through.
   "rendering": {
-    "tonemapping": "linear",
     "highPrecisionRendering": false,
-    "postEffects": {
-      "sharpness": { "enabled": false, "amount": 0.04 },
-      "bloom":     { "enabled": false, "intensity": 0.1, "blurLevel": 3 },
-      "grading":   { "enabled": false, "brightness": 1.0, "contrast": 1, "saturation": 1, "tint": [1, 1, 1] },
-      "vignette":  { "enabled": false, "intensity": 0.62, "inner": 0.3, "outer": 0.75, "curvature": 1 },
-      "fringing":  { "enabled": false, "intensity": 100 }
-    },
     // Optional; absent means no fog. Nearly opaque at `distance` world units (§2.4).
     "fog": { "color": [0.8, 0.85, 0.9], "distance": 40 }
   },
+
+  // Looks: tone mapping and post effects, presets cameras share (§2.4). At
+  // least one; a camera with no `look` takes the first.
+  "looks": [
+    {
+      "name": "Day",
+      "tonemapping": "linear",
+      "postEffects": {
+        "sharpness": { "enabled": false, "amount": 0.04 },
+        "bloom":     { "enabled": false, "intensity": 0.1, "blurLevel": 3 },
+        "grading":   { "enabled": false, "brightness": 1.0, "contrast": 1, "saturation": 1, "tint": [1, 1, 1] },
+        "vignette":  { "enabled": false, "intensity": 0.62, "inner": 0.3, "outer": 0.75, "curvature": 1 },
+        "fringing":  { "enabled": false, "intensity": 100 }
+      }
+    }
+  ],
 
   // One scene, one background. The skybox is an equirectangular image or the
   // engine's dynamic sky; both take `rotation` (degrees about the vertical
@@ -107,6 +116,7 @@ v2 describes exactly one splat, at most one sound and at most one skybox, with n
         // distance ahead to orbit's centre, in the node's units
         "node": 4,
         "fov": 75, "focus": 1.3,
+        "look": 0,                     // an index into looks; default 0
         // What the user may do while this camera is current (§2.3). All optional.
         "constraints": {
           "modes": ["orbit", "fly"],   // camera modes offered; default: all
@@ -259,7 +269,8 @@ v2 describes exactly one splat, at most one sound and at most one skybox, with n
 
 ### 2.4 Rendering and background
 
-- **`rendering`:** `tonemapping`, `highPrecisionRendering`, `postEffects` (as v2's `postEffectSettings`) and `fog`.
+- **`rendering`:** `highPrecisionRendering` and `fog`: how the whole scene renders, whatever camera it is seen through.
+- **`looks`:** `{ name?, tonemapping, postEffects }` (`postEffects` as v2's `postEffectSettings`), presets cameras share, at least one. A camera's `look` indexes them (default 0), and the frame shows the look of the camera the view is through: the camera the view animation moves, else the current camera; while an authoring tool edits, the camera it says it looks through, else the start camera. A document has `CameraFrame` on when any of its looks has a post effect on, whichever camera is shown, so moving between cameras never rebuilds it; tone mapping and the effects' values change in place. Shared, so changing bloom doesn't mean editing every camera; fade and fov stay per camera.
 - **`fog`:** `{ color, distance }`: an exponential fog that is 95% opaque at `distance` world units (density `3 / distance`). It depends on nothing else, so adding or moving splats never changes existing fog; tools can suggest a starting distance from the scene's size. Splats are fogged per splat in `gsplatOutputVS`. The `CameraFrame` path's pass-through override of that chunk must apply fog itself (decode, `addFog`, re-encode); the stochastic compose pass needs a check that it passes linear view depth. The sky is not fogged, so tools should suggest a horizon-matching fog colour.
 - **`background`:** `color` plus an optional `skybox`. Both skybox types take `rotation` (degrees about the vertical axis, relative to the world), `brightness` and `contrast`.
   - Contrast `k` is a power curve about linear mid grey, `0.18 × (c / 0.18)^k` per channel, applied to the sky's linear colour before tonemapping, for both types (the engine has neither, so the viewer patches `skyboxPS` and the dynamic sky's shader). Mid grey stays put; above 1, darker parts darken and brighter ones brighten, bright skies included.
@@ -337,7 +348,7 @@ Mechanical and deterministic; v2 indices stay v3 indices. One top-level node wit
 
 | v2 | v3 |
 | --- | --- |
-| `tonemapping`, `highPrecisionRendering`, `postEffectSettings` | `rendering.*`, `rendering.postEffects`; `tonemapping: 'none'` becomes `'linear'`, which renders the same (the viewer's exposure is 1), so v3 has no `none` |
+| `tonemapping`, `highPrecisionRendering`, `postEffectSettings` | `looks[0]`, named `Default`, with `tonemapping` and `postEffects`, which every camera takes; `rendering.highPrecisionRendering`. `tonemapping: 'none'` becomes `'linear'`, which renders the same (the viewer's exposure is 1), so v3 has no `none` |
 | bootstrap `skyboxUrl` | `assets.image[0]` + `background.skybox: { type: 'image', image: 0 }` |
 | `soundUrl` | `assets.audio[0]` + `elements.sound[0]` with no node or distance (non-spatial), `gain: 1`, not looping (v1.44.0 played it once), autoplay (from the first click, as v1.44.0) |
 | bootstrap `contentUrl` | `assets.gsplat[0]`, its `format` read from the url's extension (the only place a format is inferred, once, at migration): `lod-meta.json` is streamed SOG, any other `.json` or `.sog` is SOG, then `.ply`, `.spz`, `.lcc2`, `.gsaf`, the formats v1.44.0 loads. Plus `elements.splat[0]` on node 0, opacity 1 |
@@ -365,7 +376,7 @@ v3 builds on `createViewer` and `ViewerHandle` (#301) and the shared control API
 - **`/authoring` subpath**, never loaded by the published page: view pose get/set, `pick(x, y)`, raw-buffer and full-detail frame capture, gizmo helpers.
   - **Edit and play.** `setMode(viewer, 'edit' | 'play')`. Editing, the tool places the view (`setEditView`, with a radius the clipping planes keep in view for its widgets), every animation stops with the document's values back, and the built-in controls, annotations, sound and visitor input are off. Playing starts the experience over as a visitor gets it: the start camera current, the start animations from 0, the controls. One viewer, one graphics device and the loaded splats serve both, so playing reloads nothing.
   - **Drawing widgets.** `getEditorScene(viewer)` gives the camera entity that renders the view, each node's entity (updated in place as nodes change), a node-to-world transform and each splat element's entity once loaded (for its bounds), so a tool draws with the viewer's engine on a layer of its own. `sampleTrack(track, times)` evaluates a track as the viewer plays it, for drawing a camera's path.
-  - **Previewing an animation.** `previewAnimation(viewer, index | null, time)` shows one animation at a time on its clock while editing, for a tool's timeline: every value it writes (node transforms, splat opacities and sequence times, the sky, the fog, camera fades, whether effects act, and later gain), whatever would own them while playing. The tool places the view, and samples a camera's node with `sampleTrack`; a camera's fade shows only while the tool says it looks through that camera (`previewAnimation(viewer, index, time, through)`); `loopTime(time, duration, loopMode)` maps a clock as the viewer does. `null`, an edit to the animations and playing put the document's values back. `getSplatSequence(viewer, splat)` gives a loaded gsaf sequence's length and frame rate (null for a splat with one frame or none), for laying out its `time` track, and for an import migrating with `gsafDuration`.
+  - **Previewing an animation.** `previewAnimation(viewer, index | null, time)` shows one animation at a time on its clock while editing, for a tool's timeline: every value it writes (node transforms, splat opacities and sequence times, the sky, the fog, camera fades, whether effects act, and later gain), whatever would own them while playing. The tool places the view, and samples a camera's node with `sampleTrack`; a camera's fade shows only while the tool says it looks through that camera (`previewAnimation(viewer, index, time, through)`, or `setViewThrough(viewer, camera)` outside a preview, which also shows that camera's look; otherwise the frame shows the start camera's look); `loopTime(time, duration, loopMode)` maps a clock as the viewer does. `null`, an edit to the animations and playing put the document's values back. `getSplatSequence(viewer, splat)` gives a loaded gsaf sequence's length and frame rate (null for a splat with one frame or none), for laying out its `time` track, and for an import migrating with `gsafDuration`.
   - **Picking.** `pick(viewer, x, y)` gives the world point of the splats under a point of the view (0 to 1 across and down), found as the visitor's double-click finds it, or null where there are none. While editing it picks from the view the tool placed.
 - **`sceneUrl(id)`** option, resolving scene ids in annotation links and `openScene` to URLs (§2.6). superspl.at sets it; without it, scene links are hidden.
 
@@ -406,7 +417,7 @@ Prerequisites: the shared control API (phase 3c) completes; the React binding is
 | Feature | Shape |
 | --- | --- |
 | Fly and walk limits | `fly` and `walk` beside `orbit` in a camera's `constraints`; they bound a position, so they need their own design |
-| New post effects, LUT | new keys in `rendering.postEffects`; a LUT needs an asset and a file format (`.cube` needs its own table, a strip fits `image`) |
+| New post effects, LUT | new keys in a look's `postEffects`; a LUT needs an asset and a file format (`.cube` needs its own table, a strip fits `image`) |
 | Gaussian transitions and reveals | new effect types and animatable values (dissolve, scatter, reveal) on the one rendered scene |
 | More volume shapes | painted selections, meshes |
 | Buttons | top-level `buttons: [{ label, icon?, type, initial?, on }]` (`type` is `press` or `toggle`) with `press`, `activate` and `deactivate` events, shown in a bar by the built-in UI and exposed to hosts as `buttons` and `pressButton(i)`. Layer toggles, variant switches and camera or animation pickers are all buttons; exclusive groups come with them |

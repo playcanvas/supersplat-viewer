@@ -299,12 +299,16 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
     const result: ExperienceSettingsV3 = {
         version: 3,
         assets,
-        rendering: {
-            // `none` renders as `linear` does, the viewer's exposure being 1, so v3 has only `linear`
-            tonemapping: v2.tonemapping === 'none' ? 'linear' : v2.tonemapping,
-            highPrecisionRendering: v2.highPrecisionRendering,
-            postEffects: structuredClone(v2.postEffectSettings)
-        },
+        rendering: { highPrecisionRendering: v2.highPrecisionRendering },
+        // one look, every camera's
+        looks: [
+            {
+                name: 'Default',
+                // `none` renders as `linear` does, the viewer's exposure being 1, so v3 has only `linear`
+                tonemapping: v2.tonemapping === 'none' ? 'linear' : v2.tonemapping,
+                postEffects: structuredClone(v2.postEffectSettings)
+            }
+        ],
         background: {
             color: [...v2.background.color]
         },

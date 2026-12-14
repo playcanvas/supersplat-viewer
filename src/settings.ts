@@ -226,6 +226,7 @@ export type {
     Animation,
     PostEffects,
     Fog,
+    Look,
     Rendering,
     SkyboxControls,
     ImageSkybox,

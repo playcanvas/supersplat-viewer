@@ -16,6 +16,7 @@ type AuthoringMethods = {
     setMode(mode: AuthoringMode): void;
     setEditView(position: ArrayLike<number>, target: ArrayLike<number>, fov: number, reach?: number): void;
     previewAnimation(index: number | null, time: number, through?: number | null): void;
+    setViewThrough(camera: number | null): void;
     camera: Entity;
     nodeEntity(node: number | undefined): Entity;
     toWorld(node: number | undefined, point: ArrayLike<number>): Vec3;
@@ -127,6 +128,17 @@ const previewAnimation = (viewer: ViewerHandle, animation: number | null, time: 
     methods(viewer).previewAnimation(animation, time, through);
 
 /**
+ * Says which camera the tool's view looks through while editing, whose look (tone mapping and post
+ * effects) and fade the frame shows; null for none, when the frame shows the start camera's look
+ * and no fade. An animation previewed through a camera ({@link previewAnimation}) shows that
+ * camera's instead.
+ *
+ * @param viewer - A viewer.
+ * @param camera - An index into `elements.camera`, or null.
+ */
+const setViewThrough = (viewer: ViewerHandle, camera: number | null) => methods(viewer).setViewThrough(camera);
+
+/**
  * The viewer's engine objects an editor draws its widgets with.
  *
  * @param viewer - A viewer.
@@ -194,5 +206,6 @@ export {
     sampleTrack,
     setEditView,
     setMode,
-    setViewPose
+    setViewPose,
+    setViewThrough
 };

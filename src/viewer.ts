@@ -64,6 +64,7 @@ import type {
     DynamicSkybox,
     ExperienceSettings,
     GsplatAsset,
+    Look,
     MigrationInputs,
     PostEffects,
     SceneBounds,
@@ -838,10 +839,16 @@ class Viewer {
         // the viewer camera entering and leaving volumes, once it is placed for the frame
         app.on('update', () => this.updateVolumes());
 
-        // Render voxel debug overlay; the frame takes the fade of the camera the view is through
+        // Render voxel debug overlay; the frame takes the look and fade of the camera the view is
+        // through
         app.on('prerender', () => {
             this.voxelOverlay?.update();
             if (this.fade?.set(this.fadeShown())) app.renderNextFrame = true;
+            const look = this.lookShown();
+            if (look !== this.appliedLook) {
+                this.applyLook(look);
+                app.renderNextFrame = true;
+            }
         });
 
         // update state on first frame
@@ -1443,12 +1450,57 @@ class Viewer {
     // The camera the tool's view looks through while it previews, whose fade it shows, or null
     private previewThrough: number | null = null;
 
-    // The fade the frame shows: while editing, the camera the tool looks through as it previews;
-    // otherwise the camera the view is through, the view animation's or the current camera
+    // The camera the view is through: while editing, the one the tool says it looks through (as
+    // it previews, or not), or none; otherwise the view animation's camera, or the current camera
+    private shownCamera() {
+        if (this.editing) return this.previewThrough ?? this.viewThrough;
+        return this.player.viewCamera ?? this.currentCamera;
+    }
+
+    // The fade the frame shows: the camera the view is through's, none while editing without one
     private fadeShown() {
-        const camera = this.editing ? this.previewThrough : (this.player.viewCamera ?? this.currentCamera);
+        const camera = this.shownCamera();
         return camera === null ? 0 : this.cameraFade(camera);
     }
+
+    // The look the frame shows: the camera the view is through's, else the start camera's
+    private lookShown() {
+        const { looks, elements, start } = this.settings;
+        const camera = elements?.camera?.[this.shownCamera() ?? start?.camera ?? 0];
+        return looks[camera?.look ?? 0] ?? looks[0];
+    }
+
+    // The look last applied to the frame
+    private appliedLook: Look | null = null;
+
+    // Applies a look: tone mapping, and the post effects when CameraFrame renders
+    private applyLook(look: Look) {
+        const { camera, config } = this.global;
+        this.appliedLook = look;
+        if (this.cameraFrame) {
+            this.cameraFrame.rendering.toneMapping = tonemapTable[look.tonemapping];
+            applyPostEffectSettings(this.cameraFrame, config.nofx ? disabledPostEffects : look.postEffects);
+            this.cameraFrame.update();
+        } else {
+            camera.camera.toneMapping = tonemapTable[look.tonemapping];
+        }
+    }
+
+    /**
+     * Says which camera the view looks through while editing, whose look and fade the frame
+     * shows; null for none, when the frame shows the start camera's look and no fade. An
+     * animation previewed through a camera shows that one's instead. For authoring tools.
+     *
+     * @param camera - An index into `elements.camera`, or null.
+     */
+    setViewThrough(camera: number | null): void {
+        this.requireAlive('setViewThrough');
+        this.viewThrough = camera;
+        this.global.app.renderNextFrame = true;
+    }
+
+    // The camera an authoring tool's view looks through while editing, or null
+    private viewThrough: number | null = null;
 
     // A camera's fade as shown: as an animation or a `set` wrote it, else its own
     private cameraFade(camera: number) {
@@ -1981,6 +2033,7 @@ class Viewer {
         if (
             !prev ||
             prev.rendering !== next.rendering ||
+            prev.looks !== next.looks ||
             prev.background !== next.background ||
             usesFade(next) !== this.fades
         ) {
@@ -2429,12 +2482,15 @@ class Viewer {
         const { global } = this;
         const { app, config, camera, state } = global;
         const { rendering, background } = settings;
-        const postEffectSettings = rendering.postEffects;
 
         // hpr override takes precedence over settings.highPrecisionRendering
         const highPrecisionRendering = config.hpr ?? rendering.highPrecisionRendering;
 
-        const postFxRequested = !config.nofx && (anyPostEffectEnabled(postEffectSettings) || highPrecisionRendering);
+        // any look with an effect has CameraFrame on for the document, so moving between cameras
+        // never rebuilds it
+        const postFxRequested =
+            !config.nofx &&
+            (settings.looks.some((look) => anyPostEffectEnabled(look.postEffects)) || highPrecisionRendering);
 
         // the dynamic sky and the camera fade are camera frame effects, so they need one even with
         // post effects off
@@ -2453,11 +2509,9 @@ class Viewer {
 
             const { cameraFrame } = this;
             cameraFrame.enabled = true;
-            cameraFrame.rendering.toneMapping = tonemapTable[rendering.tonemapping];
             cameraFrame.rendering.renderFormats = highPrecisionRendering
                 ? [PIXELFORMAT_RGBA16F, PIXELFORMAT_RGBA32F]
                 : [];
-            applyPostEffectSettings(cameraFrame, config.nofx ? disabledPostEffects : postEffectSettings);
 
             if (dynamicSky) {
                 if (!this.sky) {
@@ -2555,8 +2609,6 @@ class Viewer {
             // restore original isColorBufferSrgb behavior
             setBackBufferSrgb(app.graphicsDevice, false);
 
-            camera.camera.toneMapping = tonemapTable[rendering.tonemapping];
-
             // AR composites the scene over the passthrough view
             camera.camera.clearColor = state.xrMode === 'ar' ? new Color(0, 0, 0, 0) : new Color(background.color);
         }
@@ -2566,6 +2618,9 @@ class Viewer {
         if (skyLayer) skyLayer.enabled = state.xrMode !== 'ar';
 
         this.applyFog();
+
+        // the look shown, now that CameraFrame is on or off
+        this.applyLook(this.lookShown());
 
         // Mesh overlay bakes its vertex colors based on the current gamma
         // path; reapply when CameraFrame is created/destroyed (e.g. on XR

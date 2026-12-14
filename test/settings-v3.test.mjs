@@ -44,7 +44,8 @@ describe('validateV3', () => {
             mesh: [{ url: 'scene.glb' }],
             voxel: [{ url: 'scene.voxel.json' }]
         },
-        rendering: { tonemapping: 'linear', highPrecisionRendering: false, postEffects: pe },
+        rendering: { highPrecisionRendering: false },
+        looks: [{ name: 'Day', tonemapping: 'linear', postEffects: pe }],
         background: { color: [0, 0, 0], skybox: { type: 'image', image: 0 } },
         nodes: [
             { name: 'Scene', transform: { rotation: [0, 45, 0] }, children: [1, 2] },
@@ -134,6 +135,7 @@ describe('validateV3', () => {
         version: 3,
         assets: {},
         rendering: base().rendering,
+        looks: base().looks,
         background: { color: [0, 0, 0] },
         nodes
     });
@@ -693,13 +695,52 @@ describe('validateV3', () => {
     expectErr(
         'tonemapping none, which v3 leaves to linear',
         mod((s) => {
-            s.rendering.tonemapping = 'none';
+            s.looks[0].tonemapping = 'none';
         })
     );
     expectErr(
         'bad tonemapping',
         mod((s) => {
+            s.looks[0].tonemapping = 'agx';
+        })
+    );
+    expectErr(
+        'no looks',
+        mod((s) => {
+            s.looks = [];
+        })
+    );
+    expectErr(
+        'looks missing',
+        mod((s) => {
+            delete s.looks;
+        })
+    );
+    expectErr(
+        'a look without post effects',
+        mod((s) => {
+            delete s.looks[0].postEffects;
+        })
+    );
+    expectOk(
+        'a second look a camera takes',
+        mod((s) => {
+            s.looks.push({ name: 'Night', tonemapping: 'aces', postEffects: pe });
+            el(s).camera[0].look = 1;
+        }),
+        true
+    );
+    expectErr(
+        'a camera look out of range',
+        mod((s) => {
+            el(s).camera[0].look = 1;
+        })
+    );
+    expectErr(
+        'tone mapping left in rendering',
+        mod((s) => {
             s.rendering.tonemapping = 'agx';
+            delete s.looks;
         })
     );
 
@@ -1274,13 +1315,11 @@ describe('migration from v2', () => {
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
     });
 
-    it('moves the look into rendering and keeps the background colour', () => {
+    it('moves the look into one look every camera takes, and keeps the background colour', () => {
         const v3 = importSettings(v2());
-        assert.deepStrictEqual(v3.rendering, {
-            tonemapping: 'aces',
-            highPrecisionRendering: true,
-            postEffects
-        });
+        assert.deepStrictEqual(v3.rendering, { highPrecisionRendering: true });
+        assert.deepStrictEqual(v3.looks, [{ name: 'Default', tonemapping: 'aces', postEffects }]);
+        assert.ok(v3.elements.camera.every((c) => c.look === undefined));
         assert.deepStrictEqual(v3.background, { color: [0.1, 0.2, 0.3] });
     });
 
@@ -1553,7 +1592,7 @@ describe('migration from v2', () => {
         // and shares no arrays with it
         a.nodes[1].transform.position[0] = 99;
         a.animations[0].tracks[0].keyframes.values.lookAt[0] = 99;
-        a.rendering.postEffects.grading.tint[0] = 99;
+        a.looks[0].postEffects.grading.tint[0] = 99;
         assert.deepStrictEqual(doc, before);
     });
 });
@@ -1562,17 +1601,19 @@ describe('validateSettings with v3', () => {
     const doc = () => ({
         version: 3,
         assets: { gsplat: [{ url: 'a.sog', format: 'sog' }] },
-        rendering: {
-            tonemapping: 'linear',
-            highPrecisionRendering: false,
-            postEffects: {
-                sharpness: { enabled: false, amount: 0 },
-                bloom: { enabled: false, intensity: 0.1, blurLevel: 2 },
-                grading: { enabled: false, brightness: 1, contrast: 1, saturation: 1, tint: [1, 1, 1] },
-                vignette: { enabled: false, intensity: 0.5, inner: 0.3, outer: 0.75, curvature: 1 },
-                fringing: { enabled: false, intensity: 0.5 }
+        rendering: { highPrecisionRendering: false },
+        looks: [
+            {
+                tonemapping: 'linear',
+                postEffects: {
+                    sharpness: { enabled: false, amount: 0 },
+                    bloom: { enabled: false, intensity: 0.1, blurLevel: 2 },
+                    grading: { enabled: false, brightness: 1, contrast: 1, saturation: 1, tint: [1, 1, 1] },
+                    vignette: { enabled: false, intensity: 0.5, inner: 0.3, outer: 0.75, curvature: 1 },
+                    fringing: { enabled: false, intensity: 0.5 }
+                }
             }
-        },
+        ],
         background: { color: [0, 0, 0] },
         nodes: [{}],
         elements: {

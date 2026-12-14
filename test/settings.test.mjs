@@ -268,7 +268,7 @@ describe('importSettings', () => {
         // regression: the migration used to invent bloom.intensity = 1, outside the authoring
         // range, so limit validation failed for every v1 input regardless of its own contents
         const migrated = importSettings(v1());
-        assert.deepStrictEqual(migrated.rendering.postEffects, defaultPostEffectSettings());
+        assert.deepStrictEqual(migrated.looks[0].postEffects, defaultPostEffectSettings());
         assert.doesNotThrow(() => validateSettings(v1(), { limits: true }));
     });
 
@@ -279,7 +279,7 @@ describe('importSettings', () => {
     });
 
     it('makes tonemapping none linear, which renders the same at an exposure of 1', () => {
-        assert.strictEqual(importSettings(v1()).rendering.tonemapping, 'linear');
+        assert.strictEqual(importSettings(v1()).looks[0].tonemapping, 'linear');
     });
 
     it('checks v1 fields the migration would coerce, before it coerces them', () => {
