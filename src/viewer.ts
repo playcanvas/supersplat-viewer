@@ -33,7 +33,7 @@ import {
 import type { CameraComponent, Entity, GraphicsDevice, GSplatComponent, Layer, Texture } from 'playcanvas';
 
 import { AnimationPlayer } from './animation/animation-player';
-import { CameraFade } from './camera-fade';
+import { CameraFadeEffect, usesFade } from './camera-fade';
 import { CameraManager, isWalkAllowed } from './camera-manager';
 import type { AnnotationView, HomeCamera } from './camera-manager';
 import type { ViewPose } from './cameras/anim-controller';
@@ -497,7 +497,11 @@ class Viewer {
     private eventDepth = 0;
 
     /** Draws the fade of the camera the view is through. */
-    private fade: CameraFade;
+    /** The camera fade, made the first time a document fades a camera. */
+    private fade: CameraFadeEffect | null = null;
+
+    /** Whether the document fades a camera, so the frame has CameraFrame for it. */
+    private fades = false;
 
     /** Draws each splat at its opacity, and the effects in volumes. */
     private modifiers: GaussianModifiers;
@@ -640,8 +644,6 @@ class Viewer {
         // the scene graph and the animations, then the settings, through the path live edits take
         this.graph = new SceneGraph(app);
         this.onDestroy(() => this.graph.destroy());
-        this.fade = new CameraFade(app, camera.camera);
-        this.onDestroy(() => this.fade.destroy());
         this.modifiers = new GaussianModifiers(
             app,
             () =>
@@ -838,7 +840,7 @@ class Viewer {
         // Render voxel debug overlay; the frame takes the fade of the camera the view is through
         app.on('prerender', () => {
             this.voxelOverlay?.update();
-            this.fade.set(this.fadeShown());
+            if (this.fade?.set(this.fadeShown())) app.renderNextFrame = true;
         });
 
         // update state on first frame
@@ -1902,6 +1904,8 @@ class Viewer {
         }
         this.sky?.destroy();
         this.sky = null;
+        this.fade?.destroy();
+        this.fade = null;
 
         // configureCamera registers our device with the backbuffer srgb patch
         setBackBufferSrgb(app.graphicsDevice, false);
@@ -1961,7 +1965,13 @@ class Viewer {
         this.global.settings = next;
         const { app } = this.global;
 
-        if (!prev || prev.rendering !== next.rendering || prev.background !== next.background) {
+        // the fade is a CameraFrame effect, so a document starting or ending fading reconfigures
+        if (
+            !prev ||
+            prev.rendering !== next.rendering ||
+            prev.background !== next.background ||
+            usesFade(next) !== this.fades
+        ) {
             this.configureCamera(next);
             this.applySkybox(next.background.skybox);
         }
@@ -2400,11 +2410,14 @@ class Viewer {
 
         const postFxRequested = !config.nofx && (anyPostEffectEnabled(postEffectSettings) || highPrecisionRendering);
 
-        // the dynamic sky is a camera frame effect, so it needs one even with post effects off
+        // the dynamic sky and the camera fade are camera frame effects, so they need one even with
+        // post effects off
         const dynamicSky = background.skybox?.type === 'dynamic';
+        this.fades = usesFade(settings);
 
-        // CameraFrame has no XR path, so post effects and the dynamic sky are off for the session
-        const enableCameraFrame = state.xrMode === null && (postFxRequested || dynamicSky);
+        // CameraFrame has no XR path, so post effects, the dynamic sky and the fade are off for the
+        // session
+        const enableCameraFrame = state.xrMode === null && (postFxRequested || dynamicSky || this.fades);
 
         if (enableCameraFrame) {
             // create instance
@@ -2454,6 +2467,12 @@ class Viewer {
                 if (!cameraFrame.effects.includes(this.sky)) cameraFrame.addEffect(this.sky);
             } else if (this.sky && cameraFrame.effects.includes(this.sky)) {
                 cameraFrame.removeEffect(this.sky);
+            }
+            if (this.fades) {
+                this.fade ??= new CameraFadeEffect(app.graphicsDevice);
+                if (!cameraFrame.effects.includes(this.fade)) cameraFrame.addEffect(this.fade);
+            } else if (this.fade && cameraFrame.effects.includes(this.fade)) {
+                cameraFrame.removeEffect(this.fade);
             }
             cameraFrame.update();
 

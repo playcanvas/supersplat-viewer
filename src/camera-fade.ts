@@ -1,144 +1,95 @@
-import {
-    BLENDEQUATION_ADD,
-    BLENDEQUATION_REVERSE_SUBTRACT,
-    BLENDMODE_ONE,
-    BLENDMODE_ONE_MINUS_SRC_ALPHA,
-    BLENDMODE_ONE_MINUS_SRC_COLOR,
-    BlendState,
-    CULLFACE_NONE,
-    GraphNode,
-    Layer,
-    Mesh,
-    MeshInstance,
-    PRIMITIVE_TRIANGLES,
-    SEMANTIC_POSITION,
-    ShaderMaterial,
-    SORTMODE_NONE
-} from 'playcanvas';
-import type { AppBase, CameraComponent } from 'playcanvas';
+import { CameraFrameEffect, COMPOSESLOT_OUTPUT } from 'playcanvas';
+import type { GraphicsDevice } from 'playcanvas';
 
-// A camera's fade (0 clear, 1 black), drawn into the frame so captures and video include it: a
-// quad over the whole view, in a layer of its own after every other, so under CameraFrame it draws
-// after the compose (its after pass), over the post effects. It darkens as a camera does, not
-// evenly: half the fade scales the frame and half is taken off it, frame * (1 - f/2) - f/2, so
-// shadows go to black first and highlights last. Blending does it, the quad's colour f/2 taken
-// from the frame scaled by one minus that colour, with no pass reading the frame. The alpha goes
-// to opaque as a premultiplied black quad's would, so the page showing through a transparent
-// frame goes to black too
+import type { ExperienceSettings } from './settings';
 
-const vertexGLSL = /* glsl */ `
-    attribute vec2 vertex_position;
+// A camera's fade (0 clear, 1 black), a post effect: CameraFrame's compose applies it last, to the
+// display-space colour of every pixel (after tone mapping, grading and the other effects), so
+// captures and video include it, at no cost beyond the compose. It darkens as a camera does, not
+// evenly: half the fade scales the pixel's luminance and half is taken off it, L * (1 - f/2) - f/2,
+// and the colour is scaled with it, so shadows reach black first and highlights last, keeping
+// their hue. A frame showing through a transparent canvas keeps its alpha
 
-    void main(void) {
-        gl_Position = vec4(vertex_position, 0.0, 1.0);
+const glsl = /* glsl */ `
+    uniform float cameraFade;
+
+    vec3 applyCameraFade(vec3 color, vec2 uv) {
+        float l = dot(color, vec3(0.2126, 0.7152, 0.0722));
+        float faded = max(l * (1.0 - cameraFade * 0.5) - cameraFade * 0.5, 0.0);
+        return l > 0.0 ? color * (faded / l) : vec3(0.0);
     }
 `;
 
-const vertexWGSL = /* wgsl */ `
-    attribute vertex_position: vec2f;
+const wgsl = /* wgsl */ `
+    uniform cameraFade: f32;
 
-    @vertex
-    fn vertexMain(input: VertexInput) -> VertexOutput {
-        var output: VertexOutput;
-        output.position = vec4f(input.vertex_position, 0.0, 1.0);
-        return output;
+    fn applyCameraFade(color: vec3f, uv: vec2f) -> vec3f {
+        let f = uniform.cameraFade;
+        let l = dot(color, vec3f(0.2126, 0.7152, 0.0722));
+        let faded = max(l * (1.0 - f * 0.5) - f * 0.5, 0.0);
+        return select(vec3f(0.0), color * (faded / max(l, 1e-6)), l > 0.0);
     }
 `;
 
-const fragmentGLSL = /* glsl */ `
-    uniform float uFade;
-
-    void main(void) {
-        gl_FragColor = vec4(vec3(uFade * 0.5), uFade);
-    }
-`;
-
-const fragmentWGSL = /* wgsl */ `
-    uniform uFade: f32;
-
-    @fragment
-    fn fragmentMain(input: FragmentInput) -> FragmentOutput {
-        var output: FragmentOutput;
-        output.color = vec4f(vec3f(uniform.uFade * 0.5), uniform.uFade);
-        return output;
-    }
-`;
-
-class CameraFade {
-    private layer: Layer;
-
-    private material: ShaderMaterial;
-
-    private instance: MeshInstance;
-
+/** The camera fade, as an effect CameraFrame's compose applies. */
+class CameraFadeEffect extends CameraFrameEffect {
     private value = 0;
 
-    constructor(
-        private app: AppBase,
-        private camera: CameraComponent
-    ) {
-        const mesh = new Mesh(app.graphicsDevice);
-        mesh.setPositions(new Float32Array([-1, -1, 1, -1, 1, 1, -1, 1]), 2);
-        mesh.setIndices(new Uint16Array([0, 1, 2, 0, 2, 3]));
-        mesh.update(PRIMITIVE_TRIANGLES);
-
-        this.material = new ShaderMaterial({
-            uniqueName: 'sse-camera-fade',
-            vertexGLSL,
-            fragmentGLSL,
-            vertexWGSL,
-            fragmentWGSL,
-            attributes: { vertex_position: SEMANTIC_POSITION }
-        });
-        // colour: frame * (1 - src) - src; alpha: src + frame * (1 - src)
-        this.material.blendState = new BlendState(
-            true,
-            BLENDEQUATION_REVERSE_SUBTRACT,
-            BLENDMODE_ONE,
-            BLENDMODE_ONE_MINUS_SRC_COLOR,
-            BLENDEQUATION_ADD,
-            BLENDMODE_ONE,
-            BLENDMODE_ONE_MINUS_SRC_ALPHA
-        );
-        this.material.cull = CULLFACE_NONE;
-        this.material.depthTest = false;
-        this.material.depthWrite = false;
-        this.material.setParameter('uFade', 0);
-        this.material.update();
-
-        this.instance = new MeshInstance(mesh, this.material, new GraphNode('sse-camera-fade'));
-        // it covers the view wherever the camera looks
-        this.instance.cull = false;
-
-        this.layer = new Layer({
-            name: 'CameraFade',
-            enabled: false,
-            clearColorBuffer: false,
-            clearDepthBuffer: false,
-            opaqueSortMode: SORTMODE_NONE,
-            transparentSortMode: SORTMODE_NONE
-        });
-        this.layer.addMeshInstances([this.instance]);
-        app.scene.layers.push(this.layer);
-        camera.layers = [...camera.layers, this.layer.id];
+    constructor(device: GraphicsDevice) {
+        super(device, 'cameraFade', { slot: COMPOSESLOT_OUTPUT, glsl, wgsl });
+        this.setUniform('cameraFade', 0);
     }
 
-    /** How black the frame is: 0 clear, 1 black. The layer is off while clear. */
+    /**
+     * How black the frame is: 0 clear, 1 black.
+     *
+     * @param value - The fade, held within 0 to 1.
+     * @returns Whether it changed, so the frame is due to be drawn again.
+     */
     set(value: number) {
         const fade = Math.max(0, Math.min(1, value));
-        if (fade === this.value) return;
+        if (fade === this.value) return false;
         this.value = fade;
-        this.material.setParameter('uFade', fade);
-        this.layer.enabled = fade > 0;
-        this.app.renderNextFrame = true;
-    }
-
-    destroy() {
-        this.camera.layers = this.camera.layers.filter((id) => id !== this.layer.id);
-        this.app.scene.layers.remove(this.layer);
-        this.instance.destroy();
-        this.material.destroy();
+        this.setUniform('cameraFade', fade);
+        return true;
     }
 }
 
-export { CameraFade };
+// Whether a value is a `set` action writing a camera's fade
+const setsFade = (value: Record<string, unknown>) =>
+    value.action === 'set' &&
+    typeof value.target === 'object' &&
+    value.target !== null &&
+    'camera' in value.target &&
+    typeof value.values === 'object' &&
+    value.values !== null &&
+    'fade' in value.values;
+
+/**
+ * Whether a document fades a camera anywhere: a camera's own fade above 0, a fade track, or a
+ * `set` writing one in any event's or marker's actions. Such a document needs CameraFrame, the
+ * fade being one of its effects.
+ *
+ * @param settings - The document.
+ * @returns Whether it fades.
+ */
+const usesFade = (settings: ExperienceSettings) => {
+    if (settings.elements?.camera?.some((camera) => (camera.fade ?? 0) > 0)) return true;
+    if (
+        settings.animations?.some((animation) =>
+            animation.tracks.some((track) => 'camera' in track.target && 'fade' in track.keyframes.values)
+        )
+    ) {
+        return true;
+    }
+    // the actions, wherever events and markers keep them
+    const visit = (value: unknown): boolean => {
+        if (Array.isArray(value)) return value.some(visit);
+        if (typeof value !== 'object' || value === null) return false;
+        const record = value as Record<string, unknown>;
+        return setsFade(record) || Object.values(record).some(visit);
+    };
+    return visit(settings.elements) || visit(settings.animations);
+};
+
+export { CameraFadeEffect, usesFade };
