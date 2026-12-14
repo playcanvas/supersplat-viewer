@@ -8,12 +8,15 @@ import type { ExperienceSettings } from './settings';
 // captures and video include it, at no cost beyond the compose. It darkens as a camera does, not
 // evenly: half the fade scales the pixel's luminance and half is taken off it, L * (1 - f/2) - f/2,
 // and the colour is scaled with it, so shadows reach black first and highlights last, keeping
-// their hue. A frame showing through a transparent canvas keeps its alpha
+// their hue. The colour is first held to what the display shows: in high precision a bright sky
+// is brighter than white, and would otherwise outlast the fade. A frame showing through a
+// transparent canvas keeps its alpha
 
 const glsl = /* glsl */ `
     uniform float cameraFade;
 
     vec3 applyCameraFade(vec3 color, vec2 uv) {
+        color = clamp(color, 0.0, 1.0);
         float l = dot(color, vec3(0.2126, 0.7152, 0.0722));
         float faded = max(l * (1.0 - cameraFade * 0.5) - cameraFade * 0.5, 0.0);
         return l > 0.0 ? color * (faded / l) : vec3(0.0);
@@ -25,9 +28,10 @@ const wgsl = /* wgsl */ `
 
     fn applyCameraFade(color: vec3f, uv: vec2f) -> vec3f {
         let f = uniform.cameraFade;
-        let l = dot(color, vec3f(0.2126, 0.7152, 0.0722));
+        let c = clamp(color, vec3f(0.0), vec3f(1.0));
+        let l = dot(c, vec3f(0.2126, 0.7152, 0.0722));
         let faded = max(l * (1.0 - f * 0.5) - f * 0.5, 0.0);
-        return select(vec3f(0.0), color * (faded / max(l, 1e-6)), l > 0.0);
+        return select(vec3f(0.0), c * (faded / max(l, 1e-6)), l > 0.0);
     }
 `;
 
