@@ -485,6 +485,9 @@ class Viewer {
     /** Each camera's fade an animation writes (0 clear, 1 black); a camera with none is clear. */
     private animatedFade = new Map<number, number>();
 
+    // each camera's field of view as an animation or a `set` wrote it
+    private animatedFov = new Map<number, number>();
+
     /** Each splat's opacity an animation or a `set` writes, over its element's. */
     private animatedOpacity = new Map<number, number>();
 
@@ -1415,8 +1418,8 @@ class Viewer {
 
     /**
      * Shows an animation at a time while editing, for an authoring tool's timeline: every value it
-     * writes, at that time on its clock, whatever else would own it. Camera poses are left to the
-     * tool, which places the view. Null shows the document's values again. Ignored while playing.
+     * writes, at that time on its clock, whatever else would own it. The tool places the view
+     * itself. Null shows the document's values again. Ignored while playing.
      *
      * @param index - The animation, or null.
      * @param time - Seconds on its clock.
@@ -1443,7 +1446,7 @@ class Viewer {
     // The fade the frame shows: while editing, the camera the tool looks through as it previews;
     // otherwise the camera the view is through, the view animation's or the current camera
     private fadeShown() {
-        const camera = this.editing ? this.previewThrough : (this.player.viewPose?.camera ?? this.currentCamera);
+        const camera = this.editing ? this.previewThrough : (this.player.viewCamera ?? this.currentCamera);
         return camera === null ? 0 : this.cameraFade(camera);
     }
 
@@ -1452,9 +1455,19 @@ class Viewer {
         return this.animatedFade.get(camera) ?? this.settings.elements?.camera?.[camera]?.fade ?? 0;
     }
 
+    // A camera's field of view as shown: as an animation or a `set` wrote it, else its own
+    private cameraFov(camera: number) {
+        return this.animatedFov.get(camera) ?? this.settings.elements?.camera?.[camera]?.fov ?? 60;
+    }
+
+    // Each camera's node, by camera index, for the player to tell which animations move a camera
+    private cameraNodes() {
+        return (this.settings.elements?.camera ?? []).map((camera) => camera.node);
+    }
+
     // Every animation stops, and the values they wrote go back to the document's
     private resetAnimations() {
-        this.player.setAnimations(this.settings.animations ?? [], true);
+        this.player.setAnimations(this.settings.animations ?? [], true, this.cameraNodes());
         this.restoreValues();
         this.syncTimeline(this.settings.start?.timeline ?? null);
     }
@@ -1466,6 +1479,7 @@ class Viewer {
         this.previewing = null;
         this.previewThrough = null;
         this.animatedFade.clear();
+        this.animatedFov.clear();
         this.animatedOpacity.clear();
         this.modifiers.clearEnabled();
         this.global.app.renderNextFrame = true;
@@ -2011,10 +2025,10 @@ class Viewer {
             this.modifiers.setEffects(elements?.effect ?? [], elements?.volume ?? []);
         }
 
-        if (!prev || prev.animations !== next.animations) {
+        if (!prev || prev.animations !== next.animations || prevElements?.camera !== elements?.camera) {
             const animations = next.animations ?? [];
             const reset = !prev || remap.animations || (prev.animations?.length ?? 0) !== animations.length;
-            this.player.setAnimations(animations, reset);
+            this.player.setAnimations(animations, reset, this.cameraNodes());
             this.syncTimeline(reset ? (next.start?.timeline ?? null) : undefined);
             // a previewed animation's values go back to the document's, for the tool to preview again
             if (this.previewing !== null) this.restoreValues();
@@ -2026,17 +2040,30 @@ class Viewer {
     /** The current camera's index in `elements.camera`. */
     private currentCamera = 0;
 
-    // A document camera in world space, or null when the document has none
+    // A document camera in world space, at its node, looking at its focus point; null when the
+    // document has none
     private resolveCamera(index: number): ResolvedCamera | null {
         const camera = this.settings.elements?.camera?.[index];
         if (!camera) return null;
+        const { position, target } = this.cameraPlace(camera.node, camera.focus);
         return {
-            position: this.graph.toWorld(camera.node, camera.position),
-            target: this.graph.toWorld(camera.node, camera.lookAt),
+            position,
+            target,
             fov: camera.fov,
             constraints: camera.constraints,
             scale: this.graph.worldScale(camera.node)
         };
+    }
+
+    // Where a camera's node puts it in world space, and the point it looks at: the one an
+    // animation aims the node at, else `focus` ahead along the node's -Z
+    private cameraPlace(node: number, focus: number) {
+        const entity = this.graph.entity(node);
+        const position = entity.getPosition().clone();
+        const target =
+            this.graph.aimPoint(node) ??
+            new Vec3().copy(entity.forward).mulScalar(focus * this.graph.worldScale(node)).add(position);
+        return { position, target };
     }
 
     // The start camera: the home view and the reset target
@@ -2044,19 +2071,15 @@ class Viewer {
         return this.resolveCamera(this.settings.start?.camera ?? 0);
     }
 
-    // The animation driving the view, its pose carried into world space by its camera's node
+    // The pose of the camera the view animation moves, in world space
     private viewPose(): ViewPose | null {
-        const pose = this.player.viewPose;
-        if (!pose) return null;
-        const node = this.settings.elements?.camera?.[pose.camera]?.node;
-        return {
-            position: this.graph.toWorld(node, pose.position),
-            target: this.graph.toWorld(node, pose.lookAt),
-            fov: pose.fov
-        };
+        const index = this.player.viewCamera;
+        const camera = index === null ? undefined : this.settings.elements?.camera?.[index];
+        if (index === null || !camera) return null;
+        return { ...this.cameraPlace(camera.node, camera.focus), fov: this.cameraFov(index) };
     }
 
-    // Values an animation writes, other than the view's pose
+    // Values an animation writes
     private writeValue(target: TrackTarget, name: string, value: number[]) {
         if ('splat' in target) {
             const loaded = this.splats[target.splat]?.loaded;
@@ -2072,6 +2095,8 @@ class Viewer {
             this.modifiers.setEnabled(target.effect, value[0] >= 0.5);
         } else if ('camera' in target && name === 'fade') {
             this.animatedFade.set(target.camera, value[0]);
+        } else if ('camera' in target && name === 'fov') {
+            this.animatedFov.set(target.camera, value[0]);
         } else if ('setting' in target) {
             if (target.setting === 'background.skybox') {
                 this.animatedSky[name as keyof SkyValues] = value[0];
@@ -2099,7 +2124,10 @@ class Viewer {
             return name === 'time' && sequence ? [sequence.time] : null;
         }
         if ('node' in target) return this.graph.animatedValue(target.node, name);
-        if ('camera' in target) return name === 'fade' ? [this.cameraFade(target.camera)] : null;
+        if ('camera' in target) {
+            if (name === 'fade') return [this.cameraFade(target.camera)];
+            return name === 'fov' ? [this.cameraFov(target.camera)] : null;
+        }
         if ('setting' in target) {
             if (target.setting === 'background.skybox' && name in SKY_DEFAULTS) {
                 const key = name as keyof SkyValues;

@@ -1,8 +1,20 @@
 import { createFigure8Track } from '../animation/create-figure8-track';
 import { createRotateTrack } from '../animation/create-rotate-track';
+import { eulerAngles, lookRotation } from '../scene/look-rotation';
 
 import type { AnimTrack as AnimTrackV2, ExperienceSettings as V2 } from './v2';
-import type { Animation, Annotation, Assets, Camera, Elements, ExperienceSettingsV3, GsplatFormat, Start } from './v3';
+import type {
+    Animation,
+    Annotation,
+    Assets,
+    Camera,
+    CameraPose,
+    Elements,
+    ExperienceSettingsV3,
+    GsplatFormat,
+    SceneNode,
+    Start
+} from './v3';
 
 /** An axis-aligned box in world space, as the v2 viewer measured the splat. */
 type SceneBounds = {
@@ -46,15 +58,27 @@ const DEFAULT_FOV = 85;
 
 // The v2 viewer's framing camera: looking at the bounds' centre from (2, 1, 2), far enough back
 // for the bounds' half diagonal to fill the fov
-const frameCamera = ({ center, halfExtents }: SceneBounds, fov: number): Camera => {
+const frameCamera = ({ center, halfExtents }: SceneBounds, fov: number): CameraPose => {
     const size = Math.hypot(...halfExtents);
     const distance = size / Math.sin((fov / 180) * Math.PI * 0.5);
     const k = distance / Math.hypot(2, 1, 2);
     return {
-        node: 0,
         position: [center[0] + 2 * k, center[1] + k, center[2] + 2 * k],
         lookAt: [...center],
         fov
+    };
+};
+
+// A v2 camera pose as a node of its own and the camera on it: the node at the position, turned to
+// look at the target, the camera's focus the distance to it
+const placeCamera = (pose: CameraPose, node: number): { node: SceneNode; camera: Camera } => {
+    const direction = pose.lookAt.map((v, i) => v - pose.position[i]);
+    return {
+        node: {
+            transform: { position: [...pose.position], rotation: eulerAngles(lookRotation(direction)) }
+        },
+        // a target on the camera has no direction; orbit's centre then sits a unit ahead
+        camera: { node, fov: pose.fov, focus: Math.hypot(...direction) || 1 }
     };
 };
 
@@ -91,15 +115,24 @@ const gsplatFormatOf = (url: string, filename?: string): GsplatFormat => {
     return (name.split('.').pop() ?? '') as GsplatFormat;
 };
 
-// One v2 camera track as a v3 animation on camera 0. Times move from frames to seconds, and the
-// animation keeps the frame rate as the grid editors snap to. A repeating track whose last key
-// lands exactly on its duration loops in v2 over one extra second (`anim-state.ts` in v1.44.0),
-// which only shapes the spline's end tangents, so the track's period (its duration) gains that
-// second, while the animation's clock keeps v2's duration, where v2 wraps
-const migrateAnimTrack = (track: AnimTrackV2): Animation => {
+// One v2 camera track as a v3 animation moving camera 0: its node's position and the point it
+// looks at, and its field of view, each splined as v2 splined them (each value is its own curve,
+// so two tracks play as v2's one). Times move from frames to seconds, and the animation keeps the
+// frame rate as the grid editors snap to. A repeating track whose last key lands exactly on its
+// duration loops in v2 over one extra second (`anim-state.ts` in v1.44.0), which only shapes the
+// spline's end tangents, so the track's period (its duration) gains that second, while the
+// animation's clock keeps v2's duration, where v2 wraps
+const migrateAnimTrack = (track: AnimTrackV2, cameraNode: number): Animation => {
     const { duration, frameRate, loopMode, smoothness, keyframes } = track;
     const times = keyframes.times.map((t) => t / frameRate);
     const extra = loopMode === 'repeat' && keyframes.times[keyframes.times.length - 1] / frameRate === duration ? 1 : 0;
+    const curve = {
+        duration: duration + extra,
+        loopMode,
+        // v2 validated 'step' but always played a spline
+        interpolation: 'spline' as const,
+        smoothness
+    };
     return {
         name: track.name,
         controllable: true,
@@ -108,20 +141,20 @@ const migrateAnimTrack = (track: AnimTrackV2): Animation => {
         frameRate,
         tracks: [
             {
-                target: { camera: 0 },
-                duration: duration + extra,
-                loopMode,
-                // v2 validated 'step' but always played a spline
-                interpolation: 'spline',
-                smoothness,
+                target: { node: cameraNode },
+                ...curve,
                 keyframes: {
                     times,
                     values: {
                         position: keyframes.values.position.slice(),
-                        lookAt: keyframes.values.target.slice(),
-                        fov: keyframes.values.fov.slice()
+                        lookAt: keyframes.values.target.slice()
                     }
                 }
+            },
+            {
+                target: { camera: 0 },
+                ...curve,
+                keyframes: { times: times.slice(), values: { fov: keyframes.values.fov.slice() } }
             }
         ]
     };
@@ -130,7 +163,8 @@ const migrateAnimTrack = (track: AnimTrackV2): Animation => {
 /**
  * Migrates a v2 document to v3, as `docs/experience-settings-v3.md` §3 describes. Mechanical and
  * deterministic: v2 indices stay v3 indices, one top-level node with no transform holds
- * everything (so world positions are unchanged), and every asset table has at most one entry.
+ * everything (so world positions are unchanged), each camera on a child node of its own, and
+ * every asset table has at most one entry.
  * Does not mutate its input.
  *
  * @param v2 - A valid v2 document.
@@ -153,28 +187,32 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
 
     // cameras keep their indices. With none, the v2 viewer framed the bounds; without the
     // bounds, the first key of the first track places camera 0
-    const cameras: Camera[] = v2.cameras.map(({ initial }) => ({
-        node: 0,
+    const poses: CameraPose[] = v2.cameras.map(({ initial }) => ({
         position: [...initial.position],
         lookAt: [...initial.target],
         fov: initial.fov
     }));
     const track0 = v2.animTracks[0];
-    if (cameras.length === 0 && bounds) {
-        cameras.push(frameCamera(bounds, DEFAULT_FOV));
-    } else if (cameras.length === 0 && track0 && track0.keyframes.times.length > 0) {
+    if (poses.length === 0 && bounds) {
+        poses.push(frameCamera(bounds, DEFAULT_FOV));
+    } else if (poses.length === 0 && track0 && track0.keyframes.times.length > 0) {
         const { position, target, fov } = track0.keyframes.values;
-        cameras.push({
-            node: 0,
+        poses.push({
             position: [position[0], position[1], position[2]],
             lookAt: [target[0], target[1], target[2]],
             fov: fov[0]
         });
     }
-    if (cameras.length > 0) {
-        elements.camera = cameras;
+    // camera i on node i + 1, a child of the top-level node
+    const nodes: SceneNode[] = [{}];
+    const placed = poses.map((pose, i) => placeCamera(pose, i + 1));
+    if (placed.length > 0) {
+        nodes[0].children = placed.map((_, i) => i + 1);
+        placed.forEach((p) => nodes.push(p.node));
+        elements.camera = placed.map((p) => p.camera);
         start.camera = 0;
     }
+    const cameraNode = 1;
 
     const annotations: Annotation[] = v2.annotations.map((a) => ({
         node: 0,
@@ -205,7 +243,7 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
         }
     }
 
-    const animations = v2.animTracks.map(migrateAnimTrack);
+    const animations = v2.animTracks.map((track) => migrateAnimTrack(track, cameraNode));
 
     // an animated GSAF plays its sequence on a controllable animation of its own, after the
     // camera tracks so their indices hold. The v2 viewer never animated the camera of GSAF
@@ -234,18 +272,18 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
     } else if (v2.startMode === 'animTrack' && animations.length > 0) {
         start.animations = [0];
         start.timeline = 0;
-    } else if (bounds && cameras.length > 0) {
+    } else if (bounds && poses.length > 0) {
         // Every other v2 scene animated from its first frame: a camera outside the bounds orbits
         // its target, one inside traces a small figure-8 (v1.44.0 `camera-manager.ts`). The
         // animation joins the document, after the authored tracks so their indices hold
-        const home = cameras[0];
+        const home = poses[0];
         const object = !contains(bounds, home.position);
         const track = (object ? createRotateTrack : createFigure8Track)(
             point(home.position),
             point(home.lookAt),
             home.fov
         );
-        animations.push({ ...migrateAnimTrack(track), name: object ? 'Orbit' : 'Figure 8' });
+        animations.push({ ...migrateAnimTrack(track, cameraNode), name: object ? 'Orbit' : 'Figure 8' });
         start.animations = [animations.length - 1];
         start.timeline = animations.length - 1;
     }
@@ -270,7 +308,7 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
         background: {
             color: [...v2.background.color]
         },
-        nodes: [{}],
+        nodes,
         elements
     };
 

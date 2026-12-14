@@ -2,8 +2,9 @@ import type { Animation, TrackTarget } from '../settings';
 
 import { loopTime, TrackCurve } from './track-curve';
 
-// Values that place a camera: an animation writing them drives the view while it plays
-const POSE_VALUES = ['position', 'lookAt', 'fov'];
+// Node values that move what the node places: an animation writing them on a camera's node drives
+// the view while it plays
+const PLACE_VALUES = ['position', 'rotation', 'lookAt'];
 
 /** Receives the values a track writes, for the targets the viewer applies itself. */
 type ValueWriter = (target: TrackTarget, name: string, value: number[]) => void;
@@ -23,7 +24,7 @@ type TrackRuntime = {
 type AnimationRuntime = {
     animation: Animation;
     tracks: TrackRuntime[];
-    // the camera whose pose it animates, or null
+    // the camera whose node it moves, or null
     poseCamera: number | null;
     // started and not stopped; a paused animation is still playing
     playing: boolean;
@@ -46,15 +47,11 @@ type Tween = {
     duration: number;
 };
 
-/** A camera pose an animation writes, in the camera's node space. */
-type AnimatedPose = {
-    camera: number;
-    position: number[];
-    lookAt: number[];
-    fov: number;
-};
-
 const targetKey = (target: TrackTarget) => JSON.stringify(target);
+
+// The key a value is owned under: `lookAt` turns a node as `rotation` does, so they are one value
+const valueKey = (target: TrackTarget, name: string) =>
+    `${targetKey(target)} ${'node' in target && name === 'lookAt' ? 'rotation' : name}`;
 
 // The elapsed times in (from, to] (or [from, to] when `inclusive`) at which a clock is at `base`
 // on a cycle of `period` seconds (Infinity for a clock that doesn't repeat)
@@ -79,13 +76,13 @@ const blend = (from: number[], to: number[], f: number, quaternion: boolean) => 
  * Plays a document's animations, as `docs/experience-settings-v3.md` §2.5 describes. Each
  * animation's clock maps elapsed time into its duration; each track maps the clock onto its own
  * curve. Each value has one writer at a time, the last animation to start writing it: a newer one
- * silences the older on that value only, until the older restarts. An animation with camera pose
- * tracks drives the view while it plays, and only the last one started does. A `set` action is
+ * silences the older on that value only, until the older restarts. An animation moving a camera's
+ * node drives the view while it plays, and only the last one started does. A `set` action is
  * a writer too ({@link set}): the newest writer of the values it names, moving them there.
  * Markers fire as playback passes them, never on seek.
  *
- * Holds no engine state: values go to the writer, and the view's pose is read from
- * {@link viewPose}.
+ * Holds no engine state: values go to the writer, the view's camera moving with its node; which
+ * camera that is, is {@link viewCamera}.
  */
 class AnimationPlayer {
     /** Called with every value a playing animation owns, each update and on seek. */
@@ -113,8 +110,6 @@ class AnimationPlayer {
 
     private _view: number | null = null;
 
-    private pose: AnimatedPose = { camera: 0, position: [0, 0, 0], lookAt: [0, 0, -1], fov: 60 };
-
     constructor(write: ValueWriter, read: ValueReader = () => null) {
         this.write = write;
         this.read = read;
@@ -127,8 +122,9 @@ class AnimationPlayer {
      *
      * @param animations - The document's animations.
      * @param reset - Whether entries' runtime state resets.
+     * @param cameraNodes - Each camera's node, by camera index, for which animations move a camera.
      */
-    setAnimations(animations: readonly Animation[], reset: boolean) {
+    setAnimations(animations: readonly Animation[], reset: boolean, cameraNodes: readonly number[] = []) {
         const previous = this.runtimes;
         if (reset) {
             this.owners.clear();
@@ -139,14 +135,15 @@ class AnimationPlayer {
             let poseCamera: number | null = null;
             const tracks = animation.tracks.map((track) => {
                 const curve = new TrackCurve(track);
-                const key = targetKey(track.target);
-                if ('camera' in track.target && curve.names.some((n) => POSE_VALUES.includes(n))) {
-                    poseCamera = track.target.camera;
+                const { target } = track;
+                const camera = 'node' in target ? cameraNodes.indexOf(target.node) : -1;
+                if (camera !== -1 && curve.names.some((n) => PLACE_VALUES.includes(n))) {
+                    poseCamera = camera;
                 }
                 return {
-                    target: track.target,
+                    target,
                     curve,
-                    keys: curve.names.map((name) => `${key} ${name}`),
+                    keys: curve.names.map((name) => valueKey(target, name)),
                     result: [] as number[]
                 };
             });
@@ -180,9 +177,9 @@ class AnimationPlayer {
         return this._view;
     }
 
-    /** The view animation's camera pose at its current time, or null when none drives the view. */
-    get viewPose(): Readonly<AnimatedPose> | null {
-        return this._view === null ? null : this.pose;
+    /** The camera the view animation moves, or null when none drives the view. */
+    get viewCamera(): number | null {
+        return this._view === null ? null : this.runtimes[this._view].poseCamera;
     }
 
     animation(index: number): Animation | undefined {
@@ -204,7 +201,7 @@ class AnimationPlayer {
         return !!r && r.animation.loopMode === 'none' && r.elapsed >= r.animation.duration;
     }
 
-    /** Whether an animation writes a camera's pose, and so drives the view while it plays. */
+    /** Whether an animation moves a camera's node, and so drives the view while it plays. */
     drivesView(index: number) {
         const r = this.runtimes[index];
         return !!r && r.poseCamera !== null;
@@ -273,8 +270,7 @@ class AnimationPlayer {
     /**
      * Sets values on a target, as a `set` action does: it becomes the newest writer of each, so an
      * animation writing one stops until it restarts, and moves each from where the scene shows it
-     * over `duration` seconds (at once when 0, or when the value can't be read). A camera's pose
-     * isn't set this way; `setCamera` makes a camera current.
+     * over `duration` seconds (at once when 0, or when the value can't be read).
      *
      * @param target - The target, as a track's.
      * @param values - Value name to its numbers.
@@ -282,14 +278,12 @@ class AnimationPlayer {
      */
     set(target: TrackTarget, values: Record<string, number[]>, duration = 0) {
         const owner = this.nextSet--;
-        const key = targetKey(target);
         Object.entries(values).forEach(([name, to]) => {
-            if ('camera' in target && POSE_VALUES.includes(name)) return;
-            const valueKey = `${key} ${name}`;
-            this.owners.set(valueKey, owner);
+            const key = valueKey(target, name);
+            this.owners.set(key, owner);
             const from = duration > 0 ? this.read(target, name) : null;
             if (from && from.length === to.length) {
-                this.tweens.push({ owner, target, name, key: valueKey, from, to, elapsed: 0, duration });
+                this.tweens.push({ owner, target, name, key, from, to, elapsed: 0, duration });
             } else {
                 this.write(target, name, to.slice());
             }
@@ -354,8 +348,7 @@ class AnimationPlayer {
 
     /**
      * Writes every value an animation writes at a time on its clock, whoever owns it, without
-     * touching its playback: an authoring tool's preview. Camera poses are left out; the tool
-     * places the view.
+     * touching its playback: an authoring tool's preview. The tool places the view itself.
      *
      * @param index - The animation.
      * @param time - Seconds on its clock, held within its duration.
@@ -370,9 +363,7 @@ class AnimationPlayer {
             let offset = 0;
             curve.names.forEach((name, n) => {
                 const size = curve.sizes[n];
-                if (!('camera' in track.target && POSE_VALUES.includes(name))) {
-                    this.write(track.target, name, result.slice(offset, offset + size));
-                }
+                this.write(track.target, name, result.slice(offset, offset + size));
                 offset += size;
             });
         }
@@ -393,14 +384,7 @@ class AnimationPlayer {
                         curve.evaluate(clock, result);
                         evaluated = true;
                     }
-                    const value = result.slice(offset, offset + size);
-                    if (index === this._view && 'camera' in track.target && POSE_VALUES.includes(name)) {
-                        this.pose.camera = track.target.camera;
-                        if (name === 'fov') this.pose.fov = value[0];
-                        else this.pose[name as 'position' | 'lookAt'] = value;
-                    } else {
-                        this.write(track.target, name, value);
-                    }
+                    this.write(track.target, name, result.slice(offset, offset + size));
                 }
                 offset += size;
             });
@@ -408,5 +392,5 @@ class AnimationPlayer {
     }
 }
 
-export type { AnimatedPose, ValueReader, ValueWriter };
+export type { ValueReader, ValueWriter };
 export { AnimationPlayer };

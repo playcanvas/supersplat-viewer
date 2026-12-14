@@ -162,6 +162,31 @@ describe('AnimationPlayer', () => {
         for (let i = 0; i < n; i++) player.update(dt);
     };
 
+    describe('the view', () => {
+        const move = (node) => ({
+            target: { node },
+            duration: 2,
+            loopMode: 'none',
+            interpolation: 'linear',
+            keyframes: { times: [0, 2], values: { position: [0, 0, 0, 1, 0, 0], lookAt: [0, 0, -1, 1, 0, -1] } }
+        });
+
+        it('follows the camera whose node the newest animation moves', () => {
+            const { player, last } = recorder();
+            // camera 0 on node 3, camera 1 on node 4; node 5 places no camera
+            player.setAnimations([animation({ tracks: [move(3)] }), animation({ tracks: [move(5)] })], true, [3, 4]);
+            assert.equal(player.viewCamera, null);
+            player.play(1);
+            assert.equal(player.viewCamera, null, 'moving a node with no camera doesn’t take the view');
+            player.play(0);
+            assert.equal(player.viewCamera, 0);
+            player.update(1);
+            assert.deepEqual(last('position'), [0.5, 0, 0], 'the node moves as any node does');
+            player.stop(0);
+            assert.equal(player.viewCamera, null);
+        });
+    });
+
     describe('markers', () => {
         const markers = [{ time: 0 }, { time: 1 }, { time: 2 }].map((m) => ({ ...m, actions: [] }));
 
@@ -304,13 +329,31 @@ describe('AnimationPlayer', () => {
             assert.deepEqual(last('opacity'), [0.5], 'the animation’s, not the set’s');
         });
 
-        it('leaves a camera’s pose alone', () => {
+        it('sets a camera’s fov and fade, and a node’s look-at point', () => {
             const { player, written } = recorder();
-            player.set({ camera: 0 }, { position: [1, 2, 3], fade: [1] });
+            player.set({ camera: 0 }, { fov: [40], fade: [1] });
+            player.set({ node: 1 }, { lookAt: [0, 0, 0] });
             assert.deepEqual(
                 written.map((w) => w.name),
-                ['fade']
+                ['fov', 'fade', 'lookAt']
             );
+        });
+
+        it('owns a node’s rotation and look-at point as one value', () => {
+            const { player, written } = recorder();
+            const turn = {
+                target: { node: 1 },
+                duration: 1,
+                loopMode: 'none',
+                interpolation: 'linear',
+                keyframes: { times: [0, 1], values: { rotation: [0, 0, 0, 1, 0, 0, 0, 1] } }
+            };
+            player.setAnimations([animation({ tracks: [turn] })], true);
+            player.play(0);
+            player.set({ node: 1 }, { lookAt: [0, 0, 0] });
+            const count = written.length;
+            player.update(0.5);
+            assert.equal(written.length, count, 'the set took the node’s turn from the animation');
         });
 
         it('a reset forgets every set', () => {

@@ -3,6 +3,8 @@ import type { AppBase } from 'playcanvas';
 
 import type { SceneNode } from '../settings';
 
+import { lookRotation } from './look-rotation';
+
 const tmp = new Vec3();
 const quat = new Quat();
 
@@ -82,7 +84,9 @@ class SceneGraph {
 
     /**
      * Sets a value an animation writes on a node, in place of its transform's: `position`,
-     * `rotation` (a quaternion, x y z w) or `scale` (uniform). Unknown values and nodes are ignored.
+     * `rotation` (a quaternion, x y z w), `lookAt` (a point in the parent's space the node's -Z
+     * turns to, the parent's +Y up, kept as the node moves) or `scale` (uniform). Unknown values
+     * and nodes are ignored.
      *
      * @param index - The node.
      * @param name - The value.
@@ -91,24 +95,64 @@ class SceneGraph {
     setAnimated(index: number, name: string, value: number[]) {
         const entity = this.entities[index];
         if (!entity) return;
-        if (name === 'position') entity.setLocalPosition(value[0], value[1], value[2]);
-        else if (name === 'rotation') entity.setLocalRotation(quat.set(value[0], value[1], value[2], value[3]));
-        else if (name === 'scale') entity.setLocalScale(value[0], value[0], value[0]);
-        else return;
+        if (name === 'position') {
+            entity.setLocalPosition(value[0], value[1], value[2]);
+            if (this.aims.has(index)) this.aim(index);
+        } else if (name === 'rotation') {
+            this.aims.delete(index);
+            entity.setLocalRotation(quat.set(value[0], value[1], value[2], value[3]));
+        } else if (name === 'lookAt') {
+            this.aims.set(index, value.slice(0, 3));
+            this.aim(index);
+        } else if (name === 'scale') {
+            entity.setLocalScale(value[0], value[0], value[0]);
+        } else {
+            return;
+        }
         this.app.renderNextFrame = true;
+    }
+
+    // the points animated nodes look at, in their parents' space
+    private aims = new Map<number, number[]>();
+
+    // turns a node to the point it looks at
+    private aim(index: number) {
+        const entity = this.entities[index];
+        const point = this.aims.get(index);
+        if (!entity || !point) return;
+        const p = entity.getLocalPosition();
+        const [x, y, z, w] = lookRotation([point[0] - p.x, point[1] - p.y, point[2] - p.z]);
+        entity.setLocalRotation(quat.set(x, y, z, w));
+    }
+
+    /**
+     * The point an animation has a node looking at, in world space, or null when none does.
+     *
+     * @param index - The node.
+     * @param result - Receives the world point.
+     * @returns The result, or null.
+     */
+    aimPoint(index: number, result = new Vec3()): Vec3 | null {
+        const point = this.aims.get(index);
+        const entity = this.entities[index];
+        if (!point || !entity) return null;
+        tmp.set(point[0], point[1], point[2]);
+        const parent = entity.parent;
+        return parent ? parent.getWorldTransform().transformPoint(tmp, result) : result.copy(tmp);
     }
 
     /**
      * A value of a node's transform as it is now, as {@link setAnimated} takes it; null for an
-     * unknown value or node.
+     * unknown value or node, or a `lookAt` no animation set.
      *
      * @param index - The node.
-     * @param name - `position`, `rotation` or `scale`.
+     * @param name - `position`, `rotation`, `lookAt` or `scale`.
      * @returns Its numbers.
      */
     animatedValue(index: number, name: string): number[] | null {
         const entity = this.entities[index];
         if (!entity) return null;
+        if (name === 'lookAt') return this.aims.get(index)?.slice() ?? null;
         if (name === 'position') {
             const p = entity.getLocalPosition();
             return [p.x, p.y, p.z];
@@ -122,6 +166,7 @@ class SceneGraph {
 
     /** Puts every node back at its own transform, after animations moved them. */
     restore() {
+        this.aims.clear();
         this.nodes.forEach((node, i) => this.place(i, node));
         this.app.renderNextFrame = true;
     }

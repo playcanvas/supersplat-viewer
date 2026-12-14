@@ -184,17 +184,23 @@ type CameraConstraints = {
     orbit?: OrbitConstraints;
 };
 
-/** A camera placed at `node`, with its pose in the node's local space. */
-type Camera = Named &
-    CameraPose & {
-        node: number;
-        constraints?: CameraConstraints;
-        /**
-         * How black the view through it is, 0 clear to 1 black; default 0. Animatable: tracks and
-         * `set` change it, and it comes back when they stop.
-         */
-        fade?: number;
-    };
+/**
+ * A camera at its node's transform, looking down the node's -Z with +Y up; each camera has a node
+ * of its own. Animating the node moves the camera.
+ */
+type Camera = Named & {
+    node: number;
+    /** Vertical field of view, degrees. Animatable. */
+    fov: number;
+    /** Distance ahead to the focus point, orbit's centre, in the node's units. Greater than 0. */
+    focus: number;
+    constraints?: CameraConstraints;
+    /**
+     * How black the view through it is, 0 clear to 1 black; default 0. Animatable: tracks and
+     * `set` change it, and it comes back when they stop.
+     */
+    fade?: number;
+};
 
 /**
  * A sound: `audio` indexes `assets.audio`. A sound with a `distance` is spatial: it sits at its
@@ -284,11 +290,12 @@ type Annotation = Named & {
 // --- animation ---
 
 /**
- * Keyframed values on one target. Value names are relative to the target (`position`, `lookAt`,
- * `fov`, `fade` on a camera; `opacity` and `time` on a splat; `gain` on a sound; `enabled` on an effect;
+ * Keyframed values on one target. Value names are relative to the target (`fov` and `fade` on a
+ * camera; `opacity` and `time` on a splat; `gain` on a sound; `enabled` on an effect;
  * `position`, `rotation` (a quaternion, x y z w) and `scale` (uniform) on a node, in its parent's
- * space, in place of its `transform`; `timeOfDay` on `background.skybox`); the viewer ignores
- * targets and values it doesn't know. All
+ * space, in place of its `transform`, or `lookAt` in place of `rotation`: a point in the parent's
+ * space the node's -Z turns to, the parent's +Y up; `timeOfDay` on `background.skybox`). A camera
+ * moves with its node. The viewer ignores targets and values it doesn't know. All
  * times are in seconds, as in glTF. Keyframe times are non-decreasing and within `duration`; two
  * keys at the same time are a cut, an instant jump. A track is self-contained: its `duration`,
  * `loopMode` and `interpolation` define its whole curve, so it means the same in any animation.
@@ -480,8 +487,6 @@ const TARGET_KINDS = ['camera', 'splat', 'sound', 'effect', 'node', 'setting'] a
 // Values the viewer animates or sets per target kind, with the numbers per key
 const TARGET_VALUES: Record<string, Map<string, number>> = {
     camera: new Map([
-        ['position', 3],
-        ['lookAt', 3],
         ['fov', 1],
         ['fade', 1]
     ]),
@@ -491,10 +496,12 @@ const TARGET_VALUES: Record<string, Map<string, number>> = {
     ]),
     sound: new Map([['gain', 1]]),
     effect: new Map([['enabled', 1]]),
-    // a node's transform in its parent's space: rotation as a quaternion (x, y, z, w), scale uniform
+    // a node's transform in its parent's space: rotation as a quaternion (x, y, z, w), or a point
+    // to look at in its place; scale uniform
     node: new Map([
         ['position', 3],
         ['rotation', 4],
+        ['lookAt', 3],
         ['scale', 1]
     ])
 };
@@ -536,7 +543,13 @@ const SUPPORTED_TARGET_KINDS = ['camera', 'splat', 'sound', 'effect', 'node', 's
 const VOLUME_EVENTS = ['enter', 'exit', 'click'];
 const ANNOTATION_EVENTS = ['select', 'deselect'];
 const ANIMATION_EVENTS = ['end', 'interrupt'];
-const CAMERA_POSE_VALUES = ['position', 'lookAt', 'fov'];
+// Node values that move what the node places: an animation writing them on a camera's node moves
+// the camera
+const NODE_PLACE_VALUES = ['position', 'rotation', 'lookAt'];
+
+// The name a value is written under: `lookAt` turns a node as `rotation` does, so the two are one
+// value for ownership and conflicts
+const writtenName = (target: TrackTarget, name: string) => ('node' in target && name === 'lookAt' ? 'rotation' : name);
 
 type AssetType = (typeof ASSET_TYPES)[number];
 
@@ -798,7 +811,8 @@ const validateCamera = (data: unknown, path: string): Camera => {
     const obj = assertObject(data, path);
     validateName(obj, path);
     assertIndex(obj.node, `${path}.node`);
-    validateCameraPose(obj, path);
+    assertNumber(obj.fov, `${path}.fov`);
+    assertPositive(obj.focus, `${path}.focus`);
     if (obj.constraints !== undefined) validateCameraConstraints(obj.constraints, `${path}.constraints`);
     if (obj.fade !== undefined) assertUnit(obj.fade, `${path}.fade`);
     return data as Camera;
@@ -923,8 +937,8 @@ const validateTrack = (data: unknown, path: string): Track => {
         }
         checkUnitValue(name, numbers, vp);
     });
-    if ('camera' in target && (vals.position === undefined) !== (vals.lookAt === undefined)) {
-        throw new Error(`${path}.keyframes.values must have position and lookAt together`);
+    if ('node' in target && vals.rotation !== undefined && vals.lookAt !== undefined) {
+        throw new Error(`${path}.keyframes.values must have rotation or lookAt, not both`);
     }
 
     // Times are within the track and non-decreasing; a repeated time is a cut, with at least one
@@ -967,7 +981,7 @@ const validateAnimation = (data: unknown, path: string): Animation => {
     const written = new Map<string, number>();
     (obj.tracks as Track[]).forEach((track, j) => {
         Object.keys(track.keyframes.values).forEach((name) => {
-            const key = `${JSON.stringify(track.target)} ${name}`;
+            const key = `${JSON.stringify(track.target)} ${writtenName(track.target, name)}`;
             if (written.has(key)) {
                 throw new Error(
                     `${path}.tracks[${j}] writes ${name} on the same target as tracks[${written.get(key)}]`
@@ -1149,7 +1163,16 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
         checkNode(s.node, `settings.elements.splat[${i}].node`);
         checkAsset(s.gsplat, 'gsplat', `settings.elements.splat[${i}].gsplat`);
     });
-    cameras.forEach((c, i) => checkNode(c.node, `settings.elements.camera[${i}].node`));
+    // each camera at a node of its own, as the node's transform is the camera's
+    const nodeCamera = new Map<number, number>();
+    cameras.forEach((c, i) => {
+        const cp = `settings.elements.camera[${i}].node`;
+        checkNode(c.node, cp);
+        if (nodeCamera.has(c.node)) {
+            throw new Error(`${cp}: node ${c.node} already places camera ${nodeCamera.get(c.node)}`);
+        }
+        nodeCamera.set(c.node, i);
+    });
     sounds.forEach((s, i) => {
         if (s.node !== undefined) checkNode(s.node, `settings.elements.sound[${i}].node`);
         checkAsset(s.audio, 'audio', `settings.elements.sound[${i}].audio`);
@@ -1235,24 +1258,25 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
     volumes.forEach((v, i) => checkEvents(v.on, `settings.elements.volume[${i}].on`));
     annotations.forEach((a, i) => checkEvents(a.on, `settings.elements.annotation[${i}].on`));
 
-    // animations: targets resolve, and one camera's pose per animation, because the viewer looks
+    // animations: targets resolve, and one camera moved per animation, because the viewer looks
     // through one camera at a time
     animations.forEach((animation, i) => {
         const ap = `settings.animations[${i}]`;
-        let poseCamera: number | null = null;
+        let movedCamera: number | null = null;
         animation.tracks.forEach((track, j) => {
             const t = track.target;
             checkTarget(t, `${ap}.tracks[${j}].target`);
+            const camera = 'node' in t ? nodeCamera.get(t.node) : undefined;
             if (
-                'camera' in t &&
-                Object.keys(track.keyframes.values).some((name) => CAMERA_POSE_VALUES.includes(name))
+                camera !== undefined &&
+                Object.keys(track.keyframes.values).some((name) => NODE_PLACE_VALUES.includes(name))
             ) {
-                if (poseCamera !== null && poseCamera !== t.camera) {
+                if (movedCamera !== null && movedCamera !== camera) {
                     throw new Error(
-                        `${ap}.tracks[${j}] animates the pose of camera ${t.camera}, but this animation already animates camera ${poseCamera}`
+                        `${ap}.tracks[${j}] moves camera ${camera}, but this animation already moves camera ${movedCamera}`
                     );
                 }
-                poseCamera = t.camera;
+                movedCamera = camera;
             }
         });
         (animation.markers ?? []).forEach((m, j) => checkActions(m.actions, `${ap}.markers[${j}].actions`));
