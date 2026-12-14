@@ -1444,7 +1444,12 @@ class Viewer {
     // otherwise the camera the view is through, the view animation's or the current camera
     private fadeShown() {
         const camera = this.editing ? this.previewThrough : (this.player.viewPose?.camera ?? this.currentCamera);
-        return camera === null ? 0 : (this.animatedFade.get(camera) ?? 0);
+        return camera === null ? 0 : this.cameraFade(camera);
+    }
+
+    // A camera's fade as shown: as an animation or a `set` wrote it, else its own
+    private cameraFade(camera: number) {
+        return this.animatedFade.get(camera) ?? this.settings.elements?.camera?.[camera]?.fade ?? 0;
     }
 
     // Every animation stops, and the values they wrote go back to the document's
@@ -2086,7 +2091,7 @@ class Viewer {
             return name === 'time' && sequence ? [sequence.time] : null;
         }
         if ('node' in target) return this.graph.animatedValue(target.node, name);
-        if ('camera' in target) return name === 'fade' ? [this.animatedFade.get(target.camera) ?? 0] : null;
+        if ('camera' in target) return name === 'fade' ? [this.cameraFade(target.camera)] : null;
         if ('setting' in target) {
             if (target.setting === 'background.skybox' && name in SKY_DEFAULTS) {
                 const key = name as keyof SkyValues;

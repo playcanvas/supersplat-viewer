@@ -297,6 +297,19 @@ describe('validateV3', () => {
             delete el(s).camera[0].node;
         })
     );
+    expectOk(
+        'camera fade',
+        mod((s) => {
+            el(s).camera[0].fade = 1;
+        }),
+        true
+    );
+    expectErr(
+        'camera fade > 1',
+        mod((s) => {
+            el(s).camera[0].fade = 1.5;
+        })
+    );
     expectErr(
         'camera pose with old target key',
         mod((s) => {

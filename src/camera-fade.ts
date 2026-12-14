@@ -1,5 +1,10 @@
 import {
-    BLEND_PREMULTIPLIED,
+    BLENDEQUATION_ADD,
+    BLENDEQUATION_REVERSE_SUBTRACT,
+    BLENDMODE_ONE,
+    BLENDMODE_ONE_MINUS_SRC_ALPHA,
+    BLENDMODE_ONE_MINUS_SRC_COLOR,
+    BlendState,
     CULLFACE_NONE,
     GraphNode,
     Layer,
@@ -13,9 +18,13 @@ import {
 import type { AppBase, CameraComponent } from 'playcanvas';
 
 // A camera's fade (0 clear, 1 black), drawn into the frame so captures and video include it: a
-// black quad over the whole view, in a layer of its own after every other, so under CameraFrame it
-// draws after the compose (its after pass), over the post effects. Premultiplied, so the frame's
-// colour and the page showing through a transparent one both go to black
+// quad over the whole view, in a layer of its own after every other, so under CameraFrame it draws
+// after the compose (its after pass), over the post effects. It darkens as a camera does, not
+// evenly: half the fade scales the frame and half is taken off it, frame * (1 - f/2) - f/2, so
+// shadows go to black first and highlights last. Blending does it, the quad's colour f/2 taken
+// from the frame scaled by one minus that colour, with no pass reading the frame. The alpha goes
+// to opaque as a premultiplied black quad's would, so the page showing through a transparent
+// frame goes to black too
 
 const vertexGLSL = /* glsl */ `
     attribute vec2 vertex_position;
@@ -40,7 +49,7 @@ const fragmentGLSL = /* glsl */ `
     uniform float uFade;
 
     void main(void) {
-        gl_FragColor = vec4(0.0, 0.0, 0.0, uFade);
+        gl_FragColor = vec4(vec3(uFade * 0.5), uFade);
     }
 `;
 
@@ -50,7 +59,7 @@ const fragmentWGSL = /* wgsl */ `
     @fragment
     fn fragmentMain(input: FragmentInput) -> FragmentOutput {
         var output: FragmentOutput;
-        output.color = vec4f(0.0, 0.0, 0.0, uniform.uFade);
+        output.color = vec4f(vec3f(uniform.uFade * 0.5), uniform.uFade);
         return output;
     }
 `;
@@ -81,7 +90,16 @@ class CameraFade {
             fragmentWGSL,
             attributes: { vertex_position: SEMANTIC_POSITION }
         });
-        this.material.blendType = BLEND_PREMULTIPLIED;
+        // colour: frame * (1 - src) - src; alpha: src + frame * (1 - src)
+        this.material.blendState = new BlendState(
+            true,
+            BLENDEQUATION_REVERSE_SUBTRACT,
+            BLENDMODE_ONE,
+            BLENDMODE_ONE_MINUS_SRC_COLOR,
+            BLENDEQUATION_ADD,
+            BLENDMODE_ONE,
+            BLENDMODE_ONE_MINUS_SRC_ALPHA
+        );
         this.material.cull = CULLFACE_NONE;
         this.material.depthTest = false;
         this.material.depthWrite = false;

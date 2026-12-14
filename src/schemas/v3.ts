@@ -189,6 +189,11 @@ type Camera = Named &
     CameraPose & {
         node: number;
         constraints?: CameraConstraints;
+        /**
+         * How black the view through it is, 0 clear to 1 black; default 0. Animatable: tracks and
+         * `set` change it, and it comes back when they stop.
+         */
+        fade?: number;
     };
 
 /**
@@ -795,6 +800,7 @@ const validateCamera = (data: unknown, path: string): Camera => {
     assertIndex(obj.node, `${path}.node`);
     validateCameraPose(obj, path);
     if (obj.constraints !== undefined) validateCameraConstraints(obj.constraints, `${path}.constraints`);
+    if (obj.fade !== undefined) assertUnit(obj.fade, `${path}.fade`);
     return data as Camera;
 };
 
