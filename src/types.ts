@@ -237,7 +237,8 @@ type ViewerHandle = {
     /**
      * Make a camera live, by its index in the settings' `elements.camera` or its name, arriving by
      * its transition: a locked camera's view follows its node, and one the user moves goes to its
-     * home in its own mode. Requires `state.loaded`.
+     * home in its own mode. The camera already live, or fading in, stays as it is. Requires
+     * `state.loaded`.
      */
     setCamera(camera: number | string): void;
     /**

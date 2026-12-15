@@ -1661,7 +1661,8 @@ class Viewer {
 
     /**
      * Makes a camera live, arriving by its transition: a locked one's view follows its node, and one
-     * the user moves goes to its home in its own mode.
+     * the user moves goes to its home in its own mode. The camera already live, or fading in, stays
+     * as it is: no transition, and the view where the user put it (Reset goes home).
      *
      * @param index - An index into `elements.camera`.
      */
@@ -1671,6 +1672,7 @@ class Viewer {
         if (!Number.isInteger(index) || index < 0 || index >= cameras.length) {
             throw new RangeError('setCamera: index must be an integer in range');
         }
+        if (index === (this.fading?.camera ?? this.liveCamera)) return;
         this.viewedAnnotation = null;
         this.arrive(index, cameras[index].transition ?? null);
     }
