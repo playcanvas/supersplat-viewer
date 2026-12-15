@@ -1395,8 +1395,9 @@ class Viewer {
 
     /**
      * Edit or play, for authoring tools. Editing, the tool places the view ({@link setEditView}),
-     * every animation stops with the document's values back, and the built-in controls, the
-     * annotations and the visitor's input are off. Playing starts the experience again as a
+     * every animation stops with the document's values back, and the built-in controls and the
+     * visitor's input are off; the annotations show, and selecting one doesn't move the view.
+     * Playing starts the experience again as a
      * visitor gets it: the start camera, the start animations from 0, the controls. Takes effect
      * at once, or when the scene loads.
      *
@@ -1616,6 +1617,7 @@ class Viewer {
         }
         this.syncTimeline();
         this.fading = null;
+        this.viewedAnnotation = null;
         this.setLive(this.player.viewCamera ?? this.settings.start?.camera ?? null);
         this.cameraManager.restart(this.liveOf(this.liveCamera));
     }
@@ -1644,9 +1646,14 @@ class Viewer {
             if (!Number.isInteger(index) || index < 0 || index >= annotations.length) {
                 throw new RangeError('selectAnnotation: index must be an integer in range or null');
             }
-            // its camera becomes live, arriving by its transition; without one it shows in place
-            const { camera } = annotations[index];
-            if (camera !== undefined && camera < (this.settings.elements?.camera?.length ?? 0)) this.setCamera(camera);
+            // its camera becomes live, arriving by its transition at the annotation's view, else its
+            // home; without one it shows in place. While editing, the tool places the view
+            const { camera, view } = annotations[index];
+            const cameras = this.settings.elements?.camera ?? [];
+            if (camera !== undefined && camera < cameras.length && !this.editing) {
+                this.viewedAnnotation = view ? index : null;
+                this.arrive(camera, cameras[camera].transition ?? null);
+            }
         }
         state.selectedAnnotation = index;
         app.renderNextFrame = true;
@@ -1664,6 +1671,7 @@ class Viewer {
         if (!Number.isInteger(index) || index < 0 || index >= cameras.length) {
             throw new RangeError('setCamera: index must be an integer in range');
         }
+        this.viewedAnnotation = null;
         this.arrive(index, cameras[index].transition ?? null);
     }
 
@@ -1684,6 +1692,10 @@ class Viewer {
         const { state } = this.global;
         const prev = this.liveCamera;
         const prevMode = state.cameraMode;
+        // another camera going live leaves the annotation's view behind
+        if (this.viewedAnnotation !== null && this.settings.elements?.annotation?.[this.viewedAnnotation]?.camera !== index) {
+            this.viewedAnnotation = null;
+        }
         // the blend of fade and look lasts as long as the view's transition, known once it starts
         this.setLive(index, HANDOVER_DURATION);
         this.cameraManager.setCamera(this.liveOf(index), arrival);
@@ -2193,8 +2205,15 @@ class Viewer {
         if (
             prev &&
             this.cameraManager &&
-            (nodesChanged || prevElements?.camera !== elements?.camera || prev.start?.camera !== next.start?.camera)
+            (nodesChanged ||
+                prevElements?.camera !== elements?.camera ||
+                prevElements?.annotation !== elements?.annotation ||
+                prev.start?.camera !== next.start?.camera)
         ) {
+            // the annotations reordered: whose view the camera arrived at is lost
+            if ((prevElements?.annotation?.length ?? 0) !== (elements?.annotation?.length ?? 0)) {
+                this.viewedAnnotation = null;
+            }
             const cameras = elements?.camera ?? [];
             const reordered = (prevElements?.camera?.length ?? 0) !== cameras.length;
             if (reordered || (this.liveCamera ?? 0) >= cameras.length) {
@@ -2208,6 +2227,15 @@ class Viewer {
             }
         }
         if (prevElements?.camera !== elements?.camera) this.listCameras();
+
+        // the annotations edited: the hotspots show them anew. Added, removed or reordered, the
+        // selection clears, as the entries' runtime state does
+        if (prev && (prevElements?.annotation !== elements?.annotation || nodesChanged)) {
+            if ((prevElements?.annotation?.length ?? 0) !== (elements?.annotation?.length ?? 0)) {
+                this.global.state.selectedAnnotation = null;
+            }
+            this.global.events.fire('annotations:changed');
+        }
 
         // volumes added or removed: which the camera is in starts over, as entries' runtime state does
         if ((prevElements?.volume?.length ?? 0) !== (elements?.volume?.length ?? 0)) this.volumesInside.clear();
@@ -2231,6 +2259,9 @@ class Viewer {
     /** The live camera's index in `elements.camera`, or null for none. */
     private liveCamera: number | null = null;
 
+    /** The annotation whose view the live camera arrived at, or null for its home. */
+    private viewedAnnotation: number | null = null;
+
     // Changes the live camera, the frame easing from its fade and look over `duration` seconds
     private setLive(index: number | null, duration = 0) {
         if (index === this.liveCamera) return;
@@ -2252,9 +2283,23 @@ class Viewer {
     private liveOf(index: number | null): LiveCamera {
         const camera = index === null ? undefined : this.settings.elements?.camera?.[index];
         if (!camera) return { home: null, locked: false };
-        if (!isLocked(camera)) return { home: this.resolveCamera(index), locked: false };
+        if (!isLocked(camera)) return { home: this.resolveCamera(index), locked: false, view: this.annotationView(index) };
         const takeover = camera.controls?.takeover;
         return { home: takeover === undefined ? null : this.resolveCamera(takeover), locked: true };
+    }
+
+    // The view the annotation lent camera `index`, in world space: undefined for its home
+    private annotationView(index: number): LiveCamera['view'] {
+        const annotation =
+            this.viewedAnnotation === null ? undefined : this.settings.elements?.annotation?.[this.viewedAnnotation];
+        if (!annotation?.view || annotation.camera !== index) return undefined;
+        const transform = this.graph.entity(annotation.node).getWorldTransform();
+        const { position, target, fov } = annotation.view;
+        return {
+            position: transform.transformPoint(new Vec3(position[0], position[1], position[2])),
+            target: transform.transformPoint(new Vec3(target[0], target[1], target[2])),
+            fov: fov ?? this.settings.elements.camera[index].fov
+        };
     }
 
     // A document camera in world space, at its node, looking at its focus point; null when the

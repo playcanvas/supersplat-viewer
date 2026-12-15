@@ -223,6 +223,7 @@ export type {
     Volume,
     Effect,
     Annotation,
+    AnnotationView,
     TrackTarget,
     Track,
     Marker,

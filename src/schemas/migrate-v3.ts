@@ -255,25 +255,40 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
         tour = { node: cameras[camera].node, camera };
     }
 
-    // each annotation's view, a camera of its own under the annotation's node, that orbits at the
-    // annotation's depth along the view rather than about the authored target (often a hair in
-    // front of the lens or far past the subject; the pose is the same). One whose annotation is
-    // behind it keeps the authored target. Selecting the annotation moves there in orbit, longer
-    // for a longer move, as v2 did
-    const annotations: Annotation[] = v2.annotations.map((a) => {
-        const { position, target, fov } = a.camera.initial;
-        const direction = target.map((v, i) => v - position[i]);
-        const length = Math.hypot(...direction);
-        const depth =
-            length > 0 ? a.position.reduce((sum, v, i) => sum + (v - position[i]) * direction[i], 0) / length : 0;
-        const camera = addCamera(
-            { position: [...position], lookAt: [...target], fov },
-            { controls: { mode: 'orbit' }, transition: { type: 'blend' } },
-            a.title ? `${a.title} view` : undefined
-        );
-        if (depth > 1e-3) cameras[camera].focus = depth;
-        return { node: 0, position: [...a.position], title: a.title, text: a.text, camera };
-    });
+    // each annotation on a node of its own at its position, siblings under a node "Annotations"
+    // with the camera they share, "Camera", each arriving at its own view: v2's camera pose,
+    // orbiting at the annotation's depth along the view rather than about the authored target
+    // (often a hair in front of the lens or far past the subject; the pose is the same). One whose
+    // annotation is behind it keeps the authored target. The camera moves there in orbit, longer
+    // for a longer move, as v2 did, and its home is camera 0's pose, where v2's Reset went
+    const annotations: Annotation[] = [];
+    if (v2.annotations.length > 0) {
+        const group = nodes.length;
+        nodes[0].children = [...(nodes[0].children ?? []), group];
+        nodes.push({ name: 'Annotations', children: [] });
+        const first = v2.annotations[0].camera.initial;
+        const placed = placeCamera(poses[0] ?? { position: [...first.position], lookAt: [...first.target], fov: first.fov }, nodes.length);
+        nodes[group].children!.push(nodes.length);
+        nodes.push({ name: 'Camera', ...placed.node });
+        cameras.push({ ...placed.camera, controls: { mode: 'orbit' }, transition: { type: 'blend' } });
+        const camera = cameras.length - 1;
+        for (const a of v2.annotations) {
+            const { position, target, fov } = a.camera.initial;
+            const direction = target.map((v, i) => v - position[i]);
+            const length = Math.hypot(...direction);
+            const depth =
+                length > 0 ? a.position.reduce((sum, v, i) => sum + (v - position[i]) * direction[i], 0) / length : 0;
+            const focus = depth > 1e-3 ? position.map((v, i) => v + (direction[i] / length) * depth) : [...target];
+            // in the annotation's node's space
+            const local = (p: number[]) => p.map((v, i) => v - a.position[i]) as [number, number, number];
+            const view: Annotation['view'] = { position: local(position), target: local(focus) };
+            if (fov !== cameras[camera].fov) view.fov = fov;
+            const node = nodes.length;
+            nodes[group].children!.push(node);
+            nodes.push({ transform: { position: [...a.position] } });
+            annotations.push({ node, title: a.title, text: a.text, camera, view });
+        }
+    }
     if (cameras.length > 0) elements.camera = cameras;
     if (annotations.length > 0) elements.annotation = annotations;
 

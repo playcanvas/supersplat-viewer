@@ -545,10 +545,18 @@ const initUI = (
     disposers.push(initJoystick(viewer, root));
 
     disposers.push(initAnnotationControls(viewer, root));
-    if (viewer.annotations.length > 0) {
-        const annotations = new Annotations(viewer, root, global.camera, getPicker, getCameraProgress, nodeEntity);
-        disposers.push(() => annotations.destroy());
-    }
+    // the hotspots, made anew when the document's annotations change
+    let annotations: Annotations | null = null;
+    const showAnnotations = () => {
+        annotations?.destroy();
+        annotations =
+            viewer.annotations.length > 0
+                ? new Annotations(viewer, root, global.camera, getPicker, getCameraProgress, nodeEntity)
+                : null;
+    };
+    showAnnotations();
+    on('annotations:changed', showAnnotations);
+    disposers.push(() => annotations?.destroy());
 
     // tooltips
     const tooltip = new Tooltip(dom.tooltip);

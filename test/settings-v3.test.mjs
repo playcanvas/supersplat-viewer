@@ -98,10 +98,10 @@ describe('validateV3', () => {
             annotation: [
                 {
                     node: 0,
-                    position: [0, 1, -3],
                     title: 'Doorway',
                     text: '…',
                     camera: 0,
+                    view: { position: [0, 1.5, 0], target: [0, 1, -3], fov: 50 },
                     link: { scene: 'abc123' },
                     on: { select: [{ action: 'custom', name: 'open-booking' }] }
                 }
@@ -842,6 +842,30 @@ describe('validateV3', () => {
             delete el(s).annotation[0].view;
         })
     );
+    expectOk(
+        'annotation view without fov',
+        mod((s) => {
+            delete el(s).annotation[0].view.fov;
+        })
+    );
+    expectErr(
+        'annotation view without camera',
+        mod((s) => {
+            delete el(s).annotation[0].camera;
+        })
+    );
+    expectErr(
+        'annotation view on a locked camera',
+        mod((s) => {
+            el(s).annotation[0].camera = 1;
+        })
+    );
+    expectErr(
+        'annotation view without target',
+        mod((s) => {
+            delete el(s).annotation[0].view.target;
+        })
+    );
     expectErr(
         'annotation link as a URL string',
         mod((s) => {
@@ -1550,7 +1574,7 @@ describe('migration from v2', () => {
         near(placeOf(v3, 0).lookAt, [0, 0, 0]);
     });
 
-    it('turns annotations into annotation elements, each view a camera orbiting at its depth, minus extras', () => {
+    it('turns annotations into nodes of their own under a group with the camera they share, each viewed at its depth, minus extras', () => {
         const annotation = {
             position: [0, 0, 0],
             title: 'T',
@@ -1558,31 +1582,41 @@ describe('migration from v2', () => {
             extras: { a: 1 },
             camera: { initial: { position: [2, 2, 2], target: [1, 1, 1], fov: 50 } }
         };
-        const v3 = importSettings(v2({ annotations: [annotation] }));
-        assert.deepStrictEqual(v3.elements.annotation, [
-            { node: 0, position: [0, 0, 0], title: 'T', text: 'X', camera: 1 }
-        ]);
-        // on a node of its own under the top-level node, orbiting the annotation, which is twice
-        // as far along the view as the authored target; arriving as v2's move did
-        const { focus, ...camera } = v3.elements.camera[1];
-        assert.deepStrictEqual(camera, { node: 2, fov: 50, controls: { mode: 'orbit' }, transition: { type: 'blend' } });
-        // named by its node, after the annotation
-        assert.strictEqual(v3.nodes[2].name, 'T view');
-        assert.ok(Math.abs(focus - 2 * Math.sqrt(3)) < 1e-9);
+        const v3 = importSettings(v2({ annotations: [annotation, { ...annotation, position: [1, 0, 0], title: 'U' }] }));
+        // nodes: 0 the scene, 1 camera 0's, 2 the group, 3 the shared camera's, 4 and 5 the annotations
         assert.deepStrictEqual(v3.nodes[0].children, [1, 2]);
-        near(placeOf(v3, 1).lookAt, [0, 0, 0]);
+        assert.deepStrictEqual(v3.nodes[2], { name: 'Annotations', children: [3, 4, 5] });
+        assert.deepStrictEqual(v3.nodes[4], { transform: { position: [0, 0, 0] } });
+        assert.deepStrictEqual(v3.nodes[5], { transform: { position: [1, 0, 0] } });
+        // each viewed from v2's eye, orbiting the annotation's depth along the view, in its node's
+        // space, with its own fov where it isn't the camera's
+        const [t, u] = v3.elements.annotation;
+        assert.deepStrictEqual({ ...t, view: null }, { node: 4, title: 'T', text: 'X', camera: 1, view: null });
+        assert.deepStrictEqual({ ...u, view: null }, { node: 5, title: 'U', text: 'X', camera: 1, view: null });
+        near(t.view.position, [2, 2, 2]);
+        near(t.view.target, [0, 0, 0]);
+        assert.strictEqual(t.view.fov, 50);
+        near(u.view.position, [1, 2, 2]);
+        near(u.view.target, [-2 / 3, 1 / 3, 1 / 3]);
+        // one camera under the group, at camera 0's pose, where v2's Reset went; arriving as v2's move did
+        const { focus, ...camera } = v3.elements.camera[1];
+        assert.deepStrictEqual(camera, { node: 3, fov: 70, controls: { mode: 'orbit' }, transition: { type: 'blend' } });
+        assert.strictEqual(v3.elements.camera.length, 2);
+        assert.strictEqual(v3.nodes[3].name, 'Camera');
+        assert.strictEqual(focus, v3.elements.camera[0].focus);
+        near(placeOf(v3, 1).lookAt, placeOf(v3, 0).lookAt);
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
     });
 
-    it('keeps the authored target for an annotation behind its view', () => {
+    it('keeps the authored target for an annotation behind its view, and the camera fov when they match', () => {
         const annotation = {
             position: [3, 3, 3],
             title: 'T',
             text: 'X',
-            camera: { initial: { position: [2, 2, 2], target: [1, 1, 1], fov: 50 } }
+            camera: { initial: { position: [2, 2, 2], target: [1, 1, 1], fov: 70 } }
         };
         const v3 = importSettings(v2({ annotations: [annotation] }));
-        assert.ok(Math.abs(v3.elements.camera[1].focus - Math.sqrt(3)) < 1e-9);
+        assert.deepStrictEqual(v3.elements.annotation[0].view, { position: [-1, -1, -1], target: [-2, -2, -2] });
     });
 
     it('takes the skybox from the bootstrap url, not the dead background.skyboxUrl', () => {

@@ -172,9 +172,10 @@
         pointer-events: auto;
     }
 
-    // an authoring tool editing the scene (setMode): only the scene and the loading bar show
+    // an authoring tool editing the scene (setMode): only the scene, its annotations and the
+    // loading bar show
     &.sse-editing {
-        .sse-sceneLayer,
+        .sse-sceneLayer > :not(.sse-annotations),
         .sse-ui > :not(.sse-loadingWrap) {
             display: none !important;
         }

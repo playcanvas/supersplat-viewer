@@ -365,16 +365,33 @@ type Effect = Named & {
 };
 
 /**
- * A point of interest in the local space of `node`, with an optional camera that frames it.
- * Selecting it makes that camera live, as `setCamera` does, and runs `on.select`.
+ * Where an annotation is seen from, in its node's local space: the camera's eye, the point it looks
+ * at and orbits, and its field of view in degrees (absent: the camera's).
+ */
+type AnnotationView = {
+    position: Vec3;
+    target: Vec3;
+    fov?: number;
+};
+
+/**
+ * A point of interest at the origin of `node`, a node of its own, so the node's transform places it
+ * and turns its view; annotations sharing a camera are siblings under a node with it. It has an
+ * optional camera that frames it. Selecting it makes that camera live, as `setCamera` does, and
+ * runs `on.select`.
  */
 type Annotation = Named & {
     node: number;
-    position: Vec3;
     title: string;
     text: string;
     /** An index into `elements.camera`. */
     camera?: number;
+    /**
+     * Where `camera` (then required, and not locked) arrives instead of its home, so annotations
+     * can share one camera and its settings, each seen from its own view. Its orbit limits apply
+     * about the view; Reset still returns to the camera's home. Absent: the camera's home.
+     */
+    view?: AnnotationView;
     /**
      * A link to another scene, shown in the annotation's panel for the user to follow. `scene` is
      * an id the host resolves to a URL; without a resolver the link is hidden. The format holds no
@@ -1051,10 +1068,16 @@ const validateAnnotation = (data: unknown, path: string): Annotation => {
     const obj = assertObject(data, path);
     validateName(obj, path);
     assertIndex(obj.node, `${path}.node`);
-    assertTuple3(obj.position, `${path}.position`);
     assertString(obj.title, `${path}.title`);
     assertString(obj.text, `${path}.text`);
     if (obj.camera !== undefined) assertIndex(obj.camera, `${path}.camera`);
+    if (obj.view !== undefined) {
+        if (obj.camera === undefined) throw new Error(`${path}.view needs a camera`);
+        const view = assertObject(obj.view, `${path}.view`);
+        assertTuple3(view.position, `${path}.view.position`);
+        assertTuple3(view.target, `${path}.view.target`);
+        if (view.fov !== undefined) assertNumber(view.fov, `${path}.view.fov`);
+    }
     if (obj.link !== undefined) {
         const link = assertObject(obj.link, `${path}.link`);
         assertSceneId(link.scene, `${path}.link.scene`);
@@ -1413,6 +1436,9 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
         checkNode(a.node, `settings.elements.annotation[${i}].node`);
         if (a.camera !== undefined) {
             checkIndex(a.camera, cameras.length, 'elements.camera', `settings.elements.annotation[${i}].camera`);
+            if (a.view && isLocked(cameras[a.camera])) {
+                throw new Error(`settings.elements.annotation[${i}].view needs a camera that isn't locked`);
+            }
         }
     });
 
@@ -1649,6 +1675,7 @@ export type {
     Volume,
     Effect,
     Annotation,
+    AnnotationView,
     TrackTarget,
     Track,
     Marker,

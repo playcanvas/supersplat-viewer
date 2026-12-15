@@ -102,11 +102,14 @@ type HomeCamera = {
  * The live camera, as the camera manager needs it: whether it's locked (the view follows its node,
  * {@link CameraManager}'s `lockedPose`), and the camera the user moves, whose controls apply: the
  * live camera itself, or a locked one's takeover. `home` null and locked: a pure cinematic, which
- * input doesn't move. `home` null and not locked: no camera at all, framing the scene.
+ * input doesn't move. `home` null and not locked: no camera at all, framing the scene. `view`, a
+ * world-space pose, is where one the user moves arrives instead of its home, and what its orbit
+ * limits are about: an annotation's view. Reset still returns home.
  */
 type LiveCamera = {
     home: HomeCamera | null;
     locked: boolean;
+    view?: { position: Vec3; target: Vec3; fov: number };
 };
 
 /**
@@ -212,6 +215,11 @@ class CameraManager {
         // whether the live camera is locked, the view following its node in the `anim` mode
         let locked = live.locked;
         const resetCamera = toCamera(current);
+        // where the camera the user moves arrives, and its orbit limits are about: its home, else
+        // the view it was given
+        const viewOf = (next: LiveCamera) =>
+            next.view && next.home ? createCamera(next.view.position, next.view.target, next.view.fov) : null;
+        let viewCamera = viewOf(live);
 
         // object experience starts outside the bounding box. Kept for XR's grab and the default
         // mode of a camera that names none
@@ -272,7 +280,7 @@ class CameraManager {
             const pitch = orbit?.pitch;
             controller.pitchRange = pitch ? new Vec2(-pitch[1], -pitch[0]) : new Vec2(-90, 90);
             const yaw = orbit?.yaw;
-            const yaw0 = toCamera(current).angles.y;
+            const yaw0 = (viewCamera ?? toCamera(current)).angles.y;
             controller.yawRange = yaw ? new Vec2(yaw0 + yaw[0], yaw0 + yaw[1]) : new Vec2(-Infinity, Infinity);
             const distance = orbit?.distance;
             const scale = current?.scale ?? 1;
@@ -290,7 +298,7 @@ class CameraManager {
 
         // initialize camera mode and initial camera position
         state.cameraMode = locked ? 'anim' : defaultMode();
-        this.camera.copy(resetCamera);
+        this.camera.copy(viewCamera ?? resetCamera);
 
         const target = new Camera(this.camera); // the active controller updates this
         const from = new Camera(this.camera); // stores the previous camera state during transition
@@ -464,6 +472,7 @@ class CameraManager {
             current = next.home;
             locked = next.locked;
             resetCamera.copy(toCamera(current));
+            viewCamera = viewOf(next);
             applyConstraints();
         };
 
@@ -517,7 +526,7 @@ class CameraManager {
             sourcesByMode[state.cameraMode]?.cancel();
             const mode = locked ? 'anim' : defaultMode();
             if (state.cameraMode !== mode) state.cameraMode = mode;
-            this.camera.copy(resetCamera);
+            this.camera.copy(viewCamera ?? resetCamera);
             this.snap();
         };
 
@@ -596,7 +605,7 @@ class CameraManager {
             const changed = state.cameraMode !== mode;
             // a change of mode starts the handover blend, from the view as it is
             state.cameraMode = mode;
-            const dest = locked ? lockedCamera() : resetCamera;
+            const dest = locked ? lockedCamera() : (viewCamera ?? resetCamera);
             enter(mode, dest);
             if (arrival === 'handover') {
                 if (!changed) startTransition();

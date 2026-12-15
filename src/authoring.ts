@@ -84,8 +84,9 @@ const setViewPose = (viewer: ViewerHandle, pose: CameraPose, options: { node?: n
 
 /**
  * Edit or play. Editing, the tool places the view with {@link setEditView}, every animation stops
- * with the document's values back, and the built-in controls, the annotations, sound and the
- * visitor's input are off. Playing starts the experience again as a visitor gets it: the start
+ * with the document's values back, and the built-in controls, sound and the visitor's input are
+ * off. The annotations' hotspots show, and selecting one shows its panel without moving the view;
+ * the host hears of it through `selectedAnnotation:changed`. Playing starts the experience again as a visitor gets it: the start
  * camera, the start animations from 0, the controls. May be called before the scene loads.
  *
  * @param viewer - A viewer.

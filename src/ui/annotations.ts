@@ -71,11 +71,10 @@ class Annotations {
             script.label = (i + 1).toString();
             script.title = ann.title;
             script.text = ann.text;
-            // in its node's space, so the node's transform places it
+            // at its node's origin, so the node's transform places it
             const node = nodeEntity?.(ann.node) ?? parent;
             node.addChild(entity);
             if (node !== parent) parent.once('destroy', () => entity.destroy());
-            entity.setLocalPosition(ann.position[0], ann.position[1], ann.position[2]);
             scripts.push(script);
 
             script.on('select', () => viewer.selectAnnotation(i));
