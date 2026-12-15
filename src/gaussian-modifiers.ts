@@ -55,8 +55,11 @@ const PIXELFORMAT_RG32U = 43;
 /** WORKBUFFER_UPDATE_ONCE: a splat's gaussians copied again, once. */
 const WORKBUFFER_UPDATE_ONCE = 1;
 
-// the inputs to an effect's tags: all its data but its amount, the first value
+// the inputs to an effect's tags: all its data but its amount, the first value, and a wind's time
 const TAG_INPUTS = EFFECT_VEC4S * 4;
+
+// where a wind's time is in its data (effects/shaders.ts)
+const TIME_AT = 14;
 
 const inverse = new Mat4();
 
@@ -171,6 +174,15 @@ class GaussianModifiers {
     /** The effects in use and enabled. */
     private active = 0;
 
+    /** The winds in use, which move with time. */
+    private windy = 0;
+
+    /** Which effects rest (an authoring tool's choice while editing): a wind resting doesn't act. */
+    private resting: (index: number) => boolean = () => false;
+
+    /** The winds' clock, seconds. */
+    private clock = performance.now();
+
     /** The effects tested in the render stage while they move or change, their tags stale. */
     private live = 0;
 
@@ -228,10 +240,18 @@ class GaussianModifiers {
         this.nodeEntity = nodeEntity;
         // after the frame's animations have placed the volumes, before it draws
         app.on('prerender', this.update, this);
+        // a frame asked for before the frame draws: a request made as it draws is cleared after
+        app.on('update', this.blow, this);
+    }
+
+    // A wind blowing asks for every frame
+    private blow() {
+        if (this.windy & this.active) this.app.renderNextFrame = true;
     }
 
     destroy() {
         this.app.off('prerender', this.update, this);
+        this.app.off('update', this.blow, this);
         this.splatTex?.destroy();
         this.effectTex?.destroy();
         this.tagTex?.destroy();
@@ -318,6 +338,7 @@ class GaussianModifiers {
         this.volumes = volumes;
         const types: EffectType[] = [];
         let used = 0;
+        let windy = 0;
         this.data.fill(0);
         this.shapes = [];
         effects.slice(0, MAX_EFFECTS).forEach((effect, k) => {
@@ -330,13 +351,23 @@ class GaussianModifiers {
             // the falloff and the shapes' transforms and sizes each frame, in world units
             const b = k * EFFECT_VEC4S * 4;
             this.data.set([0, 0, effect.invert ? 1 : 0, types.indexOf(type)], b);
-            // a hide's transition: its kind and softness here, its lengths each frame
-            const transition = effect.transition;
-            this.data.set([HIDE_CODES[transition?.type ?? 'fade'], transition?.softness ?? 0.2], b + 4);
             this.data[b + 12] = shapes.length;
-            this.data[b + 13] = transition?.type === 'scatter' ? 1 : 0;
+            if (type.name === 'wind') {
+                // a wind's heading, speeds, gust and flutter here; its lengths and time each frame
+                const heading = ((effect.direction ?? 0) * Math.PI) / 180;
+                this.data.set([Math.cos(heading), Math.sin(heading), 0, effect.speed ?? 0.5], b + 4);
+                this.data.set([effect.gust ?? 0.5, ((effect.flutter ?? 12) * Math.PI) / 180, effect.flutterSpeed ?? 1.5, 0], b + 8);
+                this.data[b + 13] = 1;
+                windy |= 1 << k;
+            } else {
+                // a hide's transition: its kind and softness here, its lengths each frame
+                const transition = effect.transition;
+                this.data.set([HIDE_CODES[transition?.type ?? 'fade'], transition?.softness ?? 0.2], b + 4);
+                this.data[b + 13] = transition?.type === 'scatter' ? 1 : 0;
+            }
         });
         this.used = used;
+        this.windy = windy;
         // each element's effects: those not limited to some splats, and those naming it
         for (let i = 0; i < MAX_ELEMENTS; i++) {
             let mask = 0;
@@ -382,6 +413,19 @@ class GaussianModifiers {
         return this.switched.get(index) ?? this.effects[index]?.enabled ?? true;
     }
 
+    /**
+     * Rests some effects, as an authoring tool lets only some play while editing: a resting wind
+     * doesn't act, so its gaussians stay in their own places and frames aren't asked for it.
+     * Effects that don't move over time are unaffected.
+     *
+     * @param resting - Whether an effect, by its index in `elements.effect`, rests.
+     */
+    setResting(resting: (index: number) => boolean) {
+        this.resting = resting;
+        this.writeAmounts();
+        this.changed();
+    }
+
     /** Every effect back as it is in the document. */
     clearEnabled() {
         this.switched.clear();
@@ -393,7 +437,7 @@ class GaussianModifiers {
     private writeAmounts() {
         let active = 0;
         for (let k = 0; k < MAX_EFFECTS; k++) {
-            const on = !!(this.used & (1 << k)) && this.enabled(k);
+            const on = !!(this.used & (1 << k)) && this.enabled(k) && !(this.windy & (1 << k) && this.resting(k));
             this.data[k * EFFECT_VEC4S * 4] = on ? 1 : 0;
             if (on) active |= 1 << k;
         }
@@ -422,10 +466,17 @@ class GaussianModifiers {
             const scale = this.nodeEntity(volume.node).getWorldTransform().getScale(worldScale).x;
             const falloff = (volume.falloff ?? 0) * scale;
             this.data[b + 1] = falloff;
-            // a hide's scatter distance and dissolve grain, shares of the falloff
-            const transition = this.effects[k].transition;
-            this.data[b + 6] = (transition?.distance ?? 1) * falloff;
-            this.data[b + 7] = (transition?.grain ?? 0) * falloff;
+            const effect = this.effects[k];
+            if (this.windy & (1 << k)) {
+                // a wind's sway and leaf size in world units, and its time
+                this.data[b + 6] = (effect.strength ?? 0.02) * scale;
+                this.data[b + 11] = Math.max(effect.leafSize ?? 0.05, 1e-4) * scale;
+                this.data[b + 14] = (performance.now() - this.clock) / 1000;
+            } else {
+                // a hide's scatter distance and dissolve grain, shares of the falloff
+                this.data[b + 6] = (effect.transition?.distance ?? 1) * falloff;
+                this.data[b + 7] = (effect.transition?.grain ?? 0) * falloff;
+            }
             // each shape's world-to-node rows and size, scaled by its node's world scale so its
             // distances are in world units (scale is uniform)
             this.shapes[k].forEach((shape, j) => {
@@ -440,9 +491,11 @@ class GaussianModifiers {
                 const size = shapeSize(shape);
                 this.data.set([SHAPE_CODES[shape.shape], size[0] * s, size[1] * s, size[2] * s], at + 12);
             });
-            // everything but the amount
+            // everything but the amount and a wind's time
             const inputs = k * TAG_INPUTS;
-            for (let i = 1; i < TAG_INPUTS; i++) moved |= this.compare(inputs + i, this.data[b + i]) << k;
+            for (let i = 1; i < TAG_INPUTS; i++) {
+                if (i !== TIME_AT) moved |= this.compare(inputs + i, this.data[b + i]) << k;
+            }
         }
         for (let i = 0; i < MAX_ELEMENTS; i++) {
             moved |= this.elementEffects[i] ^ this.prevElementEffects[i];
@@ -472,6 +525,11 @@ class GaussianModifiers {
             }
         }
         if (moved) this.dirty = true;
+        // a wind blowing (which asks for every frame, see blow): a renderer keeping history starts over
+        if (this.windy & this.active) {
+            this.dirty = true;
+            this.onChange?.();
+        }
         if (this.live) {
             this.app.renderNextFrame = true;
             this.dirty = true;

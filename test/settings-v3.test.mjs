@@ -745,6 +745,25 @@ describe('validateV3', () => {
             el(s).effect[0].transition = { type: 'dissolve', grain: 0.5 };
         })
     );
+    expectOk(
+        'a wind with its settings, strict',
+        mod((s) => {
+            el(s).effect[1] = { ...el(s).effect[1], type: 'wind', strength: 0.1, speed: 1, direction: 270, gust: 0, flutter: 0, flutterSpeed: 2, leafSize: 0.2 };
+        }),
+        true
+    );
+    expectErr(
+        'a wind gust over 1',
+        mod((s) => {
+            el(s).effect[1] = { ...el(s).effect[1], type: 'wind', gust: 2 };
+        })
+    );
+    expectErr(
+        'a wind leaf size of 0',
+        mod((s) => {
+            el(s).effect[1] = { ...el(s).effect[1], type: 'wind', leafSize: 0 };
+        })
+    );
     expectErr(
         'a hide transition of an unknown kind',
         mod((s) => {

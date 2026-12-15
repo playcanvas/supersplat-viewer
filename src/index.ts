@@ -674,6 +674,7 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
             previewAnimation: (index: number | null, time: number, through?: number | null) =>
                 viewer.previewAnimation(index, time, through),
             setViewThrough: (camera: number | null) => viewer.setViewThrough(camera),
+            setPlayingEffects: (effects: readonly number[] | null) => viewer.setPlayingEffects(effects),
             camera,
             nodeEntity: (node: number | undefined) => viewer.graph.entity(node),
             toWorld: (node: number | undefined, point: ArrayLike<number>) => viewer.graph.toWorld(node, point),

@@ -17,6 +17,7 @@ type AuthoringMethods = {
     setEditView(position: ArrayLike<number>, target: ArrayLike<number>, fov: number, reach?: number): void;
     previewAnimation(index: number | null, time: number, through?: number | null): void;
     setViewThrough(camera: number | null): void;
+    setPlayingEffects(effects: readonly number[] | null): void;
     camera: Entity;
     nodeEntity(node: number | undefined): Entity;
     toWorld(node: number | undefined, point: ArrayLike<number>): Vec3;
@@ -139,6 +140,18 @@ const previewAnimation = (viewer: ViewerHandle, animation: number | null, time: 
 const setViewThrough = (viewer: ViewerHandle, camera: number | null) => methods(viewer).setViewThrough(camera);
 
 /**
+ * Says which effects play while editing: those that move over time (a wind) and aren't listed rest,
+ * their gaussians in their own places, so the view isn't redrawn every frame for them. Null lets
+ * every effect play. Effects that don't move over time (a hide) always show. Play mode plays them
+ * all, whatever the list.
+ *
+ * @param viewer - A viewer.
+ * @param effects - Indices into `elements.effect`, or null for all of them.
+ */
+const setPlayingEffects = (viewer: ViewerHandle, effects: readonly number[] | null) =>
+    methods(viewer).setPlayingEffects(effects);
+
+/**
  * The viewer's engine objects an editor draws its widgets with.
  *
  * @param viewer - A viewer.
@@ -206,6 +219,7 @@ export {
     sampleTrack,
     setEditView,
     setMode,
+    setPlayingEffects,
     setViewPose,
     setViewThrough
 };

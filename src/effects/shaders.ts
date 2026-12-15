@@ -16,8 +16,10 @@
 // Every effect's data is `EFFECT_VEC4S` vec4s, its volume's shapes among them:
 //   0     amount (1 enabled, 0 off), falloff distance (world units), invert (0 or 1), the type's
 //         index in the types in use
-//   1, 2  the type's values (a hide's transition: kind, softness, scatter distance, grain)
-//   3     how many shapes its volume has, and whether it moves gaussians (1 or 0)
+//   1, 2  the type's values (a hide's transition: kind, softness, scatter distance, grain; a
+//         wind's, wind.ts)
+//   3     how many shapes its volume has, whether it moves gaussians (1 or 0), and a wind's time
+//         (seconds), which is left out of what retags it
 //   4..   each shape, `SHAPE_VEC4S` apart: its world-to-node transform as rows, scaled by the node's
 //         world scale so distances come out in world units; then the shape (0 box, 1 sphere,
 //         2 capsule, 3 cylinder, 4 cone) and its size, scaled alike: half extents, or radius and
@@ -125,6 +127,41 @@ bool effectCandidate(int k, vec3 world) {
     float d = effectDistance(k, world);
     return params.z > 0.5 ? d > 0.0 : d <= params.y;
 }
+// the effect's time, seconds
+float effectTime(int k) {
+    return effectVec(k * ${EFFECT_VEC4S} + 3).z;
+}
+
+// how high a point is in the effect's volume: 0 at the base of the shape nearest it, 1 at its top
+float effectHeight(int k, vec3 world) {
+    int b = k * ${EFFECT_VEC4S};
+    int count = int(effectVec(b + 3).x + 0.5);
+    float best = 3.0e38;
+    float h = 1.0;
+    for (int j = 0; j < ${MAX_VOLUME_SHAPES}; j++) {
+        if (j >= count) break;
+        int sb = b + ${SHAPES_AT} + j * ${SHAPE_VEC4S};
+        float d = shapeDistance(sb, world);
+        if (d < best) {
+            best = d;
+            float y = dot(effectVec(sb + 1), vec4(world, 1.0));
+            vec4 shape = effectVec(sb + 3);
+            float hh = shape.x < 0.5 ? shape.z : (shape.x < 1.5 ? shape.y : shape.z * 0.5);
+            h = clamp((y + hh) / max(2.0 * hh, 1e-6), 0.0, 1.0);
+        }
+    }
+    return h;
+}
+
+// quaternions (x, y, z, w): a after b, and v turned by q
+vec4 effectQuatMul(vec4 a, vec4 b) {
+    return vec4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+vec3 effectQuatRotate(vec4 q, vec3 v) {
+    vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
 `;
 
 const preludeWgsl = /* wgsl */ `
@@ -190,6 +227,45 @@ fn effectCandidate(k: u32, world: vec3f) -> bool {
     let params = effectVec(k * ${EFFECT_VEC4S}u);
     let d = effectDistance(k, world);
     return select(d <= params.y, d > 0.0, params.z > 0.5);
+}
+fn effectTime(k: u32) -> f32 {
+    return effectVec(k * ${EFFECT_VEC4S}u + 3u).z;
+}
+
+fn effectHeight(k: u32, world: vec3f) -> f32 {
+    let b = k * ${EFFECT_VEC4S}u;
+    let count = u32(effectVec(b + 3u).x + 0.5);
+    var best = 3.0e38;
+    var h = 1.0;
+    for (var j = 0u; j < ${MAX_VOLUME_SHAPES}u; j++) {
+        if (j >= count) {
+            break;
+        }
+        let sb = b + ${SHAPES_AT}u + j * ${SHAPE_VEC4S}u;
+        let d = shapeDistance(sb, world);
+        if (d < best) {
+            best = d;
+            let y = dot(effectVec(sb + 1u), vec4f(world, 1.0));
+            let shape = effectVec(sb + 3u);
+            var hh = shape.z * 0.5;
+            if (shape.x < 0.5) {
+                hh = shape.z;
+            } else if (shape.x < 1.5) {
+                hh = shape.y;
+            }
+            h = clamp((y + hh) / max(2.0 * hh, 1e-6), 0.0, 1.0);
+        }
+    }
+    return h;
+}
+
+fn effectQuatMul(a: vec4f, b: vec4f) -> vec4f {
+    return vec4f(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+fn effectQuatRotate(q: vec4f, v: vec3f) -> vec3f {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
 }
 `;
 
@@ -383,35 +459,25 @@ fn hideOffset(w: f32, v0: vec4f, seed: u32) -> vec3f {
 // --- the effects applied, per stage: each type's bodies, and a loop over the tagged effects ---
 //
 // Each stage weighs an effect at the gaussian's place `p`, where it was before anything moved it.
-// The centre stage visits only the effects that move gaussians (their data's `moves` flag), so a
-// document whose effects only fade pays nothing for it
+// The centre and rotation stages visit only the effects that move gaussians (their data's `moves`
+// flag), so a document whose effects only fade pays nothing for them
 
+// a stage's functions for each type, and the loop over the tagged effects calling them
 const stageGlsl = (types: readonly EffectType[]) => {
+    const fn = (t: EffectType, i: number, stage: 'opacity' | 'center' | 'rotation', head: string) =>
+        t[stage] ? `${head.replace('#', `fx${i}_${stage}`)} {\n    ${t[stage].glsl}\n}\n` : '';
     const fns = types
         .map(
             (t, i) =>
-                (t.opacity
-                    ? `float fx${i}_opacity(float alpha, float w, vec4 v0, vec4 v1, vec3 p, uint seed) {\n    ${t.opacity.glsl}\n}\n`
-                    : '') +
-                (t.center
-                    ? `vec3 fx${i}_center(float w, vec4 v0, vec4 v1, vec3 p, uint seed) {\n    ${t.center.glsl}\n}\n`
-                    : '')
+                (t.code?.glsl ?? '') +
+                fn(t, i, 'opacity', 'float #(float alpha, float w, vec4 v0, vec4 v1, vec3 p, uint seed, int k)') +
+                fn(t, i, 'center', 'vec3 #(float w, vec4 v0, vec4 v1, vec3 p, uint seed, int k)') +
+                fn(t, i, 'rotation', 'vec4 #(float w, vec4 v0, vec4 v1, vec3 p, uint seed, int k)')
         )
         .join('');
-    const opacityCalls = types
-        .map((t, i) =>
-            t.opacity
-                ? `        if (kind == ${i}) alpha = fx${i}_opacity(alpha, w, effectVec(b + 1), effectVec(b + 2), p, seed);\n`
-                : ''
-        )
-        .join('');
-    const centerCalls = types
-        .map((t, i) =>
-            t.center
-                ? `        if (kind == ${i}) offset += fx${i}_center(w, effectVec(b + 1), effectVec(b + 2), p, seed);\n`
-                : ''
-        )
-        .join('');
+    const calls = (stage: 'opacity' | 'center' | 'rotation', call: (i: number) => string) =>
+        types.map((t, i) => (t[stage] ? `        if (kind == ${i}) ${call(i)};\n` : '')).join('');
+    const args = 'w, effectVec(b + 1), effectVec(b + 2), p, seed, k';
     return /* glsl */ `
 ${fns}
 float applyEffectsOpacity(uint bits, vec3 p, float alpha, uint seed) {
@@ -421,7 +487,7 @@ float applyEffectsOpacity(uint bits, vec3 p, float alpha, uint seed) {
         if (w <= 0.0) continue;
         int b = k * ${EFFECT_VEC4S};
         int kind = int(effectVec(b).w + 0.5);
-${opacityCalls}    }
+${calls('opacity', (i) => `alpha = fx${i}_opacity(alpha, ${args})`)}    }
     return alpha;
 }
 
@@ -434,38 +500,40 @@ vec3 applyEffectsCenter(uint bits, vec3 p, uint seed) {
         float w = effectWeight(k, p);
         if (w <= 0.0) continue;
         int kind = int(effectVec(b).w + 0.5);
-${centerCalls}    }
+${calls('center', (i) => `offset += fx${i}_center(${args})`)}    }
     return offset;
+}
+
+vec4 applyEffectsRotation(uint bits, vec3 p, uint seed) {
+    vec4 q = vec4(0.0, 0.0, 0.0, 1.0);
+    for (int k = 0; k < ${MAX_EFFECTS}; k++) {
+        if (((bits >> uint(k)) & 1u) == 0u) continue;
+        int b = k * ${EFFECT_VEC4S};
+        if (effectVec(b + 3).y < 0.5) continue;
+        float w = effectWeight(k, p);
+        if (w <= 0.0) continue;
+        int kind = int(effectVec(b).w + 0.5);
+${calls('rotation', (i) => `q = effectQuatMul(fx${i}_rotation(${args}), q)`)}    }
+    return q;
 }
 `;
 };
 
 const stageWgsl = (types: readonly EffectType[]) => {
+    const fn = (t: EffectType, i: number, stage: 'opacity' | 'center' | 'rotation', head: string) =>
+        t[stage] ? `${head.replace('#', `fx${i}_${stage}`)} {\n    ${t[stage].wgsl}\n}\n` : '';
     const fns = types
         .map(
             (t, i) =>
-                (t.opacity
-                    ? `fn fx${i}_opacity(alpha: f32, w: f32, v0: vec4f, v1: vec4f, p: vec3f, seed: u32) -> f32 {\n    ${t.opacity.wgsl}\n}\n`
-                    : '') +
-                (t.center
-                    ? `fn fx${i}_center(w: f32, v0: vec4f, v1: vec4f, p: vec3f, seed: u32) -> vec3f {\n    ${t.center.wgsl}\n}\n`
-                    : '')
+                (t.code?.wgsl ?? '') +
+                fn(t, i, 'opacity', 'fn #(alpha: f32, w: f32, v0: vec4f, v1: vec4f, p: vec3f, seed: u32, k: u32) -> f32') +
+                fn(t, i, 'center', 'fn #(w: f32, v0: vec4f, v1: vec4f, p: vec3f, seed: u32, k: u32) -> vec3f') +
+                fn(t, i, 'rotation', 'fn #(w: f32, v0: vec4f, v1: vec4f, p: vec3f, seed: u32, k: u32) -> vec4f')
         )
         .join('');
-    const opacityCalls = types
-        .map((t, i) =>
-            t.opacity
-                ? `        if (kind == ${i}u) { a = fx${i}_opacity(a, w, effectVec(b + 1u), effectVec(b + 2u), p, seed); }\n`
-                : ''
-        )
-        .join('');
-    const centerCalls = types
-        .map((t, i) =>
-            t.center
-                ? `        if (kind == ${i}u) { offset = offset + fx${i}_center(w, effectVec(b + 1u), effectVec(b + 2u), p, seed); }\n`
-                : ''
-        )
-        .join('');
+    const calls = (stage: 'opacity' | 'center' | 'rotation', call: (i: number) => string) =>
+        types.map((t, i) => (t[stage] ? `        if (kind == ${i}u) { ${call(i)}; }\n` : '')).join('');
+    const args = 'w, effectVec(b + 1u), effectVec(b + 2u), p, seed, k';
     return /* wgsl */ `
 ${fns}
 fn applyEffectsOpacity(bits: u32, p: vec3f, alpha: f32, seed: u32) -> f32 {
@@ -480,7 +548,7 @@ fn applyEffectsOpacity(bits: u32, p: vec3f, alpha: f32, seed: u32) -> f32 {
         }
         let b = k * ${EFFECT_VEC4S}u;
         let kind = u32(effectVec(b).w + 0.5);
-${opacityCalls}    }
+${calls('opacity', (i) => `a = fx${i}_opacity(a, ${args})`)}    }
     return a;
 }
 
@@ -499,8 +567,27 @@ fn applyEffectsCenter(bits: u32, p: vec3f, seed: u32) -> vec3f {
             continue;
         }
         let kind = u32(effectVec(b).w + 0.5);
-${centerCalls}    }
+${calls('center', (i) => `offset = offset + fx${i}_center(${args})`)}    }
     return offset;
+}
+
+fn applyEffectsRotation(bits: u32, p: vec3f, seed: u32) -> vec4f {
+    var q = vec4f(0.0, 0.0, 0.0, 1.0);
+    for (var k = 0u; k < ${MAX_EFFECTS}u; k++) {
+        if (((bits >> k) & 1u) == 0u) {
+            continue;
+        }
+        let b = k * ${EFFECT_VEC4S}u;
+        if (effectVec(b + 3u).y < 0.5) {
+            continue;
+        }
+        let w = effectWeight(k, p);
+        if (w <= 0.0) {
+            continue;
+        }
+        let kind = u32(effectVec(b).w + 0.5);
+${calls('rotation', (i) => `q = effectQuatMul(fx${i}_rotation(${args}), q)`)}    }
+    return q;
 }
 `;
 };
@@ -612,7 +699,6 @@ ${effectTexGlsl}
 ${preludeGlsl}
 ${transitionGlsl}
 ${stageGlsl(types)}
-${EMPTY_ROTATION_GLSL}
 // where the gaussian was before anything moved it: every weight is taken there
 vec3 splatPlace = vec3(0.0);
 bool splatPlaced = false;
@@ -629,6 +715,13 @@ uint effectBits(uvec4 tag, uint element, vec3 p) {
         }
     }
     return bits & uint(uEffectActive);
+}
+
+void modifySplatRotationScale(vec3 originalCenter, vec3 modifiedCenter, inout vec4 rotation, inout vec3 scale) {
+    vec3 p = splatPlaced ? splatPlace : originalCenter;
+    uvec4 tag = loadSplatTag();
+    uint bits = effectBits(tag, tag.x & 0xffffu, p);
+    if (bits != 0u) rotation = effectQuatMul(applyEffectsRotation(bits, p, tag.y), rotation);
 }
 
 void modifySplatCenter(inout vec3 center) {
@@ -665,7 +758,6 @@ ${effectTexWgsl}
 ${preludeWgsl}
 ${transitionWgsl}
 ${stageWgsl(types)}
-${EMPTY_ROTATION_WGSL}
 var<private> splatPlace: vec3f;
 var<private> splatPlaced: bool;
 
@@ -684,6 +776,18 @@ fn effectBits(tag: vec4u, element: u32, p: vec3f) -> u32 {
         }
     }
     return bits & u32(uniform.uEffectActive);
+}
+
+fn modifySplatRotationScale(originalCenter: vec3f, modifiedCenter: vec3f, rotation: ptr<function, vec4f>, scale: ptr<function, vec3f>) {
+    var p = originalCenter;
+    if (splatPlaced) {
+        p = splatPlace;
+    }
+    let tag = loadSplatTag();
+    let bits = effectBits(tag, tag.x & 0xffffu, p);
+    if (bits != 0u) {
+        *rotation = effectQuatMul(applyEffectsRotation(bits, p, tag.y), *rotation);
+    }
 }
 
 fn modifySplatCenter(center: ptr<function, vec3f>) {

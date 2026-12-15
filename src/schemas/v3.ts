@@ -335,8 +335,8 @@ type HideTransition = {
  */
 type Effect = Named & {
     volume: number;
-    /** `hide` fades the gaussians out. */
-    type: 'hide';
+    /** `hide` hides the gaussians (by `transition`). `wind` sways them and flutters them as leaves. */
+    type: 'hide' | 'wind';
     /** Whether it acts; default true. A value like any other: `set` and tracks write it as 0 or 1 (0.5 or more is on). */
     enabled?: boolean;
     /** Acts on the gaussians outside the volume instead; default false. */
@@ -345,6 +345,20 @@ type Effect = Named & {
     splats?: number[];
     /** A hide's transition across the falloff. Default: a fade. */
     transition?: HideTransition;
+    /** Wind: how far the gaussians sway at the top of the volume, in its node's units. Default 0.02. */
+    strength?: number;
+    /** Wind: sways per second. Default 0.5. */
+    speed?: number;
+    /** Wind: the heading it blows toward, degrees around the world's up axis from +X. Default 0. */
+    direction?: number;
+    /** Wind: how much gusts vary it, 0 to 1. Default 0.5. */
+    gust?: number;
+    /** Wind: how far each leaf rocks, in degrees. Default 12. */
+    flutter?: number;
+    /** Wind: leaf rocks per second. Default 1.5. */
+    flutterSpeed?: number;
+    /** Wind: the size of a leaf (the gaussians that rock together), in the volume node's units. Default 0.05. */
+    leafSize?: number;
 };
 
 /**
@@ -619,7 +633,7 @@ const UNIT_VALUES = new Set(['fade', 'gain', 'enabled', 'visible', 'cloudCoverag
 // What this viewer supports, for the strict check. Shape validation accepts unknown names so new
 // features are additive; publishing checks against these so an older viewer can't silently drop one
 const ELEMENT_TYPES = ['splat', 'camera', 'sound', 'collision', 'volume', 'effect', 'annotation'];
-const EFFECT_TYPES = ['hide'];
+const EFFECT_TYPES = ['hide', 'wind'];
 const VOLUME_SHAPES = ['box', 'sphere', 'capsule', 'cylinder', 'cone'];
 
 /** The most shapes a volume may have. */
@@ -1010,6 +1024,12 @@ const validateEffect = (data: unknown, path: string): Effect => {
     if (obj.invert !== undefined) assertBoolean(obj.invert, `${path}.invert`);
     validateList(obj.splats, `${path}.splats`, assertIndex);
     if (obj.transition !== undefined) validateHideTransition(obj.transition, `${path}.transition`);
+    for (const key of ['strength', 'speed', 'flutter', 'flutterSpeed'] as const) {
+        if (obj[key] !== undefined) assertNonNegative(obj[key], `${path}.${key}`);
+    }
+    if (obj.direction !== undefined) assertNumber(obj.direction, `${path}.direction`);
+    if (obj.gust !== undefined) assertUnit(obj.gust, `${path}.gust`);
+    if (obj.leafSize !== undefined) assertPositive(obj.leafSize, `${path}.leafSize`);
     return data as Effect;
 };
 

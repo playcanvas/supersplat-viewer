@@ -1412,6 +1412,7 @@ class Viewer {
         const { app, root, state } = this.global;
         root.classList.toggle('sse-editing', editing);
         this.global.events.fire('authoringMode:changed', mode);
+        this.applyPlayingEffects();
         app.renderNextFrame = true;
         // before the scene has loaded, the load reads the flag
         if (!this.cameraManager) return;
@@ -1520,6 +1521,29 @@ class Viewer {
         } else {
             camera.camera.toneMapping = tonemapTable[look.tonemapping];
         }
+    }
+
+    /**
+     * Says which effects play while editing: those that move over time and aren't listed rest.
+     * Null lets every effect play. Play mode plays them all. For authoring tools.
+     *
+     * @param effects - Indices into `elements.effect`, or null for all of them.
+     */
+    setPlayingEffects(effects: readonly number[] | null): void {
+        this.requireAlive('setPlayingEffects');
+        this.playingEffects = effects;
+        this.applyPlayingEffects();
+    }
+
+    // The effects an authoring tool lets play while editing; null for all
+    private playingEffects: readonly number[] | null = null;
+
+    // While editing, the effects not let play rest; playing, none does
+    private applyPlayingEffects() {
+        const listed = this.playingEffects;
+        this.modifiers.setResting(
+            this.editing && listed ? (index) => !listed.includes(index) : () => false
+        );
     }
 
     /**

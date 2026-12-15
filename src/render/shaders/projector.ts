@@ -625,7 +625,14 @@ ${aa ? '' : `    let opacity = opacityRaw;\n${coverageWGSL}`}
     let focal = uniforms.focal;
 
     // the work buffer holds world-space splats, so the view matrix is the model-view
-    let rot = srcRotation();
+    let srcRot = srcRotation();
+${
+    effects
+        ? `    // the format's (w, x, y, z), turned by the effects acting on it
+    let effectRot = effectQuatMul(applyEffectsRotation(uniforms.fileEffects, place, seed), vec4f(srcRot.yzw, srcRot.x));
+    let rot = vec4f(effectRot.w, effectRot.xyz);`
+        : '    let rot = srcRot;'
+}
     let scale = srcScale();
     let linear = mat3x3f(uniforms.view[0].xyz, uniforms.view[1].xyz, uniforms.view[2].xyz);
     let gaussian = linear * rotationMatrix(vec4f(rot.yzw, rot.x)) * mat3x3f(
