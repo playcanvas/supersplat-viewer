@@ -59,10 +59,12 @@ class Annotations {
         const parent = new Entity('annotations', app);
         app.root.addChild(parent);
         this.parent = parent;
-        const scripts: Annotation[] = [];
+        // by annotation, none for one whose node a tool hides while editing
+        const scripts: (Annotation | undefined)[] = [];
 
         for (let i = 0; i < annotations.length; i++) {
             const ann = annotations[i];
+            if (nodeEntity && !nodeEntity(ann.node).enabled) continue;
             const entity = new Entity('annotation', app);
             entity.addComponent('script');
             entity.script.create(Annotation);
@@ -75,7 +77,7 @@ class Annotations {
             const node = nodeEntity?.(ann.node) ?? parent;
             node.addChild(entity);
             if (node !== parent) parent.once('destroy', () => entity.destroy());
-            scripts.push(script);
+            scripts[i] = script;
 
             script.on('select', () => viewer.selectAnnotation(i));
         }
@@ -99,8 +101,9 @@ class Annotations {
 
             const width = canvas.clientWidth;
             const height = canvas.clientHeight;
-            const targets = scripts.filter(({ screen }) => {
-                return screen && screen.x >= 0 && screen.x < width && screen.y >= 0 && screen.y < height;
+            const targets = scripts.filter((script): script is Annotation => {
+                const screen = script?.screen;
+                return !!screen && screen.x >= 0 && screen.x < width && screen.y >= 0 && screen.y < height;
             });
             if (targets.length === 0) return;
 
@@ -208,7 +211,7 @@ class Annotations {
             parentDom.style.display = hidden ? 'none' : 'block';
             // hotspots coming back may have been covered or uncovered while hidden
             if (wasHidden && !hidden) scheduleOcclusion();
-            const selected = hidden || state.selectedAnnotation === null ? null : scripts[state.selectedAnnotation];
+            const selected = hidden || state.selectedAnnotation === null ? null : (scripts[state.selectedAnnotation] ?? null);
             if (selected !== context.activeAnnotation) {
                 context.activeAnnotation?.hideTooltip();
                 selected?.showTooltip();

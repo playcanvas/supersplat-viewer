@@ -26,7 +26,7 @@ import { canvasPixelRatio, Quality, resolutionScaleFor } from './quality';
 import { assetBase, createAssetResolver, gsplatFileName } from './scene/assets';
 import { elementName, importSettings } from './settings';
 import type { CameraPose, GsplatAsset, MigrationInputs } from './settings';
-import type { Config, Global, State, ViewerHandle } from './types';
+import type { Config, EditHidden, Global, State, ViewerHandle } from './types';
 import { initPoster, initUI } from './ui';
 import uiHtml from './ui.html';
 import { Viewer } from './viewer';
@@ -675,6 +675,7 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
                 viewer.previewAnimation(index, time, through),
             setViewThrough: (camera: number | null) => viewer.setViewThrough(camera),
             setPlayingEffects: (effects: readonly number[] | null) => viewer.setPlayingEffects(effects),
+            setEditHidden: (hidden: EditHidden) => viewer.setEditHidden(hidden),
             camera,
             nodeEntity: (node: number | undefined) => viewer.graph.entity(node),
             toWorld: (node: number | undefined, point: ArrayLike<number>) => viewer.graph.toWorld(node, point),

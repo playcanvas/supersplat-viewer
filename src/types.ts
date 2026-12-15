@@ -17,6 +17,12 @@ import type { Action, Annotation, ExperienceSettings, SceneBounds } from './sett
  */
 type EventSource = { volume: number } | { annotation: number } | { animation: number; marker?: number };
 
+/**
+ * What an authoring tool hides while editing, its own view of the scene: nodes by index, with
+ * everything under them, every splat, or every annotation's hotspot.
+ */
+type EditHidden = { nodes?: readonly number[]; splats?: boolean; annotations?: boolean };
+
 /** Options for {@link ViewerHandle.applySettings}. */
 type ApplySettingsOptions = {
     /**
@@ -353,6 +359,7 @@ export {
     XrMode,
     QualityLevel,
     Config,
+    EditHidden,
     EventSource,
     State,
     Global,

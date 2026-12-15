@@ -6,7 +6,7 @@ import type { Entity, Vec3 } from 'playcanvas';
 import { loopTime, TrackCurve } from './animation/track-curve';
 import { AUTHORING } from './authoring-key';
 import type { CameraPose, Track } from './settings';
-import type { ViewerHandle } from './types';
+import type { EditHidden, ViewerHandle } from './types';
 
 type AuthoringMode = 'edit' | 'play';
 
@@ -18,6 +18,7 @@ type AuthoringMethods = {
     previewAnimation(index: number | null, time: number, through?: number | null): void;
     setViewThrough(camera: number | null): void;
     setPlayingEffects(effects: readonly number[] | null): void;
+    setEditHidden(hidden: EditHidden): void;
     camera: Entity;
     nodeEntity(node: number | undefined): Entity;
     toWorld(node: number | undefined, point: ArrayLike<number>): Vec3;
@@ -153,6 +154,15 @@ const setPlayingEffects = (viewer: ViewerHandle, effects: readonly number[] | nu
     methods(viewer).setPlayingEffects(effects);
 
 /**
+ * Hides what a tool's own view of the scene leaves out while editing: nodes, with everything under
+ * them (splats, annotations' hotspots), every splat, or every annotation. Playing shows them all.
+ *
+ * @param viewer - A viewer.
+ * @param hidden - Indices into the document's `nodes`, and whether splats and annotations hide.
+ */
+const setEditHidden = (viewer: ViewerHandle, hidden: EditHidden) => methods(viewer).setEditHidden(hidden);
+
+/**
  * The viewer's engine objects an editor draws its widgets with.
  *
  * @param viewer - A viewer.
@@ -209,7 +219,7 @@ const sampleTrack = (track: Track, times: readonly number[]): Record<string, num
     });
 };
 
-export type { AuthoringMode, EditorScene, SplatSequence };
+export type { AuthoringMode, EditHidden, EditorScene, SplatSequence };
 export {
     getEditorScene,
     getSplatSequence,
@@ -220,6 +230,7 @@ export {
     sampleTrack,
     setEditView,
     setMode,
+    setEditHidden,
     setPlayingEffects,
     setViewPose,
     setViewThrough

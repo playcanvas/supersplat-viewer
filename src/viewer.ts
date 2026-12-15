@@ -78,7 +78,7 @@ import type {
     Volume
 } from './settings';
 import { elementName, isLocked } from './settings';
-import type { CaptureOptions, Config, EventSource, Global, XrMode } from './types';
+import type { CaptureOptions, Config, EditHidden, EventSource, Global, XrMode } from './types';
 import { VoxelDebugOverlay } from './voxel-debug-overlay';
 import { initXr } from './xr';
 
@@ -683,6 +683,10 @@ class Viewer {
             this.fireEvent({ animation: index, marker }, 'marker', actions);
         };
         this.applySettings(global.settings, true);
+
+        // what a tool hides while editing waits for the scene to load
+        const loadedChanged = events.on('loaded:changed', () => this.applyEditHidden());
+        this.onDestroy(() => loadedChanged.off());
 
         // annotations' events, whoever selects them: the visitor, an action or the host
         const annotationChanged = events.on(
@@ -1414,6 +1418,7 @@ class Viewer {
         root.classList.toggle('sse-editing', editing);
         this.global.events.fire('authoringMode:changed', mode);
         this.applyPlayingEffects();
+        this.applyEditHidden();
         app.renderNextFrame = true;
         // before the scene has loaded, the load reads the flag
         if (!this.cameraManager) return;
@@ -1538,6 +1543,41 @@ class Viewer {
 
     // The effects an authoring tool lets play while editing; null for all
     private playingEffects: readonly number[] | null = null;
+
+    /**
+     * Hides what a tool's own view of the scene leaves out while editing, which playing ignores:
+     * nodes, with everything under them (their annotations' hotspots too), every splat, or every
+     * annotation. For authoring tools.
+     *
+     * @param hidden - Indices into `nodes`, and whether splats and annotations hide.
+     */
+    setEditHidden(hidden: EditHidden): void {
+        this.requireAlive('setEditHidden');
+        this.editHidden = hidden;
+        this.applyEditHidden();
+    }
+
+    // What an authoring tool hides while editing, and the nodes hidden now
+    private editHidden: EditHidden = {};
+
+    private hiddenNow = new Set<number>();
+
+    // While editing, what a tool hides is off; playing, nothing is. Not until the scene has loaded,
+    // whose splats must draw to finish loading
+    private applyEditHidden() {
+        const { nodes = [], annotations = false } = this.editHidden;
+        const count = this.settings.nodes.length;
+        const hiding = this.editing && this.global.state.loaded;
+        this.global.root.classList.toggle('sse-annotations-hidden', hiding && annotations);
+        (this.settings.elements?.splat ?? []).forEach((_, index) => this.showSplat(index));
+        const next = new Set(hiding ? nodes.filter((i) => i < count) : []);
+        const changed = next.size !== this.hiddenNow.size || [...next].some((i) => !this.hiddenNow.has(i));
+        for (const i of this.hiddenNow) if (!next.has(i) && i < count) this.graph.entity(i).enabled = true;
+        for (const i of next) this.graph.entity(i).enabled = false;
+        this.hiddenNow = next;
+        if (changed) this.global.events.fire('annotations:changed');
+        this.global.app.renderNextFrame = true;
+    }
 
     // While editing, the effects not let play rest; playing, none does
     private applyPlayingEffects() {
@@ -2184,6 +2224,7 @@ class Viewer {
 
         const nodesChanged = !prev || prev.nodes !== next.nodes;
         if (nodesChanged) this.graph.setNodes(next.nodes);
+        if (nodesChanged && prev) this.applyEditHidden();
 
         const prevElements = prev?.elements;
         const elements = next.elements;
@@ -2542,7 +2583,9 @@ class Viewer {
         const transition = element?.transition ?? DEFAULT_SPLAT_TRANSITION;
         const entity = this.splats[index]?.loaded?.entity ?? null;
         const partway = shown > 0 && shown < 1 && transition.type !== 'fade';
-        if (entity) entity.enabled = shown > 0;
+        // a tool hiding the splats while editing hides them too, once the scene has loaded
+        const hidden = this.editing && this.global.state.loaded && this.editHidden.splats;
+        if (entity) entity.enabled = shown > 0 && !hidden;
         const component = entity?.gsplat ?? null;
         this.modifiers.setOpacity(index, partway ? 1 : shown, component);
         this.modifiers.setTransition(

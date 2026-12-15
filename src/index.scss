@@ -172,6 +172,11 @@
         pointer-events: auto;
     }
 
+    // a tool hiding the annotations while editing (setEditHidden)
+    &.sse-annotations-hidden .sse-annotations {
+        display: none !important;
+    }
+
     // an authoring tool editing the scene (setMode): only the scene, its annotations and the
     // loading bar show
     &.sse-editing {
