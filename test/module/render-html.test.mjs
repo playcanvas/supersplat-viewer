@@ -18,17 +18,31 @@ const readBootstrap = (document) => {
 };
 
 // Run a document's head script, which turns the bootstrap and the page url into createViewer's
-// options, against just enough of a browser for it, and return those options. Its fetches never
+// options, against just enough of a browser for it, and return that browser. Its fetches never
 // settle, so nothing is left to reject once the test ends.
-const resolveOptions = (document, search = '') => {
+const runHead = (document, href, baseURI = href) => {
     const scripts = [...document.matchAll(/<script type="module">([\s\S]*?)<\/script>/g)].map((match) => match[1]);
     const source = scripts.find((script) => script.includes('window.sse = {'));
     assert.ok(source, 'head script missing');
     const bootstrapText = document.match(BOOTSTRAP_BLOCK)[1];
     const window = {};
     const browser = {
-        location: { href: `https://example.com/viewer/${search}` },
-        document: { getElementById: () => ({ textContent: bootstrapText }) },
+        location: { href },
+        document: {
+            baseURI,
+            getElementById: () => ({ textContent: bootstrapText }),
+            createElement: () => ({
+                style: {},
+                setAttribute(name, value) {
+                    this[name] = value;
+                }
+            }),
+            body: {
+                prepend(element) {
+                    this.firstChild = element;
+                }
+            }
+        },
         Image: class {
             src = '';
         },
@@ -36,13 +50,38 @@ const resolveOptions = (document, search = '') => {
         window
     };
     new Function(...Object.keys(browser), source)(...Object.values(browser));
-    return window.sse.options;
+    return browser;
 };
+
+const resolveOptions = (document, search = '') =>
+    runHead(document, `https://example.com/viewer/${search}`).window.sse.options;
 
 describe('renderViewerHtml', () => {
     it('returns the shipped document unmodified when given no options', () => {
         assert.strictEqual(renderViewerHtml(), html);
         assert.strictEqual(renderViewerHtml({}), html);
+    });
+
+    it('explains how to serve an extracted ZIP opened directly, even with inline settings', () => {
+        const zip = renderViewerHtml({ bootstrap: { settings: {}, contentUrl: './index.sog' }, inlineJs: true });
+        for (const page of [html, zip]) {
+            const { window, document } = runHead(page, 'file:///scene/index.html');
+            assert.equal(window.sse, undefined);
+            assert.equal(document.body.firstChild.role, 'alert');
+            assert.match(document.body.firstChild.textContent, /http:\/\/localhost/);
+        }
+    });
+
+    it('still boots self-contained files and files with a remote asset base', () => {
+        const file = 'file:///scene/index.html';
+        const contentUrl = 'data:application/octet-stream;base64,AA==';
+        const page = renderViewerHtml({
+            bootstrap: { settings: {}, contentUrl, contentFilename: 'scene.sog' },
+            inlineCss: true,
+            inlineJs: true
+        });
+        assert.equal(runHead(page, file).window.sse.options.contentUrl, contentUrl);
+        assert.ok(runHead(html, file, 'https://example.com/scene/').window.sse);
     });
 
     it('ships exactly one bootstrap seam, defaulting to null', () => {

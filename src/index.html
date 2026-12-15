@@ -101,7 +101,6 @@
                 gsafDecoderUrl,
                 zstdDecoderUrl,
                 poster: posterUrl && createImage(posterUrl),
-                contents: prefetchContent ? fetch(contentUrl) : undefined,
                 ui: has('noui') ? false : flags.ui,
                 reticle: flag('reticle'),
                 noanim: flag('noanim'),
@@ -131,10 +130,23 @@
                 exposeGlobals: true
             };
 
-            window.sse = {
-                options: sseOptions,
-                settings: bootstrap.settings ?? fetch(settingsUrl).then((response) => response.json())
-            };
+            // In a ZIP opened from disk the browser can block even the index.js import below.
+            // Check the resolved assets here so a self-contained HTML export still works offline.
+            const isFile = (path) => new URL(path, document.baseURI).protocol === 'file:';
+            if (url.protocol === 'file:' && (isFile(contentUrl) || (!bootstrap.settings && isFile(settingsUrl)))) {
+                const message = document.createElement('div');
+                message.setAttribute('role', 'alert');
+                message.style.cssText = 'padding: 2rem; background: #181818; color: white; font: 1rem/1.5 system-ui';
+                message.textContent =
+                    'This viewer needs a local web server. Extract the ZIP, serve the extracted folder over HTTP and ' +
+                    "open http://localhost:8000/index.html using your server's port.";
+                document.body.prepend(message);
+            } else {
+                window.sse = {
+                    options: { ...sseOptions, contents: prefetchContent ? fetch(contentUrl) : undefined },
+                    settings: bootstrap.settings ?? fetch(settingsUrl).then((response) => response.json())
+                };
+            }
         </script>
     </head>
     <body>
@@ -142,11 +154,13 @@
         <script type="module">
             import { createViewer } from './index.js';
 
-            const { options, settings } = window.sse;
+            if (window.sse) {
+                const { options, settings } = window.sse;
 
-            // the viewer builds its own subtree (canvas, ui, icons) inside the container; the
-            // standalone document's container is the page itself
-            createViewer({ container: document.body, settings, ...options });
+                // the viewer builds its own subtree (canvas, ui, icons) inside the container; the
+                // standalone document's container is the page itself
+                createViewer({ container: document.body, settings, ...options });
+            }
         </script>
     </body>
 </html>
