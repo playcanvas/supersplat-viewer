@@ -46,7 +46,7 @@ const shapeContains = (shape: VolumeShape, x: number, y: number, z: number): boo
 /**
  * The signed distance from a point in a volume shape's node space to the shape's surface: negative
  * inside, 0 on it, positive outside, so `shapeDistance(…) <= 0` is `shapeContains`. A volume's is
- * the least of its shapes'; effects fade by it beyond them (`falloff`), and the shaders compute the
+ * the least of its shapes'; effects fade by it inside them (`falloff`), and the shaders compute the
  * same (`effects/shaders.ts`).
  *
  * @param shape - The shape.

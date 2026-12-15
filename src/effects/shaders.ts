@@ -112,20 +112,22 @@ float effectDistance(int k, vec3 world) {
     return d;
 }
 
-// 1 inside, falling to 0 at the falloff distance beyond, inverted if the effect is, by its amount
+// 0 at the volume's surface and beyond, rising to 1 at the falloff distance inside it (1 throughout
+// with no falloff), so the shape is where the effect ends; inverted if the effect is, by its amount
 float effectWeight(int k, vec3 world) {
     vec4 params = effectVec(k * ${EFFECT_VEC4S});
     float d = effectDistance(k, world);
-    float w = d <= 0.0 ? 1.0 : (params.y > 0.0 ? clamp(1.0 - d / params.y, 0.0, 1.0) : 0.0);
+    float w = params.y > 0.0 ? clamp(-d / params.y, 0.0, 1.0) : (d <= 0.0 ? 1.0 : 0.0);
     if (params.z > 0.5) w = 1.0 - w;
     return w * params.x;
 }
 
-// whether the effect can reach the point when enabled
+// whether the effect can reach the point when enabled: inside the volume, or inverted, outside its
+// full-weight core
 bool effectCandidate(int k, vec3 world) {
     vec4 params = effectVec(k * ${EFFECT_VEC4S});
     float d = effectDistance(k, world);
-    return params.z > 0.5 ? d > 0.0 : d <= params.y;
+    return params.z > 0.5 ? d > -params.y : d <= 0.0;
 }
 // the effect's time, seconds
 float effectTime(int k) {
@@ -211,11 +213,9 @@ fn effectDistance(k: u32, world: vec3f) -> f32 {
 fn effectWeight(k: u32, world: vec3f) -> f32 {
     let params = effectVec(k * ${EFFECT_VEC4S}u);
     let d = effectDistance(k, world);
-    var w = 0.0;
-    if (d <= 0.0) {
-        w = 1.0;
-    } else if (params.y > 0.0) {
-        w = clamp(1.0 - d / params.y, 0.0, 1.0);
+    var w = select(0.0, 1.0, d <= 0.0);
+    if (params.y > 0.0) {
+        w = clamp(-d / params.y, 0.0, 1.0);
     }
     if (params.z > 0.5) {
         w = 1.0 - w;
@@ -226,7 +226,7 @@ fn effectWeight(k: u32, world: vec3f) -> f32 {
 fn effectCandidate(k: u32, world: vec3f) -> bool {
     let params = effectVec(k * ${EFFECT_VEC4S}u);
     let d = effectDistance(k, world);
-    return select(d <= params.y, d > 0.0, params.z > 0.5);
+    return select(d <= 0.0, d > -params.y, params.z > 0.5);
 }
 fn effectTime(k: u32) -> f32 {
     return effectVec(k * ${EFFECT_VEC4S}u + 3u).z;
@@ -341,7 +341,7 @@ float transitionAlpha(vec4 a, vec4 b, vec3 center, uint seed) {
 // A hide effect's share of a gaussian shown at its weight w, by its transition v0 (its kind: 0
 // fade, 1 dissolve, 2 reveal, 3 scatter; the reveal edge's softness, a share of the falloff; the
 // scatter distance and dissolve grain, in world units): the falloff plays the transition through
-// space, from shown outside it to gone inside
+// space, from shown at the volume's surface to gone at the falloff's depth inside it
 float hideShown(float w, vec4 v0, vec3 p, uint seed) {
     float s = 1.0 - w;
     if (v0.x < 0.5) return fadeScale(s);

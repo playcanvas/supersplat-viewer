@@ -307,14 +307,17 @@ type Volume = Named & {
     node: number;
     /** One to `MAX_VOLUME_SHAPES`. */
     shapes: VolumeShape[];
-    /** How far beyond its shapes its effects fade to nothing, a distance in its node's space; default 0. */
+    /**
+     * How far inside its shapes its effects fade in from nothing at their surface, a distance in its
+     * node's space; default 0 (full strength right up to the surface). Nothing acts beyond them.
+     */
     falloff?: number;
     on?: Events<'enter' | 'exit' | 'click'>;
 };
 
 /**
  * How a hide effect hides across its volume's falloff: the transitions a splat appears by, played
- * through space instead of time, from shown at the falloff's outer edge to gone inside the volume.
+ * through space instead of time, from shown at the volume's surface to gone at the falloff's depth inside.
  * With no falloff, each is a hard cut. Lengths are shares of the falloff.
  */
 type HideTransition = {
@@ -330,7 +333,7 @@ type HideTransition = {
 
 /**
  * A built-in effect on the gaussians whose centres are inside `volume`, at full weight inside it
- * and fading to nothing over the volume's `falloff` beyond it. Unknown types are ignored, so new
+ * fading to nothing over the volume's `falloff` toward its surface. Unknown types are ignored, so new
  * effects are additive; each type's own values are fields beside these.
  */
 type Effect = Named & {
