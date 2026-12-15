@@ -10,6 +10,7 @@ import {
     FOG_EXP,
     FOG_NONE,
     Quat,
+    RenderPassCompose,
     RenderTarget,
     Mat4,
     MiniStats,
@@ -381,17 +382,28 @@ const disabledPostEffects: PostEffects = {
 const initialSkyboxReady: Promise<void> = Promise.resolve();
 
 // When post effects are on, the final compose blit must not convert linear to gamma, which
-// the engine decides from `isColorBufferSrgb` on the target. The backbuffer is not ours to
-// flag, so the prototype is patched — keyed by device rather than closed over one, so several
-// viewers on a page (with and without post effects) each get the right answer. Restored when
-// no device needs it.
+// the engine decides from `isColorBufferSrgb` on its target as the frame is built. The target
+// (the backbuffer, or a capture's) is not ours to flag, so while the compose sets up its target
+// reads as sRGB — only then: what draws after the compose (an authoring tool's widgets) sees
+// the target as it is, and gamma-corrects. Keyed by device rather than closed over one, so
+// several viewers on a page (with and without post effects) each get the right answer. Restored
+// when no device needs it.
 const origIsColorBufferSrgb = RenderTarget.prototype.isColorBufferSrgb;
+const origComposeFrameUpdate = RenderPassCompose.prototype.frameUpdate;
 const srgbBackBufferDevices = new Set<GraphicsDevice>();
+let composing: GraphicsDevice | null = null;
 
 const patchedIsColorBufferSrgb = function (this: RenderTarget, index: number) {
-    return srgbBackBufferDevices.has(this.device) && this === this.device.backBuffer
-        ? true
-        : origIsColorBufferSrgb.call(this, index);
+    return composing === this.device || origIsColorBufferSrgb.call(this, index);
+};
+
+const patchedComposeFrameUpdate = function (this: RenderPassCompose) {
+    composing = srgbBackBufferDevices.has(this.device) ? this.device : null;
+    try {
+        origComposeFrameUpdate.call(this);
+    } finally {
+        composing = null;
+    }
 };
 
 const setBackBufferSrgb = (device: GraphicsDevice, enabled: boolean) => {
@@ -400,9 +412,9 @@ const setBackBufferSrgb = (device: GraphicsDevice, enabled: boolean) => {
     } else {
         srgbBackBufferDevices.delete(device);
     }
-    RenderTarget.prototype.isColorBufferSrgb = srgbBackBufferDevices.size
-        ? patchedIsColorBufferSrgb
-        : origIsColorBufferSrgb;
+    const patched = srgbBackBufferDevices.size > 0;
+    RenderTarget.prototype.isColorBufferSrgb = patched ? patchedIsColorBufferSrgb : origIsColorBufferSrgb;
+    RenderPassCompose.prototype.frameUpdate = patched ? patchedComposeFrameUpdate : origComposeFrameUpdate;
 };
 
 class Viewer {
@@ -1191,7 +1203,7 @@ class Viewer {
                     state.hasCollisionOverlay = true;
                     setOverlayEnabled();
                 } else if (collision instanceof MeshCollision) {
-                    this.meshOverlay = new MeshDebugOverlay(app, collision, camera, !!this.cameraFrame);
+                    this.meshOverlay = new MeshDebugOverlay(app, collision, camera);
                     state.hasCollisionOverlay = true;
 
                     events.on('collisionOverlayEnabled:changed', (value: boolean) => {
@@ -3011,11 +3023,6 @@ class Viewer {
 
         // the look shown, now that CameraFrame is on or off
         this.applyLook(this.lookShown());
-
-        // Mesh overlay bakes its vertex colors based on the current gamma
-        // path; reapply when CameraFrame is created/destroyed (e.g. on XR
-        // start/end) so the overlay tracks the new path.
-        this.meshOverlay?.setCameraFrameEnabled(!!this.cameraFrame);
     }
 }
 

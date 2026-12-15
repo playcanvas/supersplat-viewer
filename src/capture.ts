@@ -133,11 +133,8 @@ class Capture {
         // Plain RGBA8 (RGBA channel order, non-sRGB) so the box shader samples raw bytes
         // and the readback returns raw RGBA — no channel swap (WebGPU backbuffers are
         // often BGRA) and no sRGB decode/encode surprises; we average in the same gamma
-        // space sharp did. We only mirror the backbuffer's sRGB *flag* (which the viewer
-        // sets true only when post effects are active) — that drives the gamma the render
-        // pipeline writes with, so our target receives identical bytes to the screen.
-        const dev = this.device as { backBuffer?: { isColorBufferSrgb?: (i: number) => boolean } };
-        const srgb = dev.backBuffer?.isColorBufferSrgb?.(0) ?? false;
+        // space sharp did. Like the backbuffer, it reads as sRGB only to the compose while post
+        // effects are on (the viewer's patch), so it receives identical bytes to the screen.
         const colorBuffer = new Texture(this.device, {
             name,
             width,
@@ -149,9 +146,7 @@ class Capture {
             addressU: ADDRESS_CLAMP_TO_EDGE,
             addressV: ADDRESS_CLAMP_TO_EDGE
         });
-        const rt = new RenderTarget({ name, colorBuffer, depth });
-        (rt as { isColorBufferSrgb: (index: number) => boolean }).isColorBufferSrgb = () => srgb;
-        return rt;
+        return new RenderTarget({ name, colorBuffer, depth });
     }
 
     /** Release the render targets and shader. The instance is unusable afterwards. */

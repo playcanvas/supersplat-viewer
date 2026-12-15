@@ -50,27 +50,20 @@ const SURFACE_ALPHA = 0.3;
 // normal, alpha baked in). Per-triangle vertices give the surface a faceted
 // look matching the voxel overlay.
 //
-// `cameraFrameEnabled` controls how the per-vertex color is encoded so the
-// overlay looks identical between the WebGL (no CameraFrame) and
-// WebGPU (CameraFrame) paths. With CameraFrame on, the engine's
-// `gammaCorrectOutput` is a no-op (GAMMA_NONE) and the StandardMaterial
-// output lands in the framebuffer as-is — so we feed the raw gray value.
-// Without CameraFrame, `gammaCorrectOutput` applies `pow(1/2.2)` to the
-// material output, so we feed `pow(gray, 2.2)` here and gamma-correct
-// undoes it; the framebuffer ends up storing the same raw gray value.
-// Encode the per-triangle gray + alpha into a flat Uint8 RGBA color stream
-// (one entry per unwelded vertex, three vertices per triangle). Reuses an
-// existing buffer if one is provided so colors can be re-baked when the
-// CameraFrame state toggles at runtime (e.g. XR start/end).
-const encodeFlatColors = (tris: TriangleSoA, cameraFrameEnabled: boolean, out?: Uint8Array) => {
-    const encode = (v: number) => Math.round((cameraFrameEnabled ? v : Math.pow(v, 2.2)) * 255);
+// The overlay draws after any CameraFrame compose, where `gammaCorrectOutput`
+// applies `pow(1/2.2)` to the material output, so we feed `pow(gray, 2.2)`
+// here and gamma-correct undoes it; the framebuffer ends up storing the raw
+// gray value. Encode the per-triangle gray + alpha into a flat Uint8 RGBA
+// color stream (one entry per unwelded vertex, three vertices per triangle).
+const encodeFlatColors = (tris: TriangleSoA) => {
+    const encode = (v: number) => Math.round(Math.pow(v, 2.2) * 255);
     const grayX = encode(SURFACE_GRAY_X);
     const grayY = encode(SURFACE_GRAY_Y);
     const grayZ = encode(SURFACE_GRAY_Z);
     const alpha = Math.round(SURFACE_ALPHA * 255);
 
     const numTris = tris.count;
-    const colors = out ?? new Uint8Array(numTris * 12);
+    const colors = new Uint8Array(numTris * 12);
 
     for (let i = 0; i < numTris; i++) {
         const ax = Math.abs(tris.nx[i]);
@@ -98,10 +91,10 @@ const encodeFlatColors = (tris: TriangleSoA, cameraFrameEnabled: boolean, out?: 
     return colors;
 };
 
-const buildFlatMesh = (tris: TriangleSoA, cameraFrameEnabled: boolean) => {
+const buildFlatMesh = (tris: TriangleSoA) => {
     const numTris = tris.count;
     const flatPositions = new Float32Array(numTris * 9);
-    const flatColors = encodeFlatColors(tris, cameraFrameEnabled);
+    const flatColors = encodeFlatColors(tris);
     const flatIndices = new Uint32Array(numTris * 3);
 
     for (let i = 0; i < numTris; i++) {
@@ -156,24 +149,16 @@ class MeshDebugOverlay {
 
     private entity: Entity;
 
-    private mesh: Mesh;
-
-    private triangles: TriangleSoA;
-
-    private flatColors: Uint8Array;
-
     private materials: StandardMaterial[];
 
     private _enabled = false;
 
-    constructor(app: AppBase, collision: MeshCollision, camera: Entity, cameraFrameEnabled: boolean) {
+    constructor(app: AppBase, collision: MeshCollision, camera: Entity) {
         this.app = app;
         this.camera = camera;
-        this.triangles = collision.triangles;
         const device = app.graphicsDevice;
 
-        const { flatPositions, flatColors, flatIndices } = buildFlatMesh(this.triangles, cameraFrameEnabled);
-        this.flatColors = flatColors;
+        const { flatPositions, flatColors, flatIndices } = buildFlatMesh(collision.triangles);
 
         const mesh = new Mesh(device);
         mesh.setPositions(flatPositions);
@@ -181,7 +166,6 @@ class MeshDebugOverlay {
         mesh.setIndices(flatIndices);
         mesh.update(PRIMITIVE_TRIANGLES);
         mesh.generateWireframe();
-        this.mesh = mesh;
 
         this.layer = new Layer({
             name: 'CollisionOverlay',
@@ -296,19 +280,6 @@ class MeshDebugOverlay {
 
     get enabled(): boolean {
         return this._enabled;
-    }
-
-    /**
-     * Re-bake and re-upload the per-vertex colors so the overlay stays
-     * correct if CameraFrame is destroyed or recreated at runtime (the
-     * gamma path differs between the two states).
-     *
-     * @param cameraFrameEnabled - whether CameraFrame is currently active.
-     */
-    setCameraFrameEnabled(cameraFrameEnabled: boolean): void {
-        encodeFlatColors(this.triangles, cameraFrameEnabled, this.flatColors);
-        this.mesh.setColors32(this.flatColors);
-        this.mesh.update(PRIMITIVE_TRIANGLES);
     }
 
     destroy(): void {
