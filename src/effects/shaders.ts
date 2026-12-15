@@ -16,8 +16,8 @@
 // Every effect's data is `EFFECT_VEC4S` vec4s, its volume's shapes among them:
 //   0     amount (1 enabled, 0 off), falloff distance (world units), invert (0 or 1), the type's
 //         index in the types in use
-//   1, 2  the type's values
-//   3     how many shapes its volume has
+//   1, 2  the type's values (a hide's transition: kind, softness, scatter distance, grain)
+//   3     how many shapes its volume has, and whether it moves gaussians (1 or 0)
 //   4..   each shape, `SHAPE_VEC4S` apart: its world-to-node transform as rows, scaled by the node's
 //         world scale so distances come out in world units; then the shape (0 box, 1 sphere,
 //         2 capsule, 3 cylinder, 4 cone) and its size, scaled alike: half extents, or radius and
@@ -69,9 +69,6 @@ const fadeScale = (t: number) => (t >= 1 ? 1 : t <= 0 ? 0 : Math.exp(-5 * (1 - t
 // --- shared: the volume distance (the least of `shapeDistance`), weight and candidate test ---
 
 const preludeGlsl = /* glsl */ `
-float fadeScale(float t) {
-    return t >= 1.0 ? 1.0 : (t <= 0.0 ? 0.0 : exp(-5.0 * (1.0 - t)));
-}
 
 // a shape's distance, its data at \`b\`
 float shapeDistance(int b, vec3 world) {
@@ -131,12 +128,6 @@ bool effectCandidate(int k, vec3 world) {
 `;
 
 const preludeWgsl = /* wgsl */ `
-fn fadeScale(t: f32) -> f32 {
-    if (t >= 1.0) {
-        return 1.0;
-    }
-    return select(exp(-5.0 * (1.0 - t)), 0.0, t <= 0.0);
-}
 
 fn shapeDistance(b: u32, world: vec3f) -> f32 {
     let p = vec4f(world, 1.0);
@@ -211,6 +202,10 @@ fn effectCandidate(k: u32, world: vec3f) -> bool {
 // part of the progress its seed gives it, fading in as it comes.
 
 const transitionGlsl = /* glsl */ `
+float fadeScale(float t) {
+    return t >= 1.0 ? 1.0 : (t <= 0.0 ? 0.0 : exp(-5.0 * (1.0 - t)));
+}
+
 uint transitionHash(uint x) {
     x ^= x >> 16u;
     x *= 0x7feb352du;
@@ -266,9 +261,37 @@ float transitionAlpha(vec4 a, vec4 b, vec3 center, uint seed) {
     }
     return scatterProgress(a.w, seed);
 }
+
+// A hide effect's share of a gaussian shown at its weight w, by its transition v0 (its kind: 0
+// fade, 1 dissolve, 2 reveal, 3 scatter; the reveal edge's softness, a share of the falloff; the
+// scatter distance and dissolve grain, in world units): the falloff plays the transition through
+// space, from shown outside it to gone inside
+float hideShown(float w, vec4 v0, vec3 p, uint seed) {
+    float s = 1.0 - w;
+    if (v0.x < 0.5) return fadeScale(s);
+    float h = transitionRand(seed);
+    if (v0.x < 1.5) {
+        float g = v0.w > 0.0 ? mix(transitionNoise(p / v0.w), h, 0.2) : h;
+        float q = v0.w > 0.0 ? s : fadeScale(s);
+        return clamp((q * 1.2 - g) / 0.2, 0.0, 1.0);
+    }
+    if (v0.x < 2.5) return clamp((s - 0.5 - (h - 0.5) * 0.5 * v0.y) / v0.y + 0.5, 0.0, 1.0);
+    return scatterProgress(s, seed);
+}
+
+vec3 hideOffset(float w, vec4 v0, uint seed) {
+    return v0.x > 2.5 ? scatterOffset(vec4(0.0, 0.0, 0.0, 1.0 - w), vec4(0.0, 0.0, 0.0, v0.z), seed) : vec3(0.0);
+}
 `;
 
 const transitionWgsl = /* wgsl */ `
+fn fadeScale(t: f32) -> f32 {
+    if (t >= 1.0) {
+        return 1.0;
+    }
+    return select(exp(-5.0 * (1.0 - t)), 0.0, t <= 0.0);
+}
+
 fn transitionHash(x0: u32) -> u32 {
     var x = x0;
     x ^= x >> 16u;
@@ -328,58 +351,124 @@ fn transitionAlpha(a: vec4f, b: vec4f, center: vec3f, seed: u32) -> f32 {
     }
     return scatterProgress(a.w, seed);
 }
+fn hideShown(w: f32, v0: vec4f, p: vec3f, seed: u32) -> f32 {
+    let s = 1.0 - w;
+    if (v0.x < 0.5) {
+        return fadeScale(s);
+    }
+    let h = transitionRand(seed);
+    if (v0.x < 1.5) {
+        var g = h;
+        var q = fadeScale(s);
+        if (v0.w > 0.0) {
+            g = mix(transitionNoise(p / v0.w), h, 0.2);
+            q = s;
+        }
+        return clamp((q * 1.2 - g) / 0.2, 0.0, 1.0);
+    }
+    if (v0.x < 2.5) {
+        return clamp((s - 0.5 - (h - 0.5) * 0.5 * v0.y) / v0.y + 0.5, 0.0, 1.0);
+    }
+    return scatterProgress(s, seed);
+}
+
+fn hideOffset(w: f32, v0: vec4f, seed: u32) -> vec3f {
+    if (v0.x > 2.5) {
+        return scatterOffset(vec4f(0.0, 0.0, 0.0, 1.0 - w), vec4f(0.0, 0.0, 0.0, v0.z), seed);
+    }
+    return vec3f(0.0);
+}
 `;
 
 // --- the effects applied, per stage: each type's bodies, and a loop over the tagged effects ---
+//
+// Each stage weighs an effect at the gaussian's place `p`, where it was before anything moved it.
+// The centre stage visits only the effects that move gaussians (their data's `moves` flag), so a
+// document whose effects only fade pays nothing for it
 
-const opacityGlsl = (types: readonly EffectType[]) => {
+const stageGlsl = (types: readonly EffectType[]) => {
     const fns = types
+        .map(
+            (t, i) =>
+                (t.opacity
+                    ? `float fx${i}_opacity(float alpha, float w, vec4 v0, vec4 v1, vec3 p, uint seed) {\n    ${t.opacity.glsl}\n}\n`
+                    : '') +
+                (t.center
+                    ? `vec3 fx${i}_center(float w, vec4 v0, vec4 v1, vec3 p, uint seed) {\n    ${t.center.glsl}\n}\n`
+                    : '')
+        )
+        .join('');
+    const opacityCalls = types
         .map((t, i) =>
             t.opacity
-                ? `float fx${i}_opacity(float alpha, float w, vec4 v0, vec4 v1) {\n    ${t.opacity.glsl}\n}\n`
+                ? `        if (kind == ${i}) alpha = fx${i}_opacity(alpha, w, effectVec(b + 1), effectVec(b + 2), p, seed);\n`
                 : ''
         )
         .join('');
-    const calls = types
+    const centerCalls = types
         .map((t, i) =>
-            t.opacity
-                ? `        if (kind == ${i}) alpha = fx${i}_opacity(alpha, w, effectVec(b + 1), effectVec(b + 2));\n`
+            t.center
+                ? `        if (kind == ${i}) offset += fx${i}_center(w, effectVec(b + 1), effectVec(b + 2), p, seed);\n`
                 : ''
         )
         .join('');
     return /* glsl */ `
 ${fns}
-float applyEffectsOpacity(uint bits, vec3 p, float alpha) {
+float applyEffectsOpacity(uint bits, vec3 p, float alpha, uint seed) {
     for (int k = 0; k < ${MAX_EFFECTS}; k++) {
         if (((bits >> uint(k)) & 1u) == 0u) continue;
         float w = effectWeight(k, p);
         if (w <= 0.0) continue;
         int b = k * ${EFFECT_VEC4S};
         int kind = int(effectVec(b).w + 0.5);
-${calls}    }
+${opacityCalls}    }
     return alpha;
+}
+
+vec3 applyEffectsCenter(uint bits, vec3 p, uint seed) {
+    vec3 offset = vec3(0.0);
+    for (int k = 0; k < ${MAX_EFFECTS}; k++) {
+        if (((bits >> uint(k)) & 1u) == 0u) continue;
+        int b = k * ${EFFECT_VEC4S};
+        if (effectVec(b + 3).y < 0.5) continue;
+        float w = effectWeight(k, p);
+        if (w <= 0.0) continue;
+        int kind = int(effectVec(b).w + 0.5);
+${centerCalls}    }
+    return offset;
 }
 `;
 };
 
-const opacityWgsl = (types: readonly EffectType[]) => {
+const stageWgsl = (types: readonly EffectType[]) => {
     const fns = types
+        .map(
+            (t, i) =>
+                (t.opacity
+                    ? `fn fx${i}_opacity(alpha: f32, w: f32, v0: vec4f, v1: vec4f, p: vec3f, seed: u32) -> f32 {\n    ${t.opacity.wgsl}\n}\n`
+                    : '') +
+                (t.center
+                    ? `fn fx${i}_center(w: f32, v0: vec4f, v1: vec4f, p: vec3f, seed: u32) -> vec3f {\n    ${t.center.wgsl}\n}\n`
+                    : '')
+        )
+        .join('');
+    const opacityCalls = types
         .map((t, i) =>
             t.opacity
-                ? `fn fx${i}_opacity(alpha: f32, w: f32, v0: vec4f, v1: vec4f) -> f32 {\n    ${t.opacity.wgsl}\n}\n`
+                ? `        if (kind == ${i}u) { a = fx${i}_opacity(a, w, effectVec(b + 1u), effectVec(b + 2u), p, seed); }\n`
                 : ''
         )
         .join('');
-    const calls = types
+    const centerCalls = types
         .map((t, i) =>
-            t.opacity
-                ? `        if (kind == ${i}u) { a = fx${i}_opacity(a, w, effectVec(b + 1u), effectVec(b + 2u)); }\n`
+            t.center
+                ? `        if (kind == ${i}u) { offset = offset + fx${i}_center(w, effectVec(b + 1u), effectVec(b + 2u), p, seed); }\n`
                 : ''
         )
         .join('');
     return /* wgsl */ `
 ${fns}
-fn applyEffectsOpacity(bits: u32, p: vec3f, alpha: f32) -> f32 {
+fn applyEffectsOpacity(bits: u32, p: vec3f, alpha: f32, seed: u32) -> f32 {
     var a = alpha;
     for (var k = 0u; k < ${MAX_EFFECTS}u; k++) {
         if (((bits >> k) & 1u) == 0u) {
@@ -391,8 +480,27 @@ fn applyEffectsOpacity(bits: u32, p: vec3f, alpha: f32) -> f32 {
         }
         let b = k * ${EFFECT_VEC4S}u;
         let kind = u32(effectVec(b).w + 0.5);
-${calls}    }
+${opacityCalls}    }
     return a;
+}
+
+fn applyEffectsCenter(bits: u32, p: vec3f, seed: u32) -> vec3f {
+    var offset = vec3f(0.0);
+    for (var k = 0u; k < ${MAX_EFFECTS}u; k++) {
+        if (((bits >> k) & 1u) == 0u) {
+            continue;
+        }
+        let b = k * ${EFFECT_VEC4S}u;
+        if (effectVec(b + 3u).y < 0.5) {
+            continue;
+        }
+        let w = effectWeight(k, p);
+        if (w <= 0.0) {
+            continue;
+        }
+        let kind = u32(effectVec(b).w + 0.5);
+${centerCalls}    }
+    return offset;
 }
 `;
 };
@@ -503,34 +611,49 @@ ${elementTexGlsl}
 ${effectTexGlsl}
 ${preludeGlsl}
 ${transitionGlsl}
-${opacityGlsl(types)}
+${stageGlsl(types)}
 ${EMPTY_ROTATION_GLSL}
-void modifySplatCenter(inout vec3 center) {
-    uvec4 tag = loadSplatTag();
-    uint element = tag.x & 0xffffu;
-    if (element >= ${MAX_ELEMENTS}u) return;
-    vec4 a = elementVec(element, 0u);
-    if (a.z > 2.5) center += scatterOffset(a, elementVec(element, 1u), tag.y);
-}
-void modifySplatColor(vec3 center, inout vec4 color) {
-    uvec4 tag = loadSplatTag();
-    uint element = tag.x & 0xffffu;
-    uint candidates = ${(1 << MAX_EFFECTS) - 1}u;
-    if (element < ${MAX_ELEMENTS}u) {
-        vec4 e = elementVec(element, 0u);
-        color.a *= e.x;
-        if (e.z > 0.5) color.a *= transitionAlpha(e, elementVec(element, 1u), center, tag.y);
-        candidates = uint(e.y);
-    }
+// where the gaussian was before anything moved it: every weight is taken there
+vec3 splatPlace = vec3(0.0);
+bool splatPlaced = false;
+
+// the effects that may act on a gaussian: those of its element, as tagged, but those being moved
+// or reshaped, tested here
+uint effectBits(uvec4 tag, uint element, vec3 p) {
+    uint candidates = element < ${MAX_ELEMENTS}u ? uint(elementVec(element, 0u).y) : ${(1 << MAX_EFFECTS) - 1}u;
     uint live = uint(uEffectLive) & candidates;
     uint bits = (tag.x >> 16u) & ~live;
     if (live != 0u) {
         for (int k = 0; k < ${MAX_EFFECTS}; k++) {
-            if (((live >> uint(k)) & 1u) != 0u && effectCandidate(k, center)) bits |= 1u << uint(k);
+            if (((live >> uint(k)) & 1u) != 0u && effectCandidate(k, p)) bits |= 1u << uint(k);
         }
     }
-    bits &= uint(uEffectActive);
-    if (bits != 0u) color.a = applyEffectsOpacity(bits, center, color.a);
+    return bits & uint(uEffectActive);
+}
+
+void modifySplatCenter(inout vec3 center) {
+    splatPlace = center;
+    splatPlaced = true;
+    uvec4 tag = loadSplatTag();
+    uint element = tag.x & 0xffffu;
+    if (element < ${MAX_ELEMENTS}u) {
+        vec4 a = elementVec(element, 0u);
+        if (a.z > 2.5) center += scatterOffset(a, elementVec(element, 1u), tag.y);
+    }
+    uint bits = effectBits(tag, element, splatPlace);
+    if (bits != 0u) center += applyEffectsCenter(bits, splatPlace, tag.y);
+}
+void modifySplatColor(vec3 center, inout vec4 color) {
+    vec3 p = splatPlaced ? splatPlace : center;
+    uvec4 tag = loadSplatTag();
+    uint element = tag.x & 0xffffu;
+    if (element < ${MAX_ELEMENTS}u) {
+        vec4 e = elementVec(element, 0u);
+        color.a *= e.x;
+        if (e.z > 0.5) color.a *= transitionAlpha(e, elementVec(element, 1u), p, tag.y);
+    }
+    uint bits = effectBits(tag, element, p);
+    if (bits != 0u) color.a = applyEffectsOpacity(bits, p, color.a, tag.y);
 }
 `;
 
@@ -541,44 +664,62 @@ ${elementTexWgsl}
 ${effectTexWgsl}
 ${preludeWgsl}
 ${transitionWgsl}
-${opacityWgsl(types)}
+${stageWgsl(types)}
 ${EMPTY_ROTATION_WGSL}
-fn modifySplatCenter(center: ptr<function, vec3f>) {
-    let tag = loadSplatTag();
-    let element = tag.x & 0xffffu;
-    if (element >= ${MAX_ELEMENTS}u) {
-        return;
-    }
-    let a = elementVec(element, 0u);
-    if (a.z > 2.5) {
-        *center = *center + scatterOffset(a, elementVec(element, 1u), tag.y);
-    }
-}
-fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
-    let tag = loadSplatTag();
-    let element = tag.x & 0xffffu;
+var<private> splatPlace: vec3f;
+var<private> splatPlaced: bool;
+
+fn effectBits(tag: vec4u, element: u32, p: vec3f) -> u32 {
     var candidates = ${(1 << MAX_EFFECTS) - 1}u;
-    var alpha = (*color).a;
     if (element < ${MAX_ELEMENTS}u) {
-        let e = elementVec(element, 0u);
-        alpha = alpha * e.x;
-        if (e.z > 0.5) {
-            alpha = alpha * transitionAlpha(e, elementVec(element, 1u), center, tag.y);
-        }
-        candidates = u32(e.y);
+        candidates = u32(elementVec(element, 0u).y);
     }
     let live = u32(uniform.uEffectLive) & candidates;
     var bits = (tag.x >> 16u) & ~live;
     if (live != 0u) {
         for (var k = 0u; k < ${MAX_EFFECTS}u; k++) {
-            if (((live >> k) & 1u) != 0u && effectCandidate(k, center)) {
+            if (((live >> k) & 1u) != 0u && effectCandidate(k, p)) {
                 bits = bits | (1u << k);
             }
         }
     }
-    bits = bits & u32(uniform.uEffectActive);
+    return bits & u32(uniform.uEffectActive);
+}
+
+fn modifySplatCenter(center: ptr<function, vec3f>) {
+    splatPlace = *center;
+    splatPlaced = true;
+    let tag = loadSplatTag();
+    let element = tag.x & 0xffffu;
+    if (element < ${MAX_ELEMENTS}u) {
+        let a = elementVec(element, 0u);
+        if (a.z > 2.5) {
+            *center = *center + scatterOffset(a, elementVec(element, 1u), tag.y);
+        }
+    }
+    let bits = effectBits(tag, element, splatPlace);
     if (bits != 0u) {
-        alpha = applyEffectsOpacity(bits, center, alpha);
+        *center = *center + applyEffectsCenter(bits, splatPlace, tag.y);
+    }
+}
+fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
+    var p = center;
+    if (splatPlaced) {
+        p = splatPlace;
+    }
+    let tag = loadSplatTag();
+    let element = tag.x & 0xffffu;
+    var alpha = (*color).a;
+    if (element < ${MAX_ELEMENTS}u) {
+        let e = elementVec(element, 0u);
+        alpha = alpha * e.x;
+        if (e.z > 0.5) {
+            alpha = alpha * transitionAlpha(e, elementVec(element, 1u), p, tag.y);
+        }
+    }
+    let bits = effectBits(tag, element, p);
+    if (bits != 0u) {
+        alpha = applyEffectsOpacity(bits, p, alpha, tag.y);
     }
     (*color).a = alpha;
 }
@@ -587,8 +728,8 @@ fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
 // --- the stochastic renderer's projector: the effects per file, tested every frame ---
 
 /**
- * The projector's effect code for the types in use: `applyEffectsOpacity(bits, center, alpha)`,
- * reading `uniforms.effectData`.
+ * The projector's effect code for the types in use: `applyEffectsOpacity(bits, place, alpha, seed)`
+ * and `applyEffectsCenter(bits, place, seed)`, reading `uniforms.effectData`.
  *
  * @param types - The types in use, in the order their indices in the data name them.
  * @returns The WGSL.
@@ -597,7 +738,7 @@ const directWgsl = (types: readonly EffectType[]) => /* wgsl */ `
 fn effectVec(i: u32) -> vec4f {
     return uniforms.effectData[i];
 }
-${preludeWgsl}${opacityWgsl(types)}`;
+${preludeWgsl}${stageWgsl(types)}`;
 
 export {
     DATA_SIZE,

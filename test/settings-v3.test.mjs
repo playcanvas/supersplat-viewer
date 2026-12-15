@@ -56,8 +56,8 @@ describe('validateV3', () => {
         ],
         elements: {
             splat: [
-                { node: 1, gsplat: 0, opacity: 1 },
-                { node: 1, gsplat: 1, opacity: 0 }
+                { node: 1, gsplat: 0 },
+                { node: 1, gsplat: 1, visible: false }
             ],
             camera: [
                 {
@@ -84,7 +84,7 @@ describe('validateV3', () => {
                     on: {
                         enter: [
                             { action: 'playSound', sound: 1 },
-                            { action: 'set', target: { splat: 1 }, values: { opacity: 1 }, duration: 0.5 }
+                            { action: 'set', target: { splat: 1 }, values: { visible: 1 } }
                         ],
                         exit: [{ action: 'stopSound', sound: 1 }],
                         click: [{ action: 'selectAnnotation', annotation: 0 }]
@@ -114,7 +114,7 @@ describe('validateV3', () => {
                 duration: 10,
                 loopMode: 'repeat',
                 tracks: [track],
-                markers: [{ time: 3, actions: [{ action: 'set', target: { splat: 1 }, values: { opacity: 1 } }] }],
+                markers: [{ time: 3, actions: [{ action: 'set', target: { splat: 1 }, values: { visible: 1 } }] }],
                 on: { end: [{ action: 'setCamera', camera: 0 }], interrupt: [] }
             }
         ],
@@ -299,12 +299,6 @@ describe('validateV3', () => {
         mod((s) => {
             el(s).splat[0].asset = el(s).splat[0].gsplat;
             delete el(s).splat[0].gsplat;
-        })
-    );
-    expectErr(
-        'splat opacity > 1',
-        mod((s) => {
-            el(s).splat[0].opacity = 2;
         })
     );
     expectErr(
@@ -738,6 +732,37 @@ describe('validateV3', () => {
             el(s).effect[0].splats = [7];
         })
     );
+    expectOk(
+        'hides by each transition across the falloff, with its settings',
+        mod((s) => {
+            el(s).effect[0].transition = { type: 'reveal', softness: 1 };
+            el(s).effect[1].transition = { type: 'scatter', distance: 2 };
+        })
+    );
+    expectOk(
+        'a dissolve with patches',
+        mod((s) => {
+            el(s).effect[0].transition = { type: 'dissolve', grain: 0.5 };
+        })
+    );
+    expectErr(
+        'a hide transition of an unknown kind',
+        mod((s) => {
+            el(s).effect[0].transition = { type: 'blend' };
+        })
+    );
+    expectErr(
+        'a reveal softness of 0',
+        mod((s) => {
+            el(s).effect[0].transition = { type: 'reveal', softness: 0 };
+        })
+    );
+    expectErr(
+        'a reveal softness over 1',
+        mod((s) => {
+            el(s).effect[0].transition = { type: 'reveal', softness: 1.5 };
+        })
+    );
     expectErr(
         'effect enabled not a boolean',
         mod((s) => {
@@ -930,15 +955,15 @@ describe('validateV3', () => {
         })
     );
     expectErr(
-        'set opacity > 1',
+        'set visible > 1',
         mod((s) => {
-            el(s).volume[1].on.enter[1].values = { opacity: 2 };
+            el(s).volume[1].on.enter[1].values = { visible: 2 };
         })
     );
     expectErr(
-        'set opacity as array',
+        'set visible as array',
         mod((s) => {
-            el(s).volume[1].on.enter[1].values = { opacity: [1] };
+            el(s).volume[1].on.enter[1].values = { visible: [1] };
         })
     );
     expectErr(
@@ -1102,11 +1127,11 @@ describe('validateV3', () => {
     const fade = { ...T, target: { camera: 0 }, keyframes: { times: [4.5, 5, 5.5], values: { fade: [0, 1, 0] } } };
     const fov = { ...T, target: { camera: 0 }, keyframes: { times: [0, 10], values: { fov: [60, 40] } } };
     expectOk(
-        'node + fov + fade + opacity + time + gain + enabled + setting tracks',
+        'node + fov + fade + visible + time + gain + enabled + setting tracks',
         withTracks([
             fov,
             fade,
-            { ...T, target: { splat: 1 }, keyframes: { times: [0, 10], values: { opacity: [0, 1] } } },
+            { ...T, target: { splat: 1 }, keyframes: { times: [0, 10], values: { visible: [0, 1] } } },
             {
                 ...T,
                 target: { splat: 0 },
@@ -1204,12 +1229,12 @@ describe('validateV3', () => {
         })
     );
     expectErr(
-        'opacity with 3 values per key',
-        withTracks([{ ...T, target: { splat: 0 }, keyframes: { times: [0], values: { opacity: [0, 1, 0] } } }])
+        'visible with 3 values per key',
+        withTracks([{ ...T, target: { splat: 0 }, keyframes: { times: [0], values: { visible: [0, 1, 0] } } }])
     );
     expectErr(
-        'opacity key > 1',
-        withTracks([{ ...T, target: { splat: 0 }, keyframes: { times: [0], values: { opacity: [1.5] } } }])
+        'visible key > 1',
+        withTracks([{ ...T, target: { splat: 0 }, keyframes: { times: [0], values: { visible: [1.5] } } }])
     );
     expectErr(
         'skybox setting value with 2 per key',
@@ -1245,13 +1270,13 @@ describe('validateV3', () => {
         target: { splat: 0 },
         duration: 20,
         loopMode: 'repeat',
-        keyframes: { times: [0, 20], values: { opacity: [0, 1] } }
+        keyframes: { times: [0, 20], values: { visible: [0, 1] } }
     };
     const short5 = {
         ...T,
         target: { splat: 1 },
         duration: 5,
-        keyframes: { times: [0, 5], values: { opacity: [0, 1] } }
+        keyframes: { times: [0, 5], values: { visible: [0, 1] } }
     };
     const A = { name: 'A', controllable: true };
     expectOk(
@@ -1286,7 +1311,7 @@ describe('validateV3', () => {
             ...A,
             duration: 20,
             loopMode: 'none',
-            tracks: [loop20, { ...loop20, duration: 10, keyframes: { times: [0], values: { opacity: [1] } } }]
+            tracks: [loop20, { ...loop20, duration: 10, keyframes: { times: [0], values: { visible: [1] } } }]
         })
     );
     expectOk('node, fov and fade tracks on one camera', withTracks([fov, fade]));
@@ -1478,7 +1503,7 @@ describe('migration from v2', () => {
         const v3 = importSettings(v2(), { contentUrl: 'scene/lod-meta.json' });
         assert.deepStrictEqual(v3.nodes[0], { children: [1] });
         assert.strictEqual(v3.nodes.length, 2);
-        assert.deepStrictEqual(v3.elements.splat, [{ node: 0, gsplat: 0, opacity: 1 }]);
+        assert.deepStrictEqual(v3.elements.splat, [{ node: 0, gsplat: 0 }]);
         assert.deepStrictEqual(v3.assets.gsplat, [{ url: 'scene/lod-meta.json', format: 'streamed-sog' }]);
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
     });

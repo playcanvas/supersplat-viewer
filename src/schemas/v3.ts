@@ -118,7 +118,7 @@ type Action =
     /**
      * Sets values on a target, as a track would, moving to them over `duration` seconds (default
      * 0). A single-number value is a number, a multi-number value an array:
-     * `{ action: 'set', target: { splat: 1 }, values: { opacity: 1 }, duration: 0.5 }`.
+     * `{ action: 'set', target: { node: 1 }, values: { scale: 2 }, duration: 0.5 }`.
      */
     | { action: 'set'; target: TrackTarget; values: Record<string, number | number[]>; duration?: number }
     /** Makes a camera live, arriving by its transition. */
@@ -168,14 +168,12 @@ type SplatTransition = {
 };
 
 /**
- * A gaussian splat placed at `node`: `gsplat` indexes `assets.gsplat`. `opacity` (0..1, default 1)
- * scales every gaussian's opacity, and expresses partial values, layering and blending; the splat
- * shows at its opacity times how far its transition has shown it.
+ * A gaussian splat placed at `node`: `gsplat` indexes `assets.gsplat`. Splats switch, layer and
+ * crossfade by `visible` and their transitions.
  */
 type Splat = Named & {
     node: number;
     gsplat: number;
-    opacity?: number;
     /**
      * Whether it shows; default true. A value like any other: `set` and tracks write it as 0 or
      * 1 (0.5 or more is visible), and each change plays `transition`.
@@ -315,6 +313,22 @@ type Volume = Named & {
 };
 
 /**
+ * How a hide effect hides across its volume's falloff: the transitions a splat appears by, played
+ * through space instead of time, from shown at the falloff's outer edge to gone inside the volume.
+ * With no falloff, each is a hard cut. Lengths are shares of the falloff.
+ */
+type HideTransition = {
+    /** `fade`: gaussians fade. `dissolve`: each goes at its own place in the falloff. `reveal`: a soft edge. `scatter`: they blow away. */
+    type: 'fade' | 'dissolve' | 'reveal' | 'scatter';
+    /** Reveal: the edge's width, a share of the falloff (0 to 1). Default 0.2. */
+    softness?: number;
+    /** Scatter: how far gaussians fly, a share of the falloff. Default 1. */
+    distance?: number;
+    /** Dissolve: the size of the patches that go together, a share of the falloff. Default 0: each gaussian alone. */
+    grain?: number;
+};
+
+/**
  * A built-in effect on the gaussians whose centres are inside `volume`, at full weight inside it
  * and fading to nothing over the volume's `falloff` beyond it. Unknown types are ignored, so new
  * effects are additive; each type's own values are fields beside these.
@@ -329,6 +343,8 @@ type Effect = Named & {
     invert?: boolean;
     /** Splats (indices into `elements.splat`) it applies to. Absent: every splat it overlaps. */
     splats?: number[];
+    /** A hide's transition across the falloff. Default: a fade. */
+    transition?: HideTransition;
 };
 
 /**
@@ -355,7 +371,7 @@ type Annotation = Named & {
 
 /**
  * Keyframed values on one target. Value names are relative to the target (`fov` and `fade` on a
- * camera; `opacity` and `time` on a splat; `gain` on a sound; `enabled` on an effect;
+ * camera; `visible` (0 or 1) and `time` on a splat; `gain` on a sound; `enabled` on an effect;
  * `position`, `rotation` (a quaternion, x y z w) and `scale` (uniform) on a node, in its parent's
  * space, in place of its `transform`, or `lookAt` in place of `rotation`: a point in the parent's
  * space the node's -Z turns to, the parent's +Y up; `timeOfDay` on `background.skybox`). A camera
@@ -559,6 +575,7 @@ const INTERPOLATIONS = ['step', 'linear', 'spline'] as const;
 const CAMERA_MODES = ['orbit', 'fly', 'walk'] as const;
 const TRANSITION_TYPES = ['blend', 'fade'] as const;
 const SPLAT_TRANSITION_TYPES = ['fade', 'dissolve', 'reveal', 'scatter'] as const;
+const HIDE_TRANSITION_TYPES = SPLAT_TRANSITION_TYPES;
 const SKYBOX_TYPES = ['image', 'dynamic'] as const;
 const CLOUD_TYPES = ['none', 'flat', 'volumetric'] as const;
 const ASSET_TYPES = ['gsplat', 'image', 'audio', 'mesh', 'voxel'] as const;
@@ -571,7 +588,6 @@ const TARGET_VALUES: Record<string, Map<string, number>> = {
         ['fade', 1]
     ]),
     splat: new Map([
-        ['opacity', 1],
         ['time', 1],
         ['visible', 1]
     ]),
@@ -598,7 +614,7 @@ const SETTING_VALUES: Record<string, Map<string, number>> = {
     'rendering.fog': new Map([['distance', 1]])
 };
 // Known values that run from 0 to 1
-const UNIT_VALUES = new Set(['fade', 'opacity', 'gain', 'enabled', 'visible', 'cloudCoverage']);
+const UNIT_VALUES = new Set(['fade', 'gain', 'enabled', 'visible', 'cloudCoverage']);
 
 // What this viewer supports, for the strict check. Shape validation accepts unknown names so new
 // features are additive; publishing checks against these so an older viewer can't silently drop one
@@ -894,7 +910,6 @@ const validateSplat = (data: unknown, path: string): Splat => {
     validateName(obj, path);
     assertIndex(obj.node, `${path}.node`);
     assertIndex(obj.gsplat, `${path}.gsplat`);
-    if (obj.opacity !== undefined) assertUnit(obj.opacity, `${path}.opacity`);
     if (obj.visible !== undefined) assertBoolean(obj.visible, `${path}.visible`);
     if (obj.transition !== undefined) validateSplatTransition(obj.transition, `${path}.transition`);
     return data as Splat;
@@ -994,7 +1009,19 @@ const validateEffect = (data: unknown, path: string): Effect => {
     if (obj.enabled !== undefined) assertBoolean(obj.enabled, `${path}.enabled`);
     if (obj.invert !== undefined) assertBoolean(obj.invert, `${path}.invert`);
     validateList(obj.splats, `${path}.splats`, assertIndex);
+    if (obj.transition !== undefined) validateHideTransition(obj.transition, `${path}.transition`);
     return data as Effect;
+};
+
+const validateHideTransition = (data: unknown, path: string): HideTransition => {
+    const obj = assertObject(data, path);
+    assertEnum(obj.type, HIDE_TRANSITION_TYPES, `${path}.type`);
+    if (obj.softness !== undefined && assertUnit(obj.softness, `${path}.softness`) === 0) {
+        throw new Error(`${path}.softness must be greater than 0`);
+    }
+    if (obj.distance !== undefined) assertPositive(obj.distance, `${path}.distance`);
+    if (obj.grain !== undefined) assertNonNegative(obj.grain, `${path}.grain`);
+    return data as HideTransition;
 };
 
 const validateAnnotation = (data: unknown, path: string): Annotation => {
@@ -1586,6 +1613,7 @@ export type {
     Elements,
     Splat,
     SplatTransition,
+    HideTransition,
     CameraMode,
     Range,
     OrbitLimits,

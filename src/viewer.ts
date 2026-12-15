@@ -503,9 +503,6 @@ class Viewer {
     // each camera's field of view as an animation or a `set` wrote it
     private animatedFov = new Map<number, number>();
 
-    /** Each splat's opacity an animation or a `set` writes, over its element's. */
-    private animatedOpacity = new Map<number, number>();
-
     /** Each splat's visibility as last switched, over its element's. */
     private visibility = new Map<number, Visibility>();
 
@@ -522,7 +519,7 @@ class Viewer {
     /** Whether the document fades a camera, so the frame has CameraFrame for it. */
     private fades = false;
 
-    /** Draws each splat at its opacity, and the effects in volumes. */
+    /** Draws each splat's transition, and the effects in volumes. */
     private modifiers: GaussianModifiers;
 
     /** Resolves once the first image skybox has loaded or failed; the reveal waits for it. */
@@ -1564,14 +1561,13 @@ class Viewer {
     }
 
     // The values animations write, back to the document's: the sky, the fog distance, each
-    // splat's opacity and sequence time, whether each effect acts, each node's transform, each
+    // splat's visibility and sequence time, whether each effect acts, each node's transform, each
     // camera's fade. Nothing is previewed after
     private restoreValues() {
         this.previewing = null;
         this.previewThrough = null;
         this.animatedFade.clear();
         this.animatedFov.clear();
-        this.animatedOpacity.clear();
         this.visibility.clear();
         this.modifiers.clearEnabled();
         this.global.app.renderNextFrame = true;
@@ -1581,7 +1577,7 @@ class Viewer {
         this.applySkyValues(this.settings.background.skybox);
         this.applyFog();
         this.splats.forEach((slot, index) => {
-            this.showOpacity(index);
+            this.showSplat(index);
             slot.loaded?.sequence?.setTime(0);
         });
     }
@@ -2316,9 +2312,6 @@ class Viewer {
             const loaded = this.splats[target.splat]?.loaded;
             if (name === 'time') {
                 loaded?.sequence?.setTime(value[0]);
-            } else if (name === 'opacity') {
-                this.animatedOpacity.set(target.splat, value[0]);
-                this.showOpacity(target.splat);
             } else if (name === 'visible') {
                 this.switchVisible(target.splat, value[0] >= 0.5, value[1]);
             }
@@ -2346,13 +2339,6 @@ class Viewer {
     // doesn't apply or that switches (an effect's `enabled`), which a `set` then jumps to
     private readValue(target: TrackTarget, name: string): number[] | null {
         if ('splat' in target) {
-            if (name === 'opacity') {
-                return [
-                    this.animatedOpacity.get(target.splat) ??
-                        this.settings.elements?.splat?.[target.splat]?.opacity ??
-                        1
-                ];
-            }
             const sequence = this.splats[target.splat]?.loaded?.sequence;
             return name === 'time' && sequence ? [sequence.time] : null;
         }
@@ -2458,7 +2444,7 @@ class Viewer {
         this.global.app.renderNextFrame = true;
     }
 
-    // Each loaded splat entity under its node, at its opacity
+    // Each loaded splat entity under its node, as far as its transition shows it
     private placeSplats() {
         const elements = this.settings.elements?.splat ?? [];
         this.splats.forEach((slot, index) => {
@@ -2471,24 +2457,23 @@ class Viewer {
                 entity.parent?.removeChild(entity);
                 node.addChild(entity);
             }
-            this.showOpacity(index);
+            this.showSplat(index);
         });
         if (this.splatsLanded) this.updateBounds();
     }
 
-    // A splat at the opacity an animation or a `set` wrote, else its element's, times how far its
-    // transition shows it: hidden at 0 (no cost), its gaussians' alpha scaled below 1, and partway
-    // through a transition other than a fade, its gaussians shown as far as the transition has got
-    private showOpacity(index: number) {
+    // A splat as far as its transition shows it: hidden (no cost) when not at all, a fade scaling
+    // its gaussians' alpha, and partway through another transition, its gaussians shown as far as
+    // the transition has got
+    private showSplat(index: number) {
         const element = this.settings.elements?.splat?.[index];
-        const opacity = this.animatedOpacity.get(index) ?? element?.opacity ?? 1;
         const shown = this.shown(index);
         const transition = element?.transition ?? DEFAULT_SPLAT_TRANSITION;
         const entity = this.splats[index]?.loaded?.entity ?? null;
         const partway = shown > 0 && shown < 1 && transition.type !== 'fade';
-        if (entity) entity.enabled = opacity > 0 && shown > 0;
+        if (entity) entity.enabled = shown > 0;
         const component = entity?.gsplat ?? null;
-        this.modifiers.setOpacity(index, partway ? opacity : opacity * shown, component);
+        this.modifiers.setOpacity(index, partway ? 1 : shown, component);
         this.modifiers.setTransition(
             index,
             partway && entity ? this.transitionState(transition, shown, entity) : null,
@@ -2509,25 +2494,27 @@ class Viewer {
 
     // Switches a splat's visibility, its transition turning back from where it is. A track gives
     // the seconds since it switched, so a seek shows the moment its clock is at; otherwise it runs
-    // from now on the frame clock
+    // from now on the frame clock. A track that switched before the viewer saw it (a seek into a
+    // transition) switched from the other state, settled
     private switchVisible(index: number, on: boolean, since?: number) {
         const state = this.visibility.get(index);
         const was = state ? state.on : this.settings.elements?.splat?.[index]?.visible !== false;
-        if (state && on === was) {
+        const unseen = since !== undefined && Number.isFinite(since) && !(state && Number.isFinite(state.since));
+        if (state && on === was && !unseen) {
             if (since !== undefined) {
                 state.since = since;
                 state.clocked = false;
             }
         } else {
-            const switched = on !== was;
+            const switched = on !== was || unseen;
             this.visibility.set(index, {
                 on,
-                from: this.shown(index),
+                from: on === was ? (on ? 0 : 1) : this.shown(index),
                 since: switched ? (since ?? 0) : Infinity,
                 clocked: since === undefined
             });
         }
-        this.showOpacity(index);
+        this.showSplat(index);
         this.global.app.renderNextFrame = true;
     }
 
@@ -2538,7 +2525,7 @@ class Viewer {
             const before = this.shown(index);
             state.since += deltaTime;
             if (this.shown(index) === before) return;
-            this.showOpacity(index);
+            this.showSplat(index);
             this.global.app.renderNextFrame = true;
         });
     }

@@ -1,7 +1,7 @@
-// Splat opacity, splat transitions and volume effects: one system modifying gaussians
-// (gaussian-modifiers-design.md). Nothing is installed until a splat is shown at an opacity between
-// 0 and 1 or partway through a transition, or an effect is in use, so a document with none of them
-// renders exactly as before.
+// Splat transitions and volume effects: one system modifying gaussians
+// (gaussian-modifiers-design.md). Nothing is installed until a splat is partway through a
+// transition (a fade is its opacity, between 0 and 1) or an effect is in use, so a document with
+// neither renders exactly as before.
 //
 // The engine's renderer draws every splat with one material, so per element and per effect values
 // are looked up by a tag on each gaussian: a copy-stage modifier on each splat writes its element's
@@ -45,6 +45,9 @@ import {
     renderWgsl
 } from './effects/shaders';
 import type { Effect, Volume, VolumeShape } from './settings';
+
+/** A hide's transition, as its data gives it (effects/shaders.ts). */
+const HIDE_CODES = { fade: 0, dissolve: 1, reveal: 2, scatter: 3 } as const;
 
 /** PIXELFORMAT_RG32U, which the engine doesn't export by name in every build. */
 const PIXELFORMAT_RG32U = 43;
@@ -235,7 +238,7 @@ class GaussianModifiers {
     }
 
     /**
-     * Shows a splat element at an opacity.
+     * Shows a splat element at an opacity: how far a fade has shown it.
      *
      * @param index - Index into `elements.splat`.
      * @param opacity - 0 to 1; 0 is the caller's to hide by disabling the entity.
@@ -327,7 +330,11 @@ class GaussianModifiers {
             // the falloff and the shapes' transforms and sizes each frame, in world units
             const b = k * EFFECT_VEC4S * 4;
             this.data.set([0, 0, effect.invert ? 1 : 0, types.indexOf(type)], b);
+            // a hide's transition: its kind and softness here, its lengths each frame
+            const transition = effect.transition;
+            this.data.set([HIDE_CODES[transition?.type ?? 'fade'], transition?.softness ?? 0.2], b + 4);
             this.data[b + 12] = shapes.length;
+            this.data[b + 13] = transition?.type === 'scatter' ? 1 : 0;
         });
         this.used = used;
         // each element's effects: those not limited to some splats, and those naming it
@@ -413,7 +420,12 @@ class GaussianModifiers {
             const b = k * EFFECT_VEC4S * 4;
             // the falloff, a distance in the volume node's space
             const scale = this.nodeEntity(volume.node).getWorldTransform().getScale(worldScale).x;
-            this.data[b + 1] = (volume.falloff ?? 0) * scale;
+            const falloff = (volume.falloff ?? 0) * scale;
+            this.data[b + 1] = falloff;
+            // a hide's scatter distance and dissolve grain, shares of the falloff
+            const transition = this.effects[k].transition;
+            this.data[b + 6] = (transition?.distance ?? 1) * falloff;
+            this.data[b + 7] = (transition?.grain ?? 0) * falloff;
             // each shape's world-to-node rows and size, scaled by its node's world scale so its
             // distances are in world units (scale is uniform)
             this.shapes[k].forEach((shape, j) => {

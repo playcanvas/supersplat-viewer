@@ -210,6 +210,7 @@ export type {
     Elements,
     Splat,
     SplatTransition,
+    HideTransition,
     CameraMode,
     Range,
     OrbitLimits,

@@ -298,21 +298,21 @@ describe('AnimationPlayer', () => {
     });
 
     describe('set', () => {
-        const opacityTrack = track({ splat: 0 }, { opacity: [1, 0] });
+        const gainTrack = track({ sound: 0 }, { gain: [1, 0] });
 
         it('writes at once without a duration', () => {
             const { player, last } = recorder();
-            player.set({ splat: 0 }, { opacity: [0.25] });
-            assert.deepEqual(last('opacity'), [0.25]);
+            player.set({ sound: 0 }, { gain: [0.25] });
+            assert.deepEqual(last('gain'), [0.25]);
         });
 
         it('moves from the value the scene shows over its duration', () => {
             const { player, last } = recorder(() => [1]);
-            player.set({ splat: 0 }, { opacity: [0] }, 1);
+            player.set({ sound: 0 }, { gain: [0] }, 1);
             player.update(0.25);
-            assert.deepEqual(last('opacity'), [0.75]);
+            assert.deepEqual(last('gain'), [0.75]);
             steps(player, 0.25, 3);
-            assert.deepEqual(last('opacity'), [0]);
+            assert.deepEqual(last('gain'), [0]);
             // done: it writes no more
             const advanced = player.update(0.25);
             assert.equal(advanced, false);
@@ -320,8 +320,8 @@ describe('AnimationPlayer', () => {
 
         it('jumps to a value the scene can’t read', () => {
             const { player, last } = recorder(() => null);
-            player.set({ splat: 0 }, { opacity: [0.5] }, 1);
-            assert.deepEqual(last('opacity'), [0.5]);
+            player.set({ sound: 0 }, { gain: [0.5] }, 1);
+            assert.deepEqual(last('gain'), [0.5]);
         });
 
         it('turns a quaternion the shorter way, keeping it unit length', () => {
@@ -337,29 +337,29 @@ describe('AnimationPlayer', () => {
 
         it('is the newest writer: an animation writing the value stops until it restarts', () => {
             const { player, written, last } = recorder(() => [1]);
-            player.setAnimations([animation({ tracks: [opacityTrack] })], true);
+            player.setAnimations([animation({ tracks: [gainTrack] })], true);
             player.play(0);
             player.update(0.5);
-            player.set({ splat: 0 }, { opacity: [1] });
+            player.set({ sound: 0 }, { gain: [1] });
             const count = written.length;
             player.update(0.5);
             assert.equal(written.length, count, 'the animation no longer writes it');
             player.stop(0);
             player.play(0);
-            assert.deepEqual(last('opacity'), [1], 'restarting takes it back, from its start');
+            assert.deepEqual(last('gain'), [1], 'restarting takes it back, from its start');
             player.update(1);
-            assert.deepEqual(last('opacity'), [0.5]);
+            assert.deepEqual(last('gain'), [0.5]);
         });
 
         it('a moving value stops when an animation takes it back', () => {
             const { player, last } = recorder(() => [1]);
-            player.setAnimations([animation({ tracks: [opacityTrack] })], true);
-            player.set({ splat: 0 }, { opacity: [0] }, 2);
+            player.setAnimations([animation({ tracks: [gainTrack] })], true);
+            player.set({ sound: 0 }, { gain: [0] }, 2);
             player.update(0.5);
-            assert.deepEqual(last('opacity'), [0.75]);
+            assert.deepEqual(last('gain'), [0.75]);
             player.play(0);
             player.update(1);
-            assert.deepEqual(last('opacity'), [0.5], 'the animation’s, not the set’s');
+            assert.deepEqual(last('gain'), [0.5], 'the animation’s, not the set’s');
         });
 
         it('sets a camera’s fov and fade, and a node’s look-at point', () => {
@@ -391,7 +391,7 @@ describe('AnimationPlayer', () => {
 
         it('a reset forgets every set', () => {
             const { player, written } = recorder(() => [1]);
-            player.set({ splat: 0 }, { opacity: [0] }, 1);
+            player.set({ sound: 0 }, { gain: [0] }, 1);
             player.setAnimations([], true);
             const count = written.length;
             player.update(0.5);

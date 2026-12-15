@@ -585,23 +585,26 @@ fn project(slot: u32, file: u32${stereo ? ', local: u32' : ''}) -> Projected {
     result.occluded = false;
 
     setSplat(slot);
-    var center = srcCenter();
+    // where the gaussian is before anything moves it, which every weight is taken at; its random
+    // numbers from its slot, which every source has
+    let place = srcCenter();
+    var center = place;
+    let seed = transitionHash(splat.index);
     // a splat partway through a transition: a scatter moves its gaussians, and each shows as far
-    // as the transition has reached it, its random numbers from its slot, which every source has
+    // as the transition has reached it
     let transition = uniforms.fileTransitionA;
     var shown = 1.0;
     if (transition.z > 0.5) {
-        let seed = transitionHash(splat.index);
         if (transition.z > 2.5) {
             center = center + scatterOffset(transition, uniforms.fileTransitionB, seed);
         }
-        shown = transitionAlpha(transition, uniforms.fileTransitionB, center, seed);
+        shown = transitionAlpha(transition, uniforms.fileTransitionB, place, seed);
     }
-    // the file's alpha at its splat's opacity; the compensation for anti-aliasing (aa) only lowers
+${effects ? '    center = center + applyEffectsCenter(uniforms.fileEffects, place, seed);\n' : ''}    // the file's alpha at its splat's opacity; the compensation for anti-aliasing (aa) only lowers
     // it, after the culls
     let opacityRaw = ${
         effects
-            ? 'applyEffectsOpacity(uniforms.fileEffects, center, srcOpacity() * uniforms.fileOpacity * shown)'
+            ? 'applyEffectsOpacity(uniforms.fileEffects, place, srcOpacity() * uniforms.fileOpacity * shown, seed)'
             : 'srcOpacity() * uniforms.fileOpacity * shown'
     };
     if (opacityRaw < uniforms.alphaClip) {

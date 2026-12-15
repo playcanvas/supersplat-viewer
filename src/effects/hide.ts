@@ -1,11 +1,19 @@
 import type { EffectType } from './registry';
 
-/** Fades the gaussians in its volume out, as an opacity of `1 - w` would; gone at full weight. */
+/**
+ * Hides the gaussians in its volume, by its transition across the falloff, as a splat's
+ * transition hides it over time: `v0` is the transition (its kind, softness, scatter distance and
+ * grain; `shaders.ts`). Gone at full weight.
+ */
 const hide: EffectType = {
     name: 'hide',
     opacity: {
-        glsl: 'return alpha * fadeScale(1.0 - w);',
-        wgsl: 'return alpha * fadeScale(1.0 - w);'
+        glsl: 'return alpha * hideShown(w, v0, p, seed);',
+        wgsl: 'return alpha * hideShown(w, v0, p, seed);'
+    },
+    center: {
+        glsl: 'return hideOffset(w, v0, seed);',
+        wgsl: 'return hideOffset(w, v0, seed);'
     }
 };
 
