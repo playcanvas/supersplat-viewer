@@ -24,7 +24,7 @@ import type { CreateViewerOptions } from './options';
 import { persistPreferences, readPreferences } from './preferences';
 import { canvasPixelRatio, Quality, resolutionScaleFor } from './quality';
 import { assetBase, createAssetResolver, gsplatFileName } from './scene/assets';
-import { importSettings } from './settings';
+import { elementName, importSettings } from './settings';
 import type { CameraPose, GsplatAsset, MigrationInputs } from './settings';
 import type { Config, Global, State, ViewerHandle } from './types';
 import { initPoster, initUI } from './ui';
@@ -412,6 +412,8 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
         inputMode: platform.mobile ? 'touch' : 'desktop',
         cameraMode: 'orbit',
         cameraModes: ['orbit', 'fly', 'walk'],
+        liveCamera: null,
+        listedCameras: [],
         hasAnimation: false,
         hasSequence: false,
         timelineAnimation: null,
@@ -599,9 +601,10 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
     viewer.onDestroy(persistPreferences(events));
     viewer.onDestroy(() => quality.destroy());
     // methods taking an index also take a name, which must match exactly one entry
-    const byName = (method: string, list: readonly { name?: string }[], key: number | string) => {
+    // an entry by its index, or by its name: an element's own, else its node's
+    const byName = (method: string, names: readonly (string | undefined)[], key: number | string) => {
         if (typeof key === 'number') return key;
-        const matches = list.flatMap((entry, i) => (entry.name === key ? [i] : []));
+        const matches = names.flatMap((name, i) => (name === key ? [i] : []));
         if (matches.length !== 1) {
             throw new Error(
                 `${method}: '${key}' names ${matches.length === 0 ? 'no entry' : `${matches.length} entries`}`
@@ -629,11 +632,22 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
             if (viewer.destroyed) throw new Error('applySettings: the viewer has been destroyed');
             viewer.applySettings(next, false, applyOptions?.remap);
         },
-        setCamera: (camera) => viewer.setCamera(byName('setCamera', viewer.settings.elements?.camera ?? [], camera)),
+        setCamera: (camera) =>
+            viewer.setCamera(
+                byName(
+                    'setCamera',
+                    (viewer.settings.elements?.camera ?? []).map((c) => elementName(viewer.settings, c)),
+                    camera
+                )
+            ),
         playAnimation: (animation) =>
-            viewer.playAnimation(byName('playAnimation', viewer.settings.animations ?? [], animation)),
+            viewer.playAnimation(
+                byName('playAnimation', (viewer.settings.animations ?? []).map((a) => a.name), animation)
+            ),
         stopAnimation: (animation) =>
-            viewer.stopAnimation(byName('stopAnimation', viewer.settings.animations ?? [], animation)),
+            viewer.stopAnimation(
+                byName('stopAnimation', (viewer.settings.animations ?? []).map((a) => a.name), animation)
+            ),
         runActions: (actions) => viewer.runActions(actions),
         captureFrame: (captureOptions) => viewer.captureFrame(captureOptions),
         seek: (time) => viewer.seek(time),

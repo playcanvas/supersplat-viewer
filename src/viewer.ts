@@ -33,15 +33,15 @@ import type { CameraComponent, Entity, GraphicsDevice, GSplatComponent, Layer, T
 
 import { AnimationPlayer } from './animation/animation-player';
 import { CameraFadeEffect, usesFade } from './camera-fade';
-import { CameraManager, isWalkAllowed } from './camera-manager';
-import type { AnnotationView, HomeCamera } from './camera-manager';
+import { CameraManager, HANDOVER_DURATION, isWalkAllowed } from './camera-manager';
+import type { Arrival, HomeCamera, LiveCamera } from './camera-manager';
 import type { ViewPose } from './cameras/anim-controller';
 import { Camera } from './cameras/camera';
 import { Capture } from './capture';
 import type { CaptureResult } from './capture';
 import type { Collision } from './collision';
 import { MeshCollision, VoxelCollision } from './collision';
-import { nearlyEquals } from './core/math';
+import { easeOut, nearlyEquals } from './core/math';
 import { DebugPanel } from './debug';
 import { FrameGate } from './frame-gate';
 import { initFullscreen } from './fullscreen';
@@ -49,6 +49,7 @@ import { GaussianModifiers } from './gaussian-modifiers';
 import type { GsafPlayer } from './gsaf/gsaf-player';
 import { TAP_EPSILON } from './input/shared';
 import { InputController } from './input-controller';
+import { blendLooks } from './look-blend';
 import { MeshDebugOverlay } from './mesh-debug-overlay';
 import { NavCursor } from './nav-cursor';
 import { Picker } from './picker';
@@ -57,7 +58,7 @@ import { FrameDepthPicker } from './picker-frame-depth';
 import { StochasticSplatRenderer } from './render/stochastic-splat-renderer';
 import type { AssetResolver } from './scene/assets';
 import { SceneGraph } from './scene/scene-graph';
-import { shapeContains } from './scene/volume-shape';
+import { shapeContains, shapeDistance } from './scene/volume-shape';
 import type {
     Action,
     CameraPose,
@@ -70,8 +71,10 @@ import type {
     SceneBounds,
     Skybox,
     TrackTarget,
+    Transition,
     Volume
 } from './settings';
+import { elementName, isLocked } from './settings';
 import type { CaptureOptions, Config, EventSource, Global, XrMode } from './types';
 import { VoxelDebugOverlay } from './voxel-debug-overlay';
 import { initXr } from './xr';
@@ -249,9 +252,7 @@ const MAX_EVENT_DEPTH = 8;
 
 const inverse = new Mat4();
 const local = new Vec3();
-
-// a document camera in world space: its node's transform carries its pose
-type ResolvedCamera = HomeCamera;
+const gradient = new Vec3();
 
 const rendererTable: Record<Config['renderer'], number> = {
     webgl: GSPLAT_RENDERER_RASTER_CPU_SORT,
@@ -825,6 +826,8 @@ class Viewer {
             }
 
             if (this.inputController && this.cameraManager) {
+                this.advanceArrival(deltaTime);
+
                 // update inputs
                 this.inputController.update(deltaTime, this.cameraManager.camera.distance);
 
@@ -1044,13 +1047,26 @@ class Viewer {
                 this.player.play(index);
                 this.player.pause(index);
             }
-            this.cameraManager = new CameraManager(
-                global,
-                sceneBound,
-                this.homeCamera(),
-                () => this.viewPose(),
-                this.player.view !== null
+            // the first live camera: the one a start animation moves, else the start camera
+            this.setLive(this.player.viewCamera ?? this.settings.start?.camera ?? null);
+            this.cameraManager = new CameraManager(global, sceneBound, this.liveOf(this.liveCamera), () =>
+                this.livePose()
             );
+            // the user's input on a locked camera hands the view to its takeover camera
+            this.cameraManager.onTakeover = () => {
+                const camera = this.liveCamera === null ? undefined : this.settings.elements?.camera?.[this.liveCamera];
+                this.setLive(camera?.controls?.takeover ?? null, HANDOVER_DURATION);
+            };
+            // Play from a camera the user moves goes back to the timeline's animation when it moves
+            // a camera, else the last one that did
+            this.cameraManager.onResume = () => {
+                const timeline = state.timelineAnimation;
+                const index = timeline !== null && this.player.drivesView(timeline) ? timeline : this.player.view;
+                const camera = index === null ? null : this.player.camera(index);
+                if (camera === null) return null;
+                this.setLive(camera, HANDOVER_DURATION);
+                return this.liveOf(camera);
+            };
             // The animation driving the view moves only while the camera is in its mode, as in
             // v2: any other mode (an interrupt, a mode key, an annotation) freezes it where it is,
             // without pausing the timeline, and coming back resumes it unless the timeline is
@@ -1060,15 +1076,8 @@ class Viewer {
                 if (state.cameraMode !== value) return;
                 const { view } = this.player;
                 if (prev === 'anim' && value !== 'anim') {
-                    // the user took the camera from it, unless it had finished
-                    if (view !== null && !this.player.finished(view)) {
-                        this.player.pause(view);
-                        this.fireEvent(
-                            { animation: view },
-                            'interrupt',
-                            this.settings.animations?.[view]?.on?.interrupt
-                        );
-                    }
+                    // the user took the camera from it, or another camera became live
+                    this.interruptView();
                 } else if (value === 'anim') {
                     // the timeline's animation when it drives the view, else the last one that did
                     const timeline = state.timelineAnimation;
@@ -1451,23 +1460,35 @@ class Viewer {
     private previewThrough: number | null = null;
 
     // The camera the view is through: while editing, the one the tool says it looks through (as
-    // it previews, or not), or none; otherwise the view animation's camera, or the current camera
+    // it previews, or not), or none; otherwise the live camera
     private shownCamera() {
         if (this.editing) return this.previewThrough ?? this.viewThrough;
-        return this.player.viewCamera ?? this.currentCamera;
+        return this.liveCamera;
     }
 
-    // The fade the frame shows: the camera the view is through's, none while editing without one
+    // The fade the frame shows: the camera the view is through's, none while editing without one.
+    // Arriving at a camera, it eases from the fade shown before, and a fade transition darkens it
     private fadeShown() {
         const camera = this.shownCamera();
-        return camera === null ? 0 : this.cameraFade(camera);
+        let fade = camera === null ? 0 : this.cameraFade(camera);
+        if (this.editing) return fade;
+        const blend = this.blendFrom;
+        if (blend) fade = blend.fade + (fade - blend.fade) * easeOut(Math.min(1, blend.elapsed / blend.duration));
+        const fading = this.fading;
+        if (fading) fade = Math.max(fade, 1 - Math.abs((2 * fading.elapsed) / fading.duration - 1));
+        return Math.min(1, Math.max(0, fade));
     }
 
-    // The look the frame shows: the camera the view is through's, else the start camera's
+    // The look the frame shows: the camera the view is through's, else the start camera's.
+    // Arriving at a camera, it blends from the look before, as the fade does
     private lookShown() {
         const { looks, elements, start } = this.settings;
-        const camera = elements?.camera?.[this.shownCamera() ?? start?.camera ?? 0];
-        return looks[camera?.look ?? 0] ?? looks[0];
+        const lookOf = (index: number | null) => looks[elements?.camera?.[index ?? start?.camera ?? 0]?.look ?? 0] ?? looks[0];
+        const look = lookOf(this.shownCamera());
+        const blend = this.editing ? null : this.blendFrom;
+        if (!blend) return look;
+        const before = lookOf(blend.camera);
+        return before === look ? look : blendLooks(before, look, easeOut(Math.min(1, blend.elapsed / blend.duration)));
     }
 
     // The look last applied to the frame
@@ -1521,7 +1542,7 @@ class Viewer {
     private resetAnimations() {
         this.player.setAnimations(this.settings.animations ?? [], true, this.cameraNodes());
         this.restoreValues();
-        this.syncTimeline(this.settings.start?.timeline ?? null);
+        this.syncTimeline(this.firstTimeline(this.settings));
     }
 
     // The values animations write, back to the document's: the sky, the fog distance, each
@@ -1546,17 +1567,18 @@ class Viewer {
         });
     }
 
-    // The experience from its start, as the load begins it: the start camera current, the start
-    // animations playing from 0, and the view in the start camera's or the view animation's pose
+    // The experience from its start, as the load begins it: the start animations playing from 0,
+    // and the view cut to the camera one of them moves, else the start camera
     private restart() {
         const { config } = this.global;
         this.resetAnimations();
-        this.currentCamera = this.settings.start?.camera ?? 0;
         if (!(config.noanim || config.vr)) {
             for (const index of this.settings.start?.animations ?? []) this.player.play(index);
         }
         this.syncTimeline();
-        this.cameraManager.restart(this.homeCamera(), this.player.view !== null);
+        this.fading = null;
+        this.setLive(this.player.viewCamera ?? this.settings.start?.camera ?? null);
+        this.cameraManager.restart(this.liveOf(this.liveCamera));
     }
 
     /** Moves the view to a pose in world space, or in the local space of `node`. */
@@ -1583,23 +1605,17 @@ class Viewer {
             if (!Number.isInteger(index) || index < 0 || index >= annotations.length) {
                 throw new RangeError('selectAnnotation: index must be an integer in range or null');
             }
-            const a = annotations[index];
-            const view: AnnotationView = { position: this.graph.toWorld(a.node, a.position) };
-            if (a.view) {
-                view.view = {
-                    position: this.graph.toWorld(a.node, a.view.position),
-                    target: this.graph.toWorld(a.node, a.view.lookAt),
-                    fov: a.view.fov
-                };
-            }
-            this.cameraManager.selectAnnotation(view);
+            // its camera becomes live, arriving by its transition; without one it shows in place
+            const { camera } = annotations[index];
+            if (camera !== undefined && camera < (this.settings.elements?.camera?.length ?? 0)) this.setCamera(camera);
         }
         state.selectedAnnotation = index;
         app.renderNextFrame = true;
     }
 
     /**
-     * Makes a camera current: the viewer moves to its pose and applies its constraints and mode.
+     * Makes a camera live, arriving by its transition: a locked one's view follows its node, and one
+     * the user moves goes to its home in its own mode.
      *
      * @param index - An index into `elements.camera`.
      */
@@ -1609,9 +1625,75 @@ class Viewer {
         if (!Number.isInteger(index) || index < 0 || index >= cameras.length) {
             throw new RangeError('setCamera: index must be an integer in range');
         }
-        this.currentCamera = index;
-        this.cameraManager.setCamera(this.resolveCamera(index));
+        this.arrive(index, cameras[index].transition ?? null);
     }
+
+    // Arrives at a camera by a transition: a fade goes dark, cuts at its middle, and comes back;
+    // anything else goes live at once
+    private arrive(index: number, transition: Transition | null) {
+        this.fading = null;
+        if (transition?.type === 'fade' && (transition.duration ?? 0) > 0) {
+            this.fading = { camera: index, duration: transition.duration, elapsed: 0 };
+            this.global.app.renderNextFrame = true;
+            return;
+        }
+        this.goLive(index, transition);
+    }
+
+    // Makes a camera live now, the view arriving as `arrival` says
+    private goLive(index: number | null, arrival: Arrival) {
+        const { state } = this.global;
+        const prev = this.liveCamera;
+        const prevMode = state.cameraMode;
+        // the blend of fade and look lasts as long as the view's transition, known once it starts
+        this.setLive(index, HANDOVER_DURATION);
+        this.cameraManager.setCamera(this.liveOf(index), arrival);
+        if (this.blendFrom) {
+            const duration = this.cameraManager.transitionDuration();
+            if (duration > 0) this.blendFrom.duration = duration;
+            else this.blendFrom = null;
+        }
+        // from one locked camera to another: no change of mode paused the animation that moved it
+        if (prevMode === 'anim' && state.cameraMode === 'anim' && prev !== index) this.interruptView();
+    }
+
+    // Moves a fade transition on, cutting to its camera at the middle, and the blend of fade and
+    // look from the camera before
+    private advanceArrival(deltaTime: number) {
+        const { app } = this.global;
+        const fading = this.fading;
+        if (fading) {
+            const half = fading.duration / 2;
+            const crossed = fading.elapsed < half && fading.elapsed + deltaTime >= half;
+            fading.elapsed += deltaTime;
+            if (crossed) this.goLive(fading.camera, null);
+            if (fading.elapsed >= fading.duration) this.fading = null;
+            app.renderNextFrame = true;
+        }
+        const blend = this.blendFrom;
+        if (blend) {
+            blend.elapsed += deltaTime;
+            if (blend.elapsed >= blend.duration) this.blendFrom = null;
+            app.renderNextFrame = true;
+        }
+    }
+
+    // The animation driving the view stops driving it: paused, and `interrupt` fired, unless it
+    // had finished
+    private interruptView() {
+        const { view } = this.player;
+        if (view !== null && !this.player.finished(view) && !this.player.isPaused(view)) {
+            this.player.pause(view);
+            this.fireEvent({ animation: view }, 'interrupt', this.settings.animations?.[view]?.on?.interrupt);
+        }
+    }
+
+    // A fade transition under way: the camera it cuts to at its middle, seconds in and in all
+    private fading: { camera: number; duration: number; elapsed: number } | null = null;
+
+    // The camera live before the last switch, the fade then shown, and the switch's progress in
+    // seconds, while the frame eases from its fade and look to the live camera's
+    private blendFrom: { camera: number | null; fade: number; elapsed: number; duration: number } | null = null;
 
     /**
      * Runs actions in order, as an event runs its `on` list. Each is reported on `events` as
@@ -1733,7 +1815,11 @@ class Viewer {
         const { state } = this.global;
         if (this.player.animation(index).controllable) state.timelineAnimation = index;
         this.player.play(index);
-        if (this.player.drivesView(index)) this.cameraManager.enterAnim();
+        // one that moves a camera makes it live, arriving by its transition
+        const camera = this.player.camera(index);
+        if (camera !== null && camera !== this.liveCamera) {
+            this.arrive(camera, this.settings.elements?.camera?.[camera]?.transition ?? null);
+        }
         this.syncTimeline();
         this.global.app.renderNextFrame = true;
     }
@@ -1810,7 +1896,9 @@ class Viewer {
         const index = state.timelineAnimation;
         this.player.seek(index, time);
         state.animationTime = this.player.time(index);
-        if (this.player.drivesView(index)) this.cameraManager.enterAnim();
+        // scrubbing goes back to the camera it moves, as Play does
+        const camera = this.player.camera(index);
+        if (camera !== null && camera !== this.liveCamera) this.goLive(camera, 'handover');
         // a sequence's frame lands once decoded
         return this.sequence ? this.sequence.seek(this.sequence.time) : Promise.resolve();
     }
@@ -2057,19 +2145,17 @@ class Viewer {
         ) {
             const cameras = elements?.camera ?? [];
             const reordered = (prevElements?.camera?.length ?? 0) !== cameras.length;
-            if (reordered || this.currentCamera >= cameras.length) {
-                // the current camera's entry moved or went: the start camera becomes current
-                this.currentCamera = next.start?.camera ?? 0;
-                this.cameraManager.setCamera(this.resolveCamera(this.currentCamera));
+            if (reordered || (this.liveCamera ?? 0) >= cameras.length) {
+                // the live camera's entry moved or went: the start camera becomes live
+                this.fading = null;
+                this.goLive(next.start?.camera ?? null, null);
             } else {
-                // a property edit, or a new start camera: the view stays where it is (`start`
-                // applies when the experience starts), and the reset pose and constraints update
-                // in place
-                if (prev.start?.camera !== next.start?.camera) this.currentCamera = next.start?.camera ?? 0;
-                this.cameraManager.updateCamera(this.resolveCamera(this.currentCamera));
+                // a property edit: the view stays where it is, and the live camera's controls
+                // and home update in place. A new `start` applies when the experience starts
+                this.cameraManager.updateCamera(this.liveOf(this.liveCamera));
             }
         }
-        if (first) this.currentCamera = next.start?.camera ?? 0;
+        if (prevElements?.camera !== elements?.camera) this.listCameras();
 
         // volumes added or removed: which the camera is in starts over, as entries' runtime state does
         if ((prevElements?.volume?.length ?? 0) !== (elements?.volume?.length ?? 0)) this.volumesInside.clear();
@@ -2082,7 +2168,7 @@ class Viewer {
             const animations = next.animations ?? [];
             const reset = !prev || remap.animations || (prev.animations?.length ?? 0) !== animations.length;
             this.player.setAnimations(animations, reset, this.cameraNodes());
-            this.syncTimeline(reset ? (next.start?.timeline ?? null) : undefined);
+            this.syncTimeline(reset ? this.firstTimeline(next) : undefined);
             // a previewed animation's values go back to the document's, for the tool to preview again
             if (this.previewing !== null) this.restoreValues();
         }
@@ -2090,43 +2176,103 @@ class Viewer {
         app.renderNextFrame = true;
     }
 
-    /** The current camera's index in `elements.camera`. */
-    private currentCamera = 0;
+    /** The live camera's index in `elements.camera`, or null for none. */
+    private liveCamera: number | null = null;
+
+    // Changes the live camera, the frame easing from its fade and look over `duration` seconds
+    private setLive(index: number | null, duration = 0) {
+        if (index === this.liveCamera) return;
+        const ease = !!this.cameraManager && this.global.state.loaded && duration > 0;
+        this.blendFrom = ease ? { camera: this.liveCamera, fade: this.fadeShown(), elapsed: 0, duration } : null;
+        this.liveCamera = index;
+        this.global.state.liveCamera = index;
+    }
+
+    // The listed cameras, for the picker
+    private listCameras() {
+        this.global.state.listedCameras = (this.settings.elements?.camera ?? []).flatMap((camera, index) =>
+            camera.listed ? [{ index, name: elementName(this.settings, camera) ?? '' }] : []
+        );
+    }
+
+    // A camera as the camera manager takes it live: one the user moves is its own home; a locked
+    // one hands over to its takeover's, or none
+    private liveOf(index: number | null): LiveCamera {
+        const camera = index === null ? undefined : this.settings.elements?.camera?.[index];
+        if (!camera) return { home: null, locked: false };
+        if (!isLocked(camera)) return { home: this.resolveCamera(index), locked: false };
+        const takeover = camera.controls?.takeover;
+        return { home: takeover === undefined ? null : this.resolveCamera(takeover), locked: true };
+    }
 
     // A document camera in world space, at its node, looking at its focus point; null when the
     // document has none
-    private resolveCamera(index: number): ResolvedCamera | null {
+    private resolveCamera(index: number): HomeCamera | null {
         const camera = this.settings.elements?.camera?.[index];
         if (!camera) return null;
         const { position, target } = this.cameraPlace(camera.node, camera.focus);
+        const bounds = camera.controls?.bounds;
+        const volume = bounds === undefined ? undefined : this.settings.elements?.volume?.[bounds];
         return {
             position,
             target,
             fov: camera.fov,
-            constraints: camera.constraints,
-            scale: this.graph.worldScale(camera.node)
+            controls: camera.controls,
+            scale: this.graph.worldScale(camera.node),
+            bound: volume ? (point, level) => this.keepInside(volume, point, level) : undefined
         };
+    }
+
+    // A volume's signed distance at a world point: the least of its shapes', each in its node's
+    // space, scaled to world units
+    private volumeDistance(volume: Volume, point: Vec3) {
+        let distance = Infinity;
+        for (const shape of volume.shapes) {
+            inverse.copy(this.graph.entity(shape.node).getWorldTransform()).invert();
+            inverse.transformPoint(point, local);
+            const d = shapeDistance(shape, local.x, local.y, local.z) * this.graph.worldScale(shape.node);
+            distance = Math.min(distance, d);
+        }
+        return distance;
+    }
+
+    // Moves a world point outside a volume back to its surface, down the slope of its distance so
+    // the point slides along the boundary; `level` moves it only horizontally
+    private keepInside(volume: Volume, point: Vec3, level: boolean) {
+        for (let i = 0; i < 4; i++) {
+            const d = this.volumeDistance(volume, point);
+            if (!(d > 0) || !Number.isFinite(d)) return;
+            const h = Math.max(1e-4, d * 1e-3);
+            const slope = (axis: 'x' | 'y' | 'z') => {
+                const v = point[axis];
+                point[axis] = v + h;
+                const above = this.volumeDistance(volume, point);
+                point[axis] = v - h;
+                const below = this.volumeDistance(volume, point);
+                point[axis] = v;
+                return (above - below) / (2 * h);
+            };
+            gradient.set(slope('x'), level ? 0 : slope('y'), slope('z'));
+            const length = gradient.length();
+            if (length < 1e-9) return;
+            point.sub(gradient.mulScalar(d / length / length));
+        }
     }
 
     // Where a camera's node puts it in world space, and the point it looks at: the one an
     // animation aims the node at, else `focus` ahead along the node's -Z
     private cameraPlace(node: number, focus: number) {
         const entity = this.graph.entity(node);
-        const position = entity.getPosition().clone();
+        const position = this.graph.worldPosition(node);
         const target =
             this.graph.aimPoint(node) ??
             new Vec3().copy(entity.forward).mulScalar(focus * this.graph.worldScale(node)).add(position);
         return { position, target };
     }
 
-    // The start camera: the home view and the reset target
-    private homeCamera() {
-        return this.resolveCamera(this.settings.start?.camera ?? 0);
-    }
-
-    // The pose of the camera the view animation moves, in world space
-    private viewPose(): ViewPose | null {
-        const index = this.player.viewCamera;
+    // The live camera's pose in world space, which the view follows while it's locked
+    private livePose(): ViewPose | null {
+        const index = this.liveCamera;
         const camera = index === null ? undefined : this.settings.elements?.camera?.[index];
         if (index === null || !camera) return null;
         return { ...this.cameraPlace(camera.node, camera.focus), fov: this.cameraFov(index) };
@@ -2358,6 +2504,18 @@ class Viewer {
 
     // The timeline's selection and what the playback controls show for it. `select` picks the
     // selection; undefined keeps it if it is still a controllable animation
+    // The animation the timeline shows first: `start.timeline`, else the first controllable
+    // animation that plays on start, else the first controllable one; null with none
+    private firstTimeline(settings: ExperienceSettings) {
+        const animations = settings.animations ?? [];
+        const { start } = settings;
+        if (start?.timeline !== undefined) return start.timeline;
+        const playing = (start?.animations ?? []).filter((i) => animations[i]?.controllable);
+        if (playing.length) return Math.min(...playing);
+        const first = animations.findIndex((a) => a.controllable);
+        return first >= 0 ? first : null;
+    }
+
     private syncTimeline(select?: number | null) {
         const { state } = this.global;
         const animations = this.settings.animations ?? [];
@@ -2441,7 +2599,7 @@ class Viewer {
     private applyFog() {
         const { fog } = this.settings.rendering;
         const sceneFog = this.global.app.scene.fog;
-        if (fog) {
+        if (fog && fog.enabled !== false) {
             const distance = this.animatedFogDistance ?? fog.distance;
             sceneFog.type = FOG_EXP;
             sceneFog.density = 3 / distance;

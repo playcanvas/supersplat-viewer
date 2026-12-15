@@ -1,7 +1,7 @@
 import type { ViewerHandle } from '../types';
 
 const initCameraControls = (
-    viewer: Pick<ViewerHandle, 'state' | 'events' | 'frameScene' | 'resetCamera' | 'toggleWalk'>,
+    viewer: Pick<ViewerHandle, 'state' | 'events' | 'frameScene' | 'resetCamera' | 'toggleWalk' | 'setCamera'>,
     root: HTMLElement
 ) => {
     const { state, events } = viewer;
@@ -10,6 +10,7 @@ const initCameraControls = (
     const walk = root.querySelector<HTMLButtonElement>('.sse-fpsCamera');
     const reset = root.querySelector<HTMLButtonElement>('.sse-reset');
     const frame = root.querySelector<HTMLButtonElement>('.sse-frame');
+    const select = root.querySelector<HTMLSelectElement>('.sse-cameraSelect');
 
     const update = () => {
         orbit.classList.toggle('sse-active', state.cameraMode === 'orbit');
@@ -28,6 +29,27 @@ const initCameraControls = (
         }
     };
 
+    // the picker lists the listed cameras by name, showing the live one when it's listed
+    const updateSelect = () => {
+        const list = state.listedCameras;
+        select.replaceChildren(
+            ...list.map(({ index, name }) => {
+                const option = document.createElement('option');
+                option.value = String(index);
+                option.textContent = name;
+                return option;
+            })
+        );
+        const live = list.findIndex(({ index }) => index === state.liveCamera);
+        select.selectedIndex = live;
+        select.classList.toggle('sse-hidden', !state.loaded || list.length === 0);
+    };
+    const onSelect = () => {
+        viewer.setCamera(Number(select.value));
+        // the keyboard goes back to the viewer
+        select.blur();
+    };
+
     const onOrbit = () => {
         state.cameraMode = 'orbit';
     };
@@ -43,13 +65,18 @@ const initCameraControls = (
     walk.addEventListener('click', onWalk);
     reset.addEventListener('click', onReset);
     frame.addEventListener('click', onFrame);
+    select.addEventListener('change', onSelect);
     const subscriptions = [
+        events.on('listedCameras:changed', updateSelect),
+        events.on('liveCamera:changed', updateSelect),
+        events.on('loaded:changed', updateSelect),
         events.on('cameraMode:changed', update),
         events.on('walkAllowed:changed', update),
         events.on('cameraModes:changed', update),
         events.on('loaded:changed', update)
     ];
     update();
+    updateSelect();
 
     return () => {
         for (const subscription of subscriptions) subscription.off();
@@ -58,6 +85,7 @@ const initCameraControls = (
         walk.removeEventListener('click', onWalk);
         reset.removeEventListener('click', onReset);
         frame.removeEventListener('click', onFrame);
+        select.removeEventListener('change', onSelect);
     };
 };
 

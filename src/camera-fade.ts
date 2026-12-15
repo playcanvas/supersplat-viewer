@@ -70,7 +70,7 @@ const setsFade = (value: Record<string, unknown>) =>
     'fade' in value.values;
 
 /**
- * Whether a document fades a camera anywhere: a camera's own fade above 0, a fade track, or a
+ * Whether a document fades a camera anywhere: a camera's own fade above 0 or fade transition, a fade track, or a
  * `set` writing one in any event's or marker's actions. Such a document needs CameraFrame, the
  * fade being one of its effects.
  *
@@ -78,7 +78,14 @@ const setsFade = (value: Record<string, unknown>) =>
  * @returns Whether it fades.
  */
 const usesFade = (settings: ExperienceSettings) => {
-    if (settings.elements?.camera?.some((camera) => (camera.fade ?? 0) > 0)) return true;
+    if (
+        settings.elements?.camera?.some(
+            (camera) =>
+                (camera.fade ?? 0) > 0 || (camera.transition?.type === 'fade' && (camera.transition.duration ?? 0) > 0)
+        )
+    ) {
+        return true;
+    }
     if (
         settings.animations?.some((animation) =>
             animation.tracks.some((track) => 'camera' in track.target && 'fade' in track.keyframes.values)

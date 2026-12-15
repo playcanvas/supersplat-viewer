@@ -14,7 +14,7 @@ import { WalkSource } from './cameras/walk-source';
 import type { Collision } from './collision';
 import { easeOut } from './core/math';
 import { DEFAULT_CAMERA_FOV } from './schemas/defaults';
-import type { CameraConstraints } from './settings';
+import type { CameraControls, Transition } from './settings';
 import type { CameraMode, Global } from './types';
 
 // the modes a user can choose; the animation camera is not one
@@ -24,14 +24,17 @@ const tmpCamera = new Camera();
 const tmpv = new Vec3();
 const tmpv2 = new Vec3();
 
-// Annotation moves ease in and out, lasting longer the farther the camera travels and turns,
-// between these bounds in seconds. Every other transition keeps the quick-start easeOut.
-// The curve does most of its travel in the first half and settles through the second, so
-// these allow for the settle.
-const ANNOTATION_MIN_DURATION = 1.2;
-const ANNOTATION_MAX_DURATION = 2.4;
+// A blend without a duration (an annotation's camera, from v2) lasts longer the farther the camera
+// travels and turns, between these bounds in seconds. Mode switches and handovers keep the
+// quick-start easeOut. The curve does most of its travel in the first half and settles through the
+// second, so these allow for the settle.
+const BLEND_MIN_DURATION = 1.2;
 
-// How hard the annotation move's curve settles: higher gets going sooner and settles longer.
+/** Seconds a mode switch blends over, and so a takeover or a return to the animation. */
+const HANDOVER_DURATION = 1;
+const BLEND_MAX_DURATION = 2.4;
+
+// How hard a blend's curve settles: higher gets going sooner and settles longer.
 const SETTLE_POWER = 5;
 
 // The highest starting slope carried into a move. The curve stays monotonic up to
@@ -76,23 +79,41 @@ const createCamera = (position: Vec3, target: Vec3, fov: number) => {
 };
 
 /**
- * A camera the user can be handed: a world-space pose, with what the user may do from it. Built
+ * Keeps a world point inside a camera's bounds, moving it to the nearest point inside; `level`
+ * moves it only horizontally.
+ */
+type Bound = (point: Vec3, level: boolean) => void;
+
+/**
+ * A camera the user moves: its home, a world-space pose, with what the user may do from it. Built
  * from a document camera and its node's world transform.
  */
 type HomeCamera = {
     position: Vec3;
     target: Vec3;
     fov: number;
-    constraints?: CameraConstraints;
+    controls?: CameraControls;
     // the node's uniform world scale, which carries the orbit distance range into world units
     scale: number;
+    bound?: Bound;
 };
 
-/** An annotation to move to, in world space. */
-type AnnotationView = {
-    position: Vec3;
-    view?: { position: Vec3; target: Vec3; fov: number };
+/**
+ * The live camera, as the camera manager needs it: whether it's locked (the view follows its node,
+ * {@link CameraManager}'s `lockedPose`), and the camera the user moves, whose controls apply: the
+ * live camera itself, or a locked one's takeover. `home` null and locked: a pure cinematic, which
+ * input doesn't move. `home` null and not locked: no camera at all, framing the scene.
+ */
+type LiveCamera = {
+    home: HomeCamera | null;
+    locked: boolean;
 };
+
+/**
+ * How the view arrives at a camera. `handover` is the quick blend of a mode switch, as when the
+ * user takes over a tour or goes back to it.
+ */
+type Arrival = Transition | 'handover' | null;
 
 const createFrameCamera = (bbox: BoundingBox, fov: number) => {
     const sceneSize = bbox.halfExtents.length();
@@ -103,29 +124,33 @@ const createFrameCamera = (bbox: BoundingBox, fov: number) => {
 class CameraManager {
     update: (deltaTime: number, cameraFrame: CameraFrame) => void;
 
-    selectAnnotation: (annotation: AnnotationView) => void;
+    /**
+     * Makes a camera live, arriving as `arrival` says (null: a cut). A locked one's view follows
+     * its node; one the user moves goes to its home in its own mode.
+     */
+    setCamera: (live: LiveCamera, arrival: Arrival) => void;
 
     /**
-     * Makes a camera current: moves to its pose and applies its constraints and mode. With
-     * `transition` false the move is instant. Null frames the scene, for a document with no
-     * camera.
+     * Changes the live camera's controls and home without moving the view, for a live edit of the
+     * camera that is live.
      */
-    setCamera: (camera: HomeCamera | null, transition?: boolean) => void;
+    updateCamera: (live: LiveCamera) => void;
+
+    /** Starts over from a camera, as the constructor does: it becomes live, and the view cuts to it. */
+    restart: (live: LiveCamera) => void;
 
     /**
-     * Changes the current camera's constraints and home pose without moving the camera, for a
-     * live edit of the camera that is current.
+     * Called when the user's input on a locked camera hands the view to its takeover camera; the
+     * camera manager already applies the takeover's controls.
      */
-    updateCamera: (camera: HomeCamera | null) => void;
-
-    /** Enters the animation camera, when an animation drives the view. */
-    enterAnim: () => void;
+    onTakeover: () => void = () => undefined;
 
     /**
-     * Starts over from a camera, as the constructor does: it becomes current, and the view cuts to
-     * its pose in its own mode, or to the animation driving the view.
+     * Called when the user goes back to the animation from a camera they move (Play, Space, or a
+     * write of `cameraMode` to `anim`): returns the locked camera that is live now, or null when no
+     * animation can take the view.
      */
-    restart: (camera: HomeCamera | null, startInAnim: boolean) => void;
+    onResume: () => LiveCamera | null = () => null;
 
     /**
      * Moves the view to a pose in world space, orbiting from there where the current camera
@@ -146,6 +171,9 @@ class CameraManager {
     // there is none. The annotations time their tooltip to the camera's arrival with it.
     transitionProgress: () => number;
 
+    // The current transition's length in seconds; 0 when there is none
+    transitionDuration: () => number;
+
     // Attach (or clear) collision after construction. The viewer reveals the scene without
     // waiting for collision data, which can be larger than the splats themselves, so this
     // arrives late. It re-tests whether walk mode is allowed, which gates the walk toggle
@@ -162,29 +190,28 @@ class CameraManager {
     /**
      * @param global - The viewer's globals.
      * @param bbox - The scene bounds.
-     * @param home - The start camera, or null to frame the scene (a document with no camera).
-     * @param viewPose - The pose of the animation driving the view, in world space, or null when
-     * none does.
-     * @param startInAnim - Whether an animation drives the view from the start.
+     * @param live - The first live camera.
+     * @param lockedPose - The live camera's pose in world space while it's locked.
      * @param collision - Collision data, if it has already loaded.
      */
     constructor(
         global: Global,
         bbox: BoundingBox,
-        home: HomeCamera | null,
-        viewPose: () => ViewPose | null,
-        startInAnim: boolean,
+        live: LiveCamera,
+        lockedPose: () => ViewPose | null,
         collision: Collision | null = null
     ) {
         const { events, state } = global;
 
         let walkAllowed = isWalkAllowed(bbox, collision);
 
-        const frameCamera = createFrameCamera(bbox, home?.fov ?? DEFAULT_CAMERA_FOV);
+        const frameCamera = createFrameCamera(bbox, live.home?.fov ?? DEFAULT_CAMERA_FOV);
         const toCamera = (h: HomeCamera | null) => (h ? createCamera(h.position, h.target, h.fov) : frameCamera);
-        // the current camera: its pose is the reset target
-        let current = home;
-        const resetCamera = toCamera(home);
+        // the camera the user moves: its pose is the reset target
+        let current = live.home;
+        // whether the live camera is locked, the view following its node in the `anim` mode
+        let locked = live.locked;
+        const resetCamera = toCamera(current);
 
         // object experience starts outside the bounding box. Kept for XR's grab and the default
         // mode of a camera that names none
@@ -195,7 +222,7 @@ class CameraManager {
             orbit: new OrbitController(),
             fly: new FlyController(),
             walk: new WalkController(),
-            anim: new AnimController(viewPose)
+            anim: new AnimController(lockedPose)
         };
 
         controllers.orbit.fov = resetCamera.fov;
@@ -217,25 +244,30 @@ class CameraManager {
             return controllers[cameraMode] as CameraController;
         };
 
-        // the modes the current camera offers (constraints.modes), every mode by default
+        // the modes the camera the user moves offers (controls.modes), every mode by default; none
+        // for a pure cinematic
         const allModes: UserMode[] = ['orbit', 'fly', 'walk'];
-        const offered = (): readonly UserMode[] => current?.constraints?.modes ?? allModes;
+        const offered = (): readonly UserMode[] =>
+            current ? (current.controls?.modes ?? allModes) : locked ? [] : allModes;
         this.modes = offered;
         const isOffered = (mode: CameraMode) => mode === 'anim' || offered().includes(mode);
+        // a locked camera with no takeover: input can't move the view
+        const cinematic = () => locked && !current;
 
         // the mode a camera starts in: its own, else the viewer's choice for the scene
         const defaultMode = (): CameraMode => {
-            const named = current?.constraints?.mode;
+            const named = current?.controls?.mode;
             if (named) return named;
             const preferred: CameraMode = isObjectExperience ? 'orbit' : walkAllowed ? 'walk' : 'fly';
-            return isOffered(preferred) ? preferred : offered()[0];
+            return isOffered(preferred) ? preferred : (offered()[0] ?? 'orbit');
         };
 
-        // Orbit limits from the current camera: pitch is elevation above the horizon (the
+        // Orbit limits from the camera the user moves: pitch is elevation above the horizon (the
         // engine's pitch is the negated look-down angle), yaw is either side of the camera's view
-        // and distance is in the camera node's units
+        // and distance is in the camera node's units. Its bounds keep orbit's focus point, and the
+        // camera in fly and walk, inside its volume
         const applyConstraints = () => {
-            const orbit = current?.constraints?.orbit;
+            const orbit = current?.controls?.orbit;
             const { controller } = controllers.orbit;
             const pitch = orbit?.pitch;
             controller.pitchRange = pitch ? new Vec2(-pitch[1], -pitch[0]) : new Vec2(-90, 90);
@@ -248,12 +280,16 @@ class CameraManager {
                 ? new Vec2(distance[0] * scale, distance[1] * scale)
                 : new Vec2(0.01, Infinity);
             controllers.orbit.pan = orbit?.pan ?? true;
+            const bound = current?.bound ?? null;
+            controllers.orbit.bound = bound;
+            controllers.fly.bound = bound;
+            controllers.walk.bound = bound;
             state.cameraModes = [...offered()];
         };
         applyConstraints();
 
         // initialize camera mode and initial camera position
-        state.cameraMode = startInAnim ? 'anim' : defaultMode();
+        state.cameraMode = locked ? 'anim' : defaultMode();
         this.camera.copy(resetCamera);
 
         const target = new Camera(this.camera); // the active controller updates this
@@ -273,18 +309,22 @@ class CameraManager {
         let transitionTimer = 1;
         let transitionDuration = 1;
         let transitionEase = easeOut;
-        // annotation moves blend the view angles directly, on their own curve so the turn can
-        // lead the travel; the rest blend through the look-at point
+        // blends move the view angles directly, on their own curve so the turn can lead the
+        // travel; the rest blend through the look-at point
         let transitionTurnEase: ((x: number) => number) | null = null;
         let clearOrbitTargetOnTransitionEnd = false;
 
-        // the camera's speed over the last frame, so a new annotation move can carry on from
+        // the camera's speed over the last frame, so a new blend can carry on from
         // the motion it interrupts rather than restart from rest
         let cameraSpeed = 0;
         const lastPosition = this.camera.position.clone();
 
         // start a new camera transition from the current pose, over `duration` seconds
-        const startTransition = (duration = 1, ease = easeOut, turnEase: ((x: number) => number) | null = null) => {
+        const startTransition = (
+            duration = HANDOVER_DURATION,
+            ease = easeOut,
+            turnEase: ((x: number) => number) | null = null
+        ) => {
             from.copy(this.camera);
             transitionTimer = 0;
             transitionDuration = duration;
@@ -293,6 +333,7 @@ class CameraManager {
         };
 
         this.transitionProgress = () => (transitionTimer < 1 ? transitionEase(transitionTimer) : 1);
+        this.transitionDuration = () => (transitionTimer < 1 ? transitionDuration : 0);
 
         this.setCollision = (value: Collision | null) => {
             controllers.fly.collision = value;
@@ -344,12 +385,14 @@ class CameraManager {
             }
         };
 
-        // handle input events
+        // handle input events. A pure cinematic takes none but play and pause
         events.on('inputEvent', (eventName) => {
+            if (cinematic() && eventName !== 'playPause') return;
             switch (eventName) {
                 case 'frame':
                     events.fire('orbitTarget:clear');
                     state.cameraMode = 'orbit';
+                    if (state.cameraMode !== 'orbit') break;
                     controllers.orbit.goto(frameCamera);
                     startTransition();
                     break;
@@ -405,26 +448,47 @@ class CameraManager {
                     break;
                 case 'cancel':
                 case 'interrupt':
-                    // the user takes the camera: the animation driving the view pauses, and the
-                    // current camera's mode applies from where the camera is
+                    // the user takes over from a locked camera: its takeover's mode applies from
+                    // where the view is
                     if (state.cameraMode === 'anim') {
                         events.fire('animation:interrupt');
-                        const back = current?.constraints?.mode ?? fromMode ?? defaultMode();
+                        const back = current?.controls?.mode ?? fromMode ?? defaultMode();
                         state.cameraMode = isOffered(back) ? back : defaultMode();
                     }
                     break;
             }
         });
 
+        // the live camera and its controls, without moving the view
+        const take = (next: LiveCamera) => {
+            current = next.home;
+            locked = next.locked;
+            resetCamera.copy(toCamera(current));
+            applyConstraints();
+        };
+
         // handle camera mode switching
         events.on('cameraMode:changed', (value: CameraMode, prev: CameraMode) => {
-            // a mode the current camera doesn't offer, or no animation to enter: a host's write is
-            // undone, and the undo has nothing to exit
-            if (!isOffered(value) || (value === 'anim' && !viewPose())) {
-                state.cameraMode = prev;
+            // a mode the camera the user moves doesn't offer, or leaving a pure cinematic: a host's
+            // write is undone, and the undo has nothing to exit
+            if (value === prev || !isOffered(value) || (prev === 'anim' && cinematic())) {
+                if (value !== prev) state.cameraMode = prev;
                 return;
             }
-            if (prev === 'anim' && !viewPose() && value === prev) return;
+            if (prev === 'anim' && locked) {
+                // the user takes over: the takeover camera becomes live
+                locked = false;
+                applyConstraints();
+                this.onTakeover();
+            } else if (value === 'anim' && !locked) {
+                // the user goes back to the animation: its camera becomes live
+                const next = this.onResume();
+                if (!next) {
+                    state.cameraMode = prev;
+                    return;
+                }
+                take(next);
+            }
 
             // Host state writes and the walk toggle must remember the same return mode.
             if (value === 'walk') {
@@ -447,17 +511,11 @@ class CameraManager {
             newController.onEnter(this.camera);
         });
 
-        this.enterAnim = () => {
-            if (viewPose()) state.cameraMode = 'anim';
-        };
-
-        this.restart = (camera: HomeCamera | null, startInAnim: boolean) => {
-            current = camera;
-            resetCamera.copy(toCamera(camera));
-            applyConstraints();
+        this.restart = (next: LiveCamera) => {
+            take(next);
             events.fire('orbitTarget:clear');
             sourcesByMode[state.cameraMode]?.cancel();
-            const mode = startInAnim ? 'anim' : defaultMode();
+            const mode = locked ? 'anim' : defaultMode();
             if (state.cameraMode !== mode) state.cameraMode = mode;
             this.camera.copy(resetCamera);
             this.snap();
@@ -478,45 +536,96 @@ class CameraManager {
             }
         };
 
-        this.setCamera = (camera: HomeCamera | null, transition = true) => {
-            current = camera;
-            resetCamera.copy(toCamera(camera));
-            applyConstraints();
-            events.fire('orbitTarget:clear');
-            if (state.cameraMode === 'anim') {
-                // an animation keeps the view; the camera's mode applies when the user takes over
-                return;
+        // The live locked camera's view, as a camera
+        const lockedCamera = () => {
+            const pose = lockedPose();
+            if (!pose) {
+                tmpCamera.copy(this.camera);
+                return tmpCamera;
             }
-            const mode = defaultMode();
-            state.cameraMode = mode;
+            tmpCamera.look(pose.position, pose.target);
+            tmpCamera.fov = pose.fov;
+            return tmpCamera;
+        };
+
+        // Places a mode's controller at `dest` without moving the view: orbit about its focus
+        // point, fly and walk at its eye. A locked camera's view follows its node anyway
+        const enter = (mode: CameraMode, dest: Camera) => {
             if (mode === 'orbit') {
-                controllers.orbit.goto(resetCamera);
-            } else {
-                // fly and walk start from the camera's pose
-                this.camera.copy(resetCamera);
-                getController(mode).onEnter(this.camera);
-            }
-            if (transition) {
-                startTransition();
-            } else {
-                this.snap();
-                if (mode === 'orbit') target.copy(resetCamera);
-                this.camera.copy(resetCamera);
+                controllers.orbit.goto(dest);
+            } else if (mode === 'fly' || mode === 'walk') {
+                const view = new Camera(this.camera);
+                controllers[mode].fov = dest.fov;
+                this.camera.copy(dest);
+                controllers[mode].onEnter(this.camera);
+                this.camera.copy(view);
             }
         };
 
-        this.updateCamera = (camera: HomeCamera | null) => {
-            current = camera;
-            resetCamera.copy(toCamera(camera));
-            applyConstraints();
-            // keep the mode inside what the camera now offers
-            if (!isOffered(state.cameraMode)) state.cameraMode = defaultMode();
+        // Blends the view to `dest` over `duration` seconds, or longer for a longer move: travel
+        // relative to the scene's size, plus how far the view turns. It carries on from the
+        // camera's current speed, and the view turns a little ahead of the travel
+        const blendTo = (dest: Camera, duration?: number) => {
+            const travel = this.camera.position.distance(dest.position);
+            const sceneSize = Math.max(bbox.halfExtents.length(), 1e-3);
+            this.camera.calcFocusPoint(tmpv);
+            tmpv.sub(this.camera.position).normalize();
+            dest.calcFocusPoint(tmpv2);
+            tmpv2.sub(dest.position).normalize();
+            const turn = Math.acos(Math.max(-1, Math.min(1, tmpv.dot(tmpv2)))) / Math.PI;
+            const time =
+                duration ??
+                Math.max(
+                    BLEND_MIN_DURATION,
+                    Math.min(BLEND_MAX_DURATION, BLEND_MIN_DURATION + (0.8 * travel) / sceneSize + 0.6 * turn)
+                );
+
+            // start at the camera's current speed, as a share of this move's average speed
+            const slope = travel > 1e-6 ? Math.min(MAX_START_SLOPE, (cameraSpeed * time) / travel) : 0;
+
+            const travelEase = settleFrom(slope);
+            const turnEase = settleFrom(slope * TURN_LEAD);
+            startTransition(time, travelEase, (x) => turnEase(Math.min(1, x / TURN_LEAD)));
+        };
+
+        this.setCamera = (next: LiveCamera, arrival: Arrival) => {
+            take(next);
+            events.fire('orbitTarget:clear');
+            sourcesByMode[state.cameraMode]?.cancel();
+            const mode = locked ? 'anim' : defaultMode();
+            const changed = state.cameraMode !== mode;
+            // a change of mode starts the handover blend, from the view as it is
+            state.cameraMode = mode;
+            const dest = locked ? lockedCamera() : resetCamera;
+            enter(mode, dest);
+            if (arrival === 'handover') {
+                if (!changed) startTransition();
+            } else if (arrival?.type === 'blend' && arrival.duration !== 0) {
+                blendTo(dest, arrival.duration);
+            } else {
+                // a cut, as the middle of a fade is
+                if (mode === 'anim') controllers.anim.onEnter(this.camera);
+                else this.camera.copy(dest);
+                target.copy(this.camera);
+                transitionTimer = 1;
+                global.app.renderNextFrame = true;
+            }
+        };
+
+        this.updateCamera = (next: LiveCamera) => {
+            take(next);
+            // a camera locked or freed, or the mode outside what it now offers
+            if (locked && state.cameraMode !== 'anim') state.cameraMode = 'anim';
+            else if (!locked && (state.cameraMode === 'anim' || !isOffered(state.cameraMode))) {
+                state.cameraMode = defaultMode();
+            }
         };
 
         // handle user picking in the scene
         events.on('pick', (position: Vec3) => {
             // switch to orbit camera on pick
             state.cameraMode = 'orbit';
+            if (state.cameraMode !== 'orbit') return;
 
             // construct camera
             tmpCamera.copy(this.camera);
@@ -526,54 +635,6 @@ class CameraManager {
             startTransition();
             clearOrbitTargetOnTransitionEnd = true;
         });
-
-        this.selectAnnotation = (annotation: AnnotationView) => {
-            // without a view, the annotation shows in place
-            const initial = annotation.view;
-            if (!initial) return;
-
-            events.fire('orbitTarget:clear');
-
-            // switch to orbit camera on pick
-            if (isOffered('orbit')) state.cameraMode = 'orbit';
-
-            // construct camera
-            tmpCamera.fov = initial.fov;
-            tmpCamera.look(initial.position, initial.target);
-
-            // orbit at the annotation's depth along the view rather than about the authored
-            // target, which is often a hair in front of the lens or far past the subject. The
-            // new focus lies on the same view ray, so the pose is unchanged. An annotation
-            // behind the camera keeps the authored target
-            tmpCamera.calcFocusPoint(tmpv);
-            tmpv.sub(tmpCamera.position).normalize();
-            const depth = tmpv2.copy(annotation.position).sub(tmpCamera.position).dot(tmpv);
-            if (depth > 1e-3) {
-                tmpCamera.distance = depth;
-            }
-
-            // longer for a longer move: travel relative to the scene's size, plus how far the
-            // view turns
-            const travel = this.camera.position.distance(tmpCamera.position);
-            const sceneSize = Math.max(bbox.halfExtents.length(), 1e-3);
-            this.camera.calcFocusPoint(tmpv);
-            tmpv.sub(this.camera.position).normalize();
-            tmpCamera.calcFocusPoint(tmpv2);
-            tmpv2.sub(tmpCamera.position).normalize();
-            const turn = Math.acos(Math.max(-1, Math.min(1, tmpv.dot(tmpv2)))) / Math.PI;
-            const duration = Math.max(
-                ANNOTATION_MIN_DURATION,
-                Math.min(ANNOTATION_MAX_DURATION, ANNOTATION_MIN_DURATION + (0.8 * travel) / sceneSize + 0.6 * turn)
-            );
-
-            // start at the camera's current speed, as a share of this move's average speed
-            const slope = travel > 1e-6 ? Math.min(MAX_START_SLOPE, (cameraSpeed * duration) / travel) : 0;
-
-            const travelEase = settleFrom(slope);
-            const turnEase = settleFrom(slope * TURN_LEAD);
-            controllers.orbit.goto(tmpCamera);
-            startTransition(duration, travelEase, (x) => turnEase(Math.min(1, x / TURN_LEAD)));
-        };
 
         // tap-to-navigate: start auto-driving the active mode toward a picked position
         events.on('navigateTo', (position: Vec3, normal: Vec3, speedMul = 1) => {
@@ -596,5 +657,5 @@ class CameraManager {
     }
 }
 
-export type { AnnotationView, HomeCamera };
-export { CameraManager, isWalkAllowed };
+export type { Arrival, Bound, HomeCamera, LiveCamera };
+export { CameraManager, HANDOVER_DURATION, isWalkAllowed };

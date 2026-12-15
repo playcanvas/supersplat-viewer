@@ -245,8 +245,9 @@ describe('importSettings', () => {
     it('migrates v1 through v2 to v3, and passes v3 through', () => {
         const migrated = importSettings(v1());
         assert.strictEqual(migrated.version, 3);
-        // startAnim 'animTrack' starts the first track's animation and shows it in the timeline
-        assert.deepStrictEqual(migrated.start, { camera: 0, animations: [0], timeline: 0 });
+        // startAnim 'animTrack' starts the first track's animation through the Tour camera, and
+        // shows it in the timeline
+        assert.deepStrictEqual(migrated.start, { camera: 1, animations: [0], timeline: 0 });
         assert.deepStrictEqual(migrated.background.color, [0.2, 0.2, 0.2]);
         assert.strictEqual(migrated.elements.camera[0].fov, 60);
 

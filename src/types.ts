@@ -85,10 +85,18 @@ type State = {
     /** The active camera controller. `anim` is the authored camera animation. */
     cameraMode: CameraMode;
     /**
-     * The camera modes the current camera offers (its `constraints.modes`), every mode by
-     * default. Writing `cameraMode` to another is refused.
+     * The camera modes the live camera offers (its `controls.modes`), or a locked one's takeover
+     * camera, every mode by default; none for a locked camera without a takeover. Writing
+     * `cameraMode` to another is refused.
      */
     cameraModes: Exclude<CameraMode, 'anim'>[];
+    /**
+     * The live camera, an index into `elements.camera`, or null for none. Read-only: use
+     * `setCamera`.
+     */
+    liveCamera: number | null;
+    /** The listed cameras, in settings order, as the camera picker offers them. */
+    listedCameras: { index: number; name: string }[];
     /**
      * Whether there is an animation for the timeline to play: the authored camera animation, or
      * the frames of an animated splat sequence ({@link ViewerState.hasSequence}).
@@ -227,8 +235,9 @@ type ViewerHandle = {
      */
     applySettings(next: ExperienceSettings, options?: ApplySettingsOptions): void;
     /**
-     * Make a camera current, by its index in the settings' `elements.camera` or its name: the
-     * viewer moves to its pose and applies its constraints and mode. Requires `state.loaded`.
+     * Make a camera live, by its index in the settings' `elements.camera` or its name, arriving by
+     * its transition: a locked camera's view follows its node, and one the user moves goes to its
+     * home in its own mode. Requires `state.loaded`.
      */
     setCamera(camera: number | string): void;
     /**

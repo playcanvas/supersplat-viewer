@@ -115,14 +115,14 @@ const gsplatFormatOf = (url: string, filename?: string): GsplatFormat => {
     return (name.split('.').pop() ?? '') as GsplatFormat;
 };
 
-// One v2 camera track as a v3 animation moving camera 0: its node's position and the point it
+// One v2 camera track as a v3 animation moving the tour camera: its node's position and the point it
 // looks at, and its field of view, each splined as v2 splined them (each value is its own curve,
 // so two tracks play as v2's one). Times move from frames to seconds, and the animation keeps the
 // frame rate as the grid editors snap to. A repeating track whose last key lands exactly on its
 // duration loops in v2 over one extra second (`anim-state.ts` in v1.44.0), which only shapes the
 // spline's end tangents, so the track's period (its duration) gains that second, while the
 // animation's clock keeps v2's duration, where v2 wraps
-const migrateAnimTrack = (track: AnimTrackV2, cameraNode: number): Animation => {
+const migrateAnimTrack = (track: AnimTrackV2, tour: { node: number; camera: number }): Animation => {
     const { duration, frameRate, loopMode, smoothness, keyframes } = track;
     const times = keyframes.times.map((t) => t / frameRate);
     const extra = loopMode === 'repeat' && keyframes.times[keyframes.times.length - 1] / frameRate === duration ? 1 : 0;
@@ -141,7 +141,7 @@ const migrateAnimTrack = (track: AnimTrackV2, cameraNode: number): Animation => 
         frameRate,
         tracks: [
             {
-                target: { node: cameraNode },
+                target: { node: tour.node },
                 ...curve,
                 keyframes: {
                     times,
@@ -152,7 +152,7 @@ const migrateAnimTrack = (track: AnimTrackV2, cameraNode: number): Animation => 
                 }
             },
             {
-                target: { camera: 0 },
+                target: { camera: tour.camera },
                 ...curve,
                 keyframes: { times: times.slice(), values: { fov: keyframes.values.fov.slice() } }
             }
@@ -205,26 +205,76 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
     }
     // camera i on node i + 1, a child of the top-level node
     const nodes: SceneNode[] = [{}];
-    const placed = poses.map((pose, i) => placeCamera(pose, i + 1));
-    if (placed.length > 0) {
-        nodes[0].children = placed.map((_, i) => i + 1);
-        placed.forEach((p) => nodes.push(p.node));
-        elements.camera = placed.map((p) => p.camera);
-        start.camera = 0;
-    }
-    const cameraNode = 1;
+    const cameras: Camera[] = [];
+    // a camera on a node of its own, named by the node: an element is called what its node is
+    const addCamera = (pose: CameraPose, camera: Partial<Camera> = {}, name?: string) => {
+        const placed = placeCamera(pose, nodes.length);
+        nodes[0].children = [...(nodes[0].children ?? []), nodes.length];
+        nodes.push(name ? { name, ...placed.node } : placed.node);
+        cameras.push({ ...placed.camera, ...camera });
+        return cameras.length - 1;
+    };
+    poses.forEach((pose) => addCamera(pose));
+    if (cameras.length > 0) start.camera = 0;
 
-    const annotations: Annotation[] = v2.annotations.map((a) => ({
-        node: 0,
-        position: [...a.position],
-        title: a.title,
-        text: a.text,
-        view: {
-            position: [...a.camera.initial.position],
-            lookAt: [...a.camera.initial.target],
-            fov: a.camera.initial.fov
-        }
-    }));
+    // The camera tracks move a locked camera of their own, "Tour", which hands the view to camera
+    // 0 when the user takes over, as the v2 viewer's one camera did. It rests at the first pose
+    // of the animation the scene starts with, else of the first track
+    const madeUp = !gsaf && !(v2.startMode === 'animTrack' && v2.animTracks.length > 0) && !!bounds && poses.length > 0;
+    const tracks: AnimTrackV2[] = v2.animTracks.slice();
+    let madeUpName = '';
+    if (madeUp) {
+        // Every other v2 scene animated from its first frame: a camera outside the bounds orbits
+        // its target, one inside traces a small figure-8 (v1.44.0 `camera-manager.ts`). The
+        // animation joins the document, after the authored tracks so their indices hold
+        const home = poses[0];
+        const object = !contains(bounds, home.position);
+        tracks.push(
+            (object ? createRotateTrack : createFigure8Track)(point(home.position), point(home.lookAt), home.fov)
+        );
+        madeUpName = object ? 'Orbit' : 'Figure 8';
+    }
+    const startTrack = madeUp
+        ? tracks[tracks.length - 1]
+        : !gsaf && v2.startMode === 'animTrack'
+          ? tracks[0]
+          : undefined;
+    const restTrack = [startTrack, ...tracks].find((t) => t && t.keyframes.times.length > 0);
+    let tour: { node: number; camera: number } | null = null;
+    if (cameras.length > 0 && tracks.length > 0) {
+        const keyed = restTrack?.keyframes.values;
+        const pose: CameraPose = keyed
+            ? {
+                  position: [keyed.position[0], keyed.position[1], keyed.position[2]],
+                  lookAt: [keyed.target[0], keyed.target[1], keyed.target[2]],
+                  fov: keyed.fov[0]
+              }
+            : poses[0];
+        const camera = addCamera(pose, { controls: { modes: [], takeover: 0 } }, 'Tour');
+        nodes[cameras[0].node] = { name: 'Camera', ...nodes[cameras[0].node] };
+        tour = { node: cameras[camera].node, camera };
+    }
+
+    // each annotation's view, a camera of its own under the annotation's node, that orbits at the
+    // annotation's depth along the view rather than about the authored target (often a hair in
+    // front of the lens or far past the subject; the pose is the same). One whose annotation is
+    // behind it keeps the authored target. Selecting the annotation moves there in orbit, longer
+    // for a longer move, as v2 did
+    const annotations: Annotation[] = v2.annotations.map((a) => {
+        const { position, target, fov } = a.camera.initial;
+        const direction = target.map((v, i) => v - position[i]);
+        const length = Math.hypot(...direction);
+        const depth =
+            length > 0 ? a.position.reduce((sum, v, i) => sum + (v - position[i]) * direction[i], 0) / length : 0;
+        const camera = addCamera(
+            { position: [...position], lookAt: [...target], fov },
+            { controls: { mode: 'orbit' }, transition: { type: 'blend' } },
+            a.title ? `${a.title} view` : undefined
+        );
+        if (depth > 1e-3) cameras[camera].focus = depth;
+        return { node: 0, position: [...a.position], title: a.title, text: a.text, camera };
+    });
+    if (cameras.length > 0) elements.camera = cameras;
     if (annotations.length > 0) elements.annotation = annotations;
 
     if (v2.soundUrl) {
@@ -243,7 +293,8 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
         }
     }
 
-    const animations = v2.animTracks.map((track) => migrateAnimTrack(track, cameraNode));
+    const animations = tour ? tracks.map((track) => migrateAnimTrack(track, tour)) : [];
+    if (madeUp && tour) animations[animations.length - 1].name = madeUpName;
 
     // an animated GSAF plays its sequence on a controllable animation of its own, after the
     // camera tracks so their indices hold. The v2 viewer never animated the camera of GSAF
@@ -269,23 +320,12 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
         start.timeline = animations.length - 1;
     } else if (gsaf) {
         // a still sequence: nothing starts
-    } else if (v2.startMode === 'animTrack' && animations.length > 0) {
-        start.animations = [0];
-        start.timeline = 0;
-    } else if (bounds && poses.length > 0) {
-        // Every other v2 scene animated from its first frame: a camera outside the bounds orbits
-        // its target, one inside traces a small figure-8 (v1.44.0 `camera-manager.ts`). The
-        // animation joins the document, after the authored tracks so their indices hold
-        const home = poses[0];
-        const object = !contains(bounds, home.position);
-        const track = (object ? createRotateTrack : createFigure8Track)(
-            point(home.position),
-            point(home.lookAt),
-            home.fov
-        );
-        animations.push({ ...migrateAnimTrack(track, cameraNode), name: object ? 'Orbit' : 'Figure 8' });
-        start.animations = [animations.length - 1];
-        start.timeline = animations.length - 1;
+    } else if (tour && (v2.startMode === 'animTrack' || madeUp)) {
+        // the scene starts on its first track, or the made-up one, through the tour camera
+        const index = madeUp ? animations.length - 1 : 0;
+        start.animations = [index];
+        start.timeline = index;
+        start.camera = tour.camera;
     }
 
     // the v2 viewer offered only the animation it played: the others stay in the document, not

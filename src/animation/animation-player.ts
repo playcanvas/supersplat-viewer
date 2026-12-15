@@ -201,6 +201,11 @@ class AnimationPlayer {
         return !!r && r.animation.loopMode === 'none' && r.elapsed >= r.animation.duration;
     }
 
+    /** The camera whose node an animation moves, or null. */
+    camera(index: number): number | null {
+        return this.runtimes[index]?.poseCamera ?? null;
+    }
+
     /** Whether an animation moves a camera's node, and so drives the view while it plays. */
     drivesView(index: number) {
         const r = this.runtimes[index];

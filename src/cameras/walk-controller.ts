@@ -1,5 +1,6 @@
 import { math, Vec3 } from 'playcanvas';
 
+import type { Bound } from '../camera-manager';
 import type { Collision, PushOut } from '../collision';
 import type { CameraFrame, Camera, CameraController } from './camera';
 import {
@@ -72,6 +73,9 @@ class WalkController implements CameraController {
      * Field of view in degrees for walk mode.
      */
     fov = 90;
+
+    /** Keeps the camera inside its bounds, horizontally, or null. */
+    bound: Bound | null = null;
 
     /**
      * Total capsule height in meters (default: human proportion)
@@ -354,6 +358,9 @@ class WalkController implements CameraController {
 
         // capsule collision: walls, ceiling, and fallback floor contact
         this._checkCollision(this._position, d);
+
+        // the bounds push across, leaving the height to the floor
+        this.bound?.(this._position, true);
     }
 
     onExit(_camera: Camera): void {

@@ -1,11 +1,13 @@
-import { OrbitController as OrbitControllerPC, Pose, Vec2 } from 'playcanvas';
+import { OrbitController as OrbitControllerPC, Pose, Vec2, Vec3 } from 'playcanvas';
 
+import type { Bound } from '../camera-manager';
 import { mod } from '../core/math';
 
 import type { Camera, CameraFrame, CameraController } from './camera';
 import { DEFAULT_CONTROLLER_DAMPING } from './camera-utils';
 
 const p = new Pose();
+const tmp = new Vec3();
 
 class OrbitController implements CameraController {
     controller: OrbitControllerPC;
@@ -14,6 +16,9 @@ class OrbitController implements CameraController {
 
     /** Whether the user can move the focus point. The current camera's `orbit.pan`. */
     pan = true;
+
+    /** Keeps the focus point inside the camera's bounds, or null. */
+    bound: Bound | null = null;
 
     constructor() {
         this.controller = new OrbitControllerPC();
@@ -36,6 +41,14 @@ class OrbitController implements CameraController {
             move.append([0, 0, zoom]);
         }
         const pose = this.controller.update(inputFrame, deltaTime);
+        if (this.bound) {
+            // the focus point the user pans, and where it has got to, back inside
+            const { _targetRootPose: goal, _rootPose: now } = this.controller as unknown as Record<string, Pose>;
+            this.bound(goal.position, false);
+            const before = tmp.copy(now.position);
+            this.bound(now.position, false);
+            if (!before.equals(now.position)) pose.position.add(tmp.sub2(now.position, before));
+        }
 
         camera.position.copy(pose.position);
         camera.angles.copy(pose.angles);

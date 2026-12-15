@@ -142,6 +142,22 @@ class SceneGraph {
     }
 
     /**
+     * A node's position in world space, from its local position through its parent's transform, as
+     * {@link aimPoint} carries its point: the world transform's own translation is single precision,
+     * which turns a camera looking at a point a hair ahead of it.
+     *
+     * @param index - The node.
+     * @param result - Receives the world point.
+     * @returns The result.
+     */
+    worldPosition(index: number, result = new Vec3()): Vec3 {
+        const entity = this.entity(index);
+        const parent = entity.parent;
+        tmp.copy(entity.getLocalPosition());
+        return parent ? parent.getWorldTransform().transformPoint(tmp, result) : result.copy(tmp);
+    }
+
+    /**
      * A value of a node's transform as it is now, as {@link setAnimated} takes it; null for an
      * unknown value or node, or a `lookAt` no animation set.
      *

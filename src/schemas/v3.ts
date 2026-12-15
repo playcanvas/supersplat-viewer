@@ -121,7 +121,7 @@ type Action =
      * `{ action: 'set', target: { splat: 1 }, values: { opacity: 1 }, duration: 0.5 }`.
      */
     | { action: 'set'; target: TrackTarget; values: Record<string, number | number[]>; duration?: number }
-    /** Makes a camera the current one: the viewer moves to its pose and takes its constraints. */
+    /** Makes a camera live, arriving by its transition. */
     | { action: 'setCamera'; camera: number }
     | { action: 'selectAnnotation'; annotation: number }
     /**
@@ -157,7 +157,7 @@ type CameraMode = 'orbit' | 'fly' | 'walk';
 type Range = [number, number];
 
 /** Limits on orbit mode. Absent fields are unrestricted. */
-type OrbitConstraints = {
+type OrbitLimits = {
     /** The camera's elevation above the world horizon, in degrees. */
     pitch?: Range;
     /** Degrees either side of this camera's view direction. */
@@ -169,19 +169,40 @@ type OrbitConstraints = {
 };
 
 /**
- * What the user may do from a camera. They apply whenever this camera becomes the current one
- * (`start.camera` or `setCamera`); annotation views and animations keep the current constraints.
- * Fly and walk limits are a follow-on and will sit beside `orbit`.
+ * What the user may do while this camera is live. A camera offering no modes is locked: the user
+ * can't move it, and an animation may move its node.
  */
-type CameraConstraints = {
-    /** Camera modes offered to the user. Default: all. */
+type CameraControls = {
+    /** Camera modes offered; the user switches between them in place. Default: all. `[]` locks the camera. */
     modes?: CameraMode[];
     /**
-     * The mode the viewer switches to when this camera becomes current; one of `modes`. Required
-     * when `modes` is set. Absent with no `modes`: the active mode is kept.
+     * The mode the camera starts in; one of `modes`. Required when `modes` offers any. Absent: the
+     * viewer's choice for the scene (orbit from outside the splats' bounds, else walk where it's
+     * allowed, else fly).
      */
     mode?: CameraMode;
-    orbit?: OrbitConstraints;
+    orbit?: OrbitLimits;
+    /**
+     * Keeps the point the user moves inside a volume's shapes, an index into `elements.volume`:
+     * orbit's focus point, so panning stays within it, and the camera in fly and walk. Absent:
+     * unbounded.
+     */
+    bounds?: number;
+    /**
+     * Locked cameras only: the interactive camera the user's input hands the view to, starting
+     * from where the view is. Absent: input is ignored.
+     */
+    takeover?: number;
+};
+
+/**
+ * How the view arrives at a camera when it becomes live: `blend` moves the view there over
+ * `duration` seconds (absent: longer for a longer move, 1.2 to 2.4 seconds; 0: a cut); `fade` goes
+ * to black over half of `duration` (then required), cuts, and comes back over the other half.
+ */
+type Transition = {
+    type: 'blend' | 'fade';
+    duration?: number;
 };
 
 /**
@@ -194,7 +215,8 @@ type Camera = Named & {
     fov: number;
     /** Distance ahead to the focus point, orbit's centre, in the node's units. Greater than 0. */
     focus: number;
-    constraints?: CameraConstraints;
+    /** Absent: every mode, unlimited. */
+    controls?: CameraControls;
     /** How the view through it looks: an index into `looks`. Default 0. */
     look?: number;
     /**
@@ -202,6 +224,10 @@ type Camera = Named & {
      * `set` change it, and it comes back when they stop.
      */
     fade?: number;
+    /** How the view arrives at it. Default: a cut. */
+    transition?: Transition;
+    /** Offered in the viewer's camera picker, by its name, else its node's (then required). Default false. */
+    listed?: boolean;
 };
 
 /**
@@ -271,15 +297,16 @@ type Effect = Named & {
 };
 
 /**
- * A point of interest, with an optional view used to frame it, in the local space of `node`.
- * Selecting it moves the camera to `view`, if it has one, and runs `on.select`.
+ * A point of interest in the local space of `node`, with an optional camera that frames it.
+ * Selecting it makes that camera live, as `setCamera` does, and runs `on.select`.
  */
 type Annotation = Named & {
     node: number;
     position: Vec3;
     title: string;
     text: string;
-    view?: CameraPose;
+    /** An index into `elements.camera`. */
+    camera?: number;
     /**
      * A link to another scene, shown in the annotation's panel for the user to follow. `scene` is
      * an id the host resolves to a URL; without a resolver the link is hidden. The format holds no
@@ -384,6 +411,8 @@ type PostEffects = {
  * adding or moving splats never changes it.
  */
 type Fog = {
+    /** Whether it shows. Default true; off keeps its settings for when it's back on. */
+    enabled?: boolean;
     /** sRGB. */
     color: Vec3;
     /** World units at which the fog is nearly opaque (95%). Animatable. */
@@ -442,13 +471,16 @@ type Skybox = ImageSkybox | DynamicSkybox;
  */
 type Start = {
     /**
-     * An index into `elements.camera`: the home view, its constraints and mode, and the reset
-     * target. Required when the scene has a splat, so the opening view never depends on bounds.
+     * An index into `elements.camera`: the first live camera, unless a start animation moves
+     * another. Required when the scene has a splat, so the opening view never depends on bounds.
      */
     camera?: number;
     /** Indices into `animations`, started together on load; order doesn't matter. */
     animations?: number[];
-    /** The controllable animation the timeline shows first. Absent: the timeline starts hidden. */
+    /**
+     * The controllable animation the timeline shows first. Absent: the first controllable animation
+     * that starts, else the first controllable one; the timeline is hidden only when none is.
+     */
     timeline?: number;
 };
 
@@ -490,6 +522,7 @@ const TONEMAPPING = ['linear', 'filmic', 'hejl', 'aces', 'aces2', 'neutral'] as 
 const LOOP_MODES = ['none', 'repeat', 'pingpong'] as const;
 const INTERPOLATIONS = ['step', 'linear', 'spline'] as const;
 const CAMERA_MODES = ['orbit', 'fly', 'walk'] as const;
+const TRANSITION_TYPES = ['blend', 'fade'] as const;
 const SKYBOX_TYPES = ['image', 'dynamic'] as const;
 const CLOUD_TYPES = ['none', 'flat', 'volumetric'] as const;
 const ASSET_TYPES = ['gsplat', 'image', 'audio', 'mesh', 'voxel'] as const;
@@ -628,14 +661,6 @@ const validateTransform = (data: unknown, path: string): Transform => {
     return data as Transform;
 };
 
-const validateCameraPose = (data: unknown, path: string): CameraPose => {
-    const obj = assertObject(data, path);
-    assertTuple3(obj.position, `${path}.position`);
-    assertTuple3(obj.lookAt, `${path}.lookAt`);
-    assertNumber(obj.fov, `${path}.fov`);
-    return data as CameraPose;
-};
-
 // A target names one known kind. A target with none of them is a kind the viewer doesn't know:
 // accepted, and the track or action ignored, so new kinds are additive
 const validateTrackTarget = (data: unknown, path: string): TrackTarget => {
@@ -671,28 +696,30 @@ const validateRange = (data: unknown, path: string): Range => {
     return arr as Range;
 };
 
-const validateCameraConstraints = (data: unknown, path: string): CameraConstraints => {
+const validateCameraControls = (data: unknown, path: string): CameraControls => {
     const obj = assertObject(data, path);
+    let modes: unknown[] | undefined;
     if (obj.modes !== undefined) {
-        const modes = assertArray(obj.modes, `${path}.modes`);
-        if (modes.length === 0) {
-            throw new Error(`${path}.modes must offer at least one mode`);
-        }
+        modes = assertArray(obj.modes, `${path}.modes`);
         modes.forEach((m: unknown, i: number) => assertEnum(m, CAMERA_MODES, `${path}.modes[${i}]`));
         if (new Set(modes).size !== modes.length) {
             throw new Error(`${path}.modes must not repeat a mode`);
         }
-        if (obj.mode === undefined) {
-            throw new Error(`${path}.mode is required when modes is set`);
+        if (modes.length > 0 && obj.mode === undefined) {
+            throw new Error(`${path}.mode is required when modes offers any`);
         }
     }
+    const locked = modes?.length === 0;
     if (obj.mode !== undefined) {
         const mode = assertEnum(obj.mode, CAMERA_MODES, `${path}.mode`);
-        if (Array.isArray(obj.modes) && !obj.modes.includes(mode)) {
-            throw new Error(`${path}.mode '${mode}' must be one of modes (${obj.modes.join(', ')})`);
+        if (modes && !modes.includes(mode)) {
+            throw new Error(`${path}.mode '${mode}' must be one of modes (${modes.join(', ') || 'none'})`);
         }
     }
     if (obj.orbit !== undefined) {
+        if (modes && !modes.includes('orbit')) {
+            throw new Error(`${path}.orbit needs orbit among modes`);
+        }
         const orbit = assertObject(obj.orbit, `${path}.orbit`);
         if (orbit.pitch !== undefined) validateRange(orbit.pitch, `${path}.orbit.pitch`);
         if (orbit.yaw !== undefined) validateRange(orbit.yaw, `${path}.orbit.yaw`);
@@ -704,7 +731,23 @@ const validateCameraConstraints = (data: unknown, path: string): CameraConstrain
         }
         if (orbit.pan !== undefined) assertBoolean(orbit.pan, `${path}.orbit.pan`);
     }
-    return data as CameraConstraints;
+    if (obj.bounds !== undefined) {
+        assertIndex(obj.bounds, `${path}.bounds`);
+        if (locked) throw new Error(`${path}.bounds is for a camera the user moves, and this one offers no modes`);
+    }
+    if (obj.takeover !== undefined) {
+        assertIndex(obj.takeover, `${path}.takeover`);
+        if (!locked) throw new Error(`${path}.takeover is for a locked camera (modes: [])`);
+    }
+    return data as CameraControls;
+};
+
+const validateTransition = (data: unknown, path: string): Transition => {
+    const obj = assertObject(data, path);
+    const type = assertEnum(obj.type, TRANSITION_TYPES, `${path}.type`);
+    if (obj.duration !== undefined) assertNonNegative(obj.duration, `${path}.duration`);
+    else if (type === 'fade') throw new Error(`${path}.duration is required for a fade`);
+    return data as Transition;
 };
 
 const validateAsset = (data: unknown, path: string): Asset => {
@@ -824,9 +867,11 @@ const validateCamera = (data: unknown, path: string): Camera => {
     assertIndex(obj.node, `${path}.node`);
     assertNumber(obj.fov, `${path}.fov`);
     assertPositive(obj.focus, `${path}.focus`);
-    if (obj.constraints !== undefined) validateCameraConstraints(obj.constraints, `${path}.constraints`);
+    if (obj.controls !== undefined) validateCameraControls(obj.controls, `${path}.controls`);
     if (obj.look !== undefined) assertIndex(obj.look, `${path}.look`);
     if (obj.fade !== undefined) assertUnit(obj.fade, `${path}.fade`);
+    if (obj.transition !== undefined) validateTransition(obj.transition, `${path}.transition`);
+    if (obj.listed !== undefined) assertBoolean(obj.listed, `${path}.listed`);
     return data as Camera;
 };
 
@@ -909,7 +954,7 @@ const validateAnnotation = (data: unknown, path: string): Annotation => {
     assertTuple3(obj.position, `${path}.position`);
     assertString(obj.title, `${path}.title`);
     assertString(obj.text, `${path}.text`);
-    if (obj.view !== undefined) validateCameraPose(obj.view, `${path}.view`);
+    if (obj.camera !== undefined) assertIndex(obj.camera, `${path}.camera`);
     if (obj.link !== undefined) {
         const link = assertObject(obj.link, `${path}.link`);
         assertSceneId(link.scene, `${path}.link.scene`);
@@ -1063,6 +1108,7 @@ const validatePostEffects = (data: unknown, path: string): PostEffects => {
 
 const validateFog = (data: unknown, path: string): Fog => {
     const obj = assertObject(data, path);
+    if (obj.enabled !== undefined) assertBoolean(obj.enabled, `${path}.enabled`);
     assertTuple3(obj.color, `${path}.color`);
     assertPositive(obj.distance, `${path}.distance`);
     return data as Fog;
@@ -1113,6 +1159,20 @@ const validateStart = (data: unknown, path: string): Start => {
 };
 
 // --- cross-reference validation ---
+
+// Whether a camera offers the user no modes, so only animations move it
+const isLocked = (camera: Camera) => camera.controls?.modes?.length === 0;
+
+/**
+ * What an element is called: its own name, else its node's; undefined when neither has one. Hosts
+ * address elements by it, and the camera picker shows it.
+ *
+ * @param settings - The document.
+ * @param element - The element.
+ * @returns Its name.
+ */
+const elementName = (settings: ExperienceSettingsV3, element: { name?: string; node?: number }) =>
+    element.name ?? (element.node === undefined ? undefined : settings.nodes[element.node]?.name);
 
 /**
  * Checks the rules that span the document: every index in range of the array it names, the nodes
@@ -1193,6 +1253,22 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
         if (c.look !== undefined) {
             checkIndex(c.look, settings.looks.length, 'looks', `settings.elements.camera[${i}].look`);
         }
+        if (c.listed && elementName(settings, c) === undefined) {
+            throw new Error(`settings.elements.camera[${i}] is listed, so it or its node needs a name`);
+        }
+        const controls = c.controls;
+        const cp2 = `settings.elements.camera[${i}].controls`;
+        if (controls?.bounds !== undefined) {
+            checkIndex(controls.bounds, volumes.length, 'elements.volume', `${cp2}.bounds`);
+        }
+        if (controls?.takeover !== undefined) {
+            checkIndex(controls.takeover, cameras.length, 'elements.camera', `${cp2}.takeover`);
+            if (isLocked(cameras[controls.takeover])) {
+                throw new Error(
+                    `${cp2}.takeover must be a camera the user can move, got locked camera ${controls.takeover}`
+                );
+            }
+        }
     });
     sounds.forEach((s, i) => {
         if (s.node !== undefined) checkNode(s.node, `settings.elements.sound[${i}].node`);
@@ -1232,7 +1308,12 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
             checkIndex(s, splats.length, 'elements.splat', `settings.elements.effect[${i}].splats[${j}]`)
         );
     });
-    annotations.forEach((a, i) => checkNode(a.node, `settings.elements.annotation[${i}].node`));
+    annotations.forEach((a, i) => {
+        checkNode(a.node, `settings.elements.annotation[${i}].node`);
+        if (a.camera !== undefined) {
+            checkIndex(a.camera, cameras.length, 'elements.camera', `settings.elements.annotation[${i}].camera`);
+        }
+    });
 
     const skybox = settings.background.skybox;
     if (skybox?.type === 'image') {
@@ -1292,6 +1373,11 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
                 camera !== undefined &&
                 Object.keys(track.keyframes.values).some((name) => NODE_PLACE_VALUES.includes(name))
             ) {
+                if (!isLocked(cameras[camera])) {
+                    throw new Error(
+                        `${ap}.tracks[${j}] moves camera ${camera}, which the user moves: lock it (controls.modes: [])`
+                    );
+                }
                 if (movedCamera !== null && movedCamera !== camera) {
                     throw new Error(
                         `${ap}.tracks[${j}] moves camera ${camera}, but this animation already moves camera ${movedCamera}`
@@ -1433,7 +1519,7 @@ const validateV3 = (data: unknown, options: { strict?: boolean } = {}): Experien
     return settings;
 };
 
-export { MAX_VOLUME_SHAPES, validateV3 };
+export { MAX_VOLUME_SHAPES, elementName, isLocked, validateV3 };
 export type {
     Vec3,
     Named,
@@ -1450,8 +1536,9 @@ export type {
     Splat,
     CameraMode,
     Range,
-    OrbitConstraints,
-    CameraConstraints,
+    OrbitLimits,
+    CameraControls,
+    Transition,
     Camera,
     Sound,
     Collision,

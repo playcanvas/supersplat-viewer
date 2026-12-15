@@ -1,5 +1,6 @@
 import { Vec3 } from 'playcanvas';
 
+import type { Bound } from '../camera-manager';
 import type { Collision } from '../collision';
 import type { CameraFrame, Camera, CameraController } from './camera';
 import {
@@ -29,6 +30,9 @@ const isClear = (collision: Collision, position: Vec3) =>
 
 class FlyController implements CameraController {
     fov = 90;
+
+    /** Keeps the camera inside its bounds, or null. */
+    bound: Bound | null = null;
 
     rotateDamping = DEFAULT_CONTROLLER_DAMPING;
 
@@ -139,6 +143,7 @@ class FlyController implements CameraController {
         dampAngles(this._angles, this._targetAngles, this.rotateDamping, deltaTime);
 
         this._step(move);
+        this.bound?.(this._position, false);
 
         camera.position.copy(this._position);
         camera.angles.set(this._angles.x, this._angles.y, 0);

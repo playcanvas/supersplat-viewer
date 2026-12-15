@@ -11,10 +11,10 @@ import { gsplatFormatOf, importSettings, validateSettings, validateV3 } from '..
 describe('validateV3', () => {
     const T = { duration: 10, loopMode: 'none', interpolation: 'linear' };
     const pose = { position: [0, 1, 0], lookAt: [0, 1, -1], fov: 60 };
-    // camera 0 is on node 2; the tour moves that node, aiming it at a point
+    // the tour moves camera 1's node 3, aiming it at a point
     const track = {
         ...T,
-        target: { node: 2 },
+        target: { node: 3 },
         interpolation: 'spline',
         smoothness: 1,
         keyframes: {
@@ -30,7 +30,8 @@ describe('validateV3', () => {
         fringing: { enabled: false, intensity: 100 }
     };
 
-    // nodes: 0 scene (top-level), 1 garden, 2 entrance; splats 0 summer, 1 winter (both on node 1); camera 0 on node 2
+    // nodes: 0 scene (top-level), 1 garden, 2 entrance, 3 tour; splats 0 summer, 1 winter (both on node 1); camera 0
+    // on node 2, camera 1 (locked, handing over to camera 0) on node 3
     const base = () => ({
         version: 3,
         baseUrl: '.',
@@ -48,16 +49,28 @@ describe('validateV3', () => {
         looks: [{ name: 'Day', tonemapping: 'linear', postEffects: pe }],
         background: { color: [0, 0, 0], skybox: { type: 'image', image: 0 } },
         nodes: [
-            { name: 'Scene', transform: { rotation: [0, 45, 0] }, children: [1, 2] },
+            { name: 'Scene', transform: { rotation: [0, 45, 0] }, children: [1, 2, 3] },
             { name: 'Garden' },
-            { name: 'Entrance' }
+            { name: 'Entrance' },
+            { name: 'Tour' }
         ],
         elements: {
             splat: [
                 { node: 1, gsplat: 0, opacity: 1 },
                 { node: 1, gsplat: 1, opacity: 0 }
             ],
-            camera: [{ node: 2, fov: 60, focus: 1, constraints: { modes: ['orbit', 'walk'], mode: 'walk' } }],
+            camera: [
+                {
+                    name: 'Entrance',
+                    node: 2,
+                    fov: 60,
+                    focus: 1,
+                    controls: { modes: ['orbit', 'walk'], mode: 'walk', bounds: 0 },
+                    transition: { type: 'blend' },
+                    listed: true
+                },
+                { node: 3, fov: 60, focus: 1, controls: { modes: [], takeover: 0 }, transition: { type: 'fade', duration: 1 } }
+            ],
             sound: [
                 { audio: 0, gain: 0.4, loop: true, autoplay: true },
                 { node: 1, audio: 1, distance: 20, gain: 1, loop: true, autoplay: false }
@@ -88,7 +101,7 @@ describe('validateV3', () => {
                     position: [0, 1, -3],
                     title: 'Doorway',
                     text: '…',
-                    view: pose,
+                    camera: 0,
                     link: { scene: 'abc123' },
                     on: { select: [{ action: 'custom', name: 'open-booking' }] }
                 }
@@ -105,7 +118,7 @@ describe('validateV3', () => {
                 on: { end: [{ action: 'setCamera', camera: 0 }], interrupt: [] }
             }
         ],
-        start: { camera: 0, animations: [0], timeline: 0 }
+        start: { camera: 1, animations: [0], timeline: 0 }
     });
 
     const expectOk = (name, s, strict = false) => {
@@ -178,8 +191,8 @@ describe('validateV3', () => {
     expectOk(
         'second top-level node',
         mod((s) => {
-            s.nodes.push({ name: 'Extra', children: [4] }, {});
-            el(s).splat[0].node = 4;
+            s.nodes.push({ name: 'Extra', children: [5] }, {});
+            el(s).splat[0].node = 5;
         })
     );
     expectOk(
@@ -334,55 +347,146 @@ describe('validateV3', () => {
     expectErr(
         'camera modes without mode',
         mod((s) => {
-            delete el(s).camera[0].constraints.mode;
+            delete el(s).camera[0].controls.mode;
         })
     );
     expectErr(
         'camera mode not among modes',
         mod((s) => {
-            el(s).camera[0].constraints.mode = 'fly';
+            el(s).camera[0].controls.mode = 'fly';
         })
     );
     expectErr(
         'camera mode unknown',
         mod((s) => {
-            el(s).camera[0].constraints.mode = 'swim';
+            el(s).camera[0].controls.mode = 'swim';
         })
     );
     expectOk(
         'camera mode without modes',
         mod((s) => {
-            el(s).camera[0].constraints = { mode: 'fly' };
+            el(s).camera[0].controls = { mode: 'fly' };
         })
     );
     expectOk(
-        'camera without constraints',
+        'camera without controls',
         mod((s) => {
-            delete el(s).camera[0].constraints;
+            delete el(s).camera[0].controls;
+        })
+    );
+    expectOk(
+        'a locked camera without a takeover',
+        mod((s) => {
+            delete el(s).camera[1].controls.takeover;
         })
     );
     expectErr(
-        'empty modes',
+        'a takeover to a locked camera',
         mod((s) => {
-            el(s).camera[0].constraints.modes = [];
+            el(s).camera[0].controls = { modes: [] };
+        })
+    );
+    expectErr(
+        'a takeover to itself',
+        mod((s) => {
+            el(s).camera[1].controls.takeover = 1;
+        })
+    );
+    expectErr(
+        'a takeover out of range',
+        mod((s) => {
+            el(s).camera[1].controls.takeover = 2;
+        })
+    );
+    expectErr(
+        'a takeover on a camera the user moves',
+        mod((s) => {
+            el(s).camera[0].controls.takeover = 1;
+        })
+    );
+    expectErr(
+        'a mode on a locked camera',
+        mod((s) => {
+            el(s).camera[1].controls.mode = 'orbit';
+        })
+    );
+    expectErr(
+        'orbit limits on a camera without orbit',
+        mod((s) => {
+            el(s).camera[0].controls = { modes: ['walk'], mode: 'walk', orbit: { pan: false } };
+        })
+    );
+    expectErr(
+        'bounds on a locked camera',
+        mod((s) => {
+            el(s).camera[1].controls.bounds = 0;
+        })
+    );
+    expectErr(
+        'bounds out of range',
+        mod((s) => {
+            el(s).camera[0].controls.bounds = 2;
+        })
+    );
+    expectErr(
+        'a track moving a camera the user moves',
+        mod((s) => {
+            s.animations[0].tracks[0] = { ...track, target: { node: 2 } };
+        })
+    );
+    expectErr(
+        'a fade without a duration',
+        mod((s) => {
+            delete el(s).camera[1].transition.duration;
+        })
+    );
+    expectErr(
+        'a negative transition duration',
+        mod((s) => {
+            el(s).camera[0].transition.duration = -1;
+        })
+    );
+    expectErr(
+        'an unknown transition',
+        mod((s) => {
+            el(s).camera[0].transition.type = 'wipe';
+        })
+    );
+    expectOk(
+        'a listed camera named by its node',
+        mod((s) => {
+            delete el(s).camera[0].name;
+        })
+    );
+    expectErr(
+        'a listed camera with no name, on a node with none',
+        mod((s) => {
+            delete el(s).camera[0].name;
+            delete s.nodes[2].name;
+        })
+    );
+    expectErr(
+        'an annotation camera out of range',
+        mod((s) => {
+            el(s).annotation[0].camera = 2;
         })
     );
     expectErr(
         'repeated mode',
         mod((s) => {
-            el(s).camera[0].constraints.modes = ['walk', 'walk'];
+            el(s).camera[0].controls.modes = ['walk', 'walk'];
         })
     );
     expectErr(
         'orbit distance min 0',
         mod((s) => {
-            el(s).camera[0].constraints.orbit = { distance: [0, 5] };
+            el(s).camera[0].controls.orbit = { distance: [0, 5] };
         })
     );
     expectErr(
         'orbit pitch min > max',
         mod((s) => {
-            el(s).camera[0].constraints.orbit = { pitch: [10, 5] };
+            el(s).camera[0].controls.orbit = { pitch: [10, 5] };
         })
     );
     expectErr(
@@ -529,8 +633,8 @@ describe('validateV3', () => {
     expectOk(
         'a volume of 8 shapes',
         mod((s) => {
-            s.nodes[0].children.push(3, 4, 5, 6, 7, 8);
-            for (let i = 3; i <= 8; i++) s.nodes.push({});
+            s.nodes[0].children.push(4, 5, 6, 7, 8);
+            for (let i = 4; i <= 8; i++) s.nodes.push({});
             el(s).volume[0].shapes = [1, 2, 3, 4, 5, 6, 7, 8].map((node) => ({ node, shape: 'sphere', radius: 1 }));
         })
     );
@@ -660,6 +764,18 @@ describe('validateV3', () => {
         'fog distance',
         mod((s) => {
             s.rendering.fog = { color: [1, 1, 1], distance: 40 };
+        })
+    );
+    expectOk(
+        'fog switched off, keeping its settings',
+        mod((s) => {
+            s.rendering.fog = { enabled: false, color: [1, 1, 1], distance: 40 };
+        })
+    );
+    expectErr(
+        'fog enabled not a boolean',
+        mod((s) => {
+            s.rendering.fog = { enabled: 1, color: [1, 1, 1], distance: 40 };
         })
     );
     expectErr(
@@ -846,7 +962,7 @@ describe('validateV3', () => {
     expectErr(
         'on.end setCamera out of range',
         mod((s) => {
-            s.animations[0].on.end[0].camera = 1;
+            s.animations[0].on.end[0].camera = 2;
         })
     );
     expectErr(
@@ -1139,7 +1255,7 @@ describe('validateV3', () => {
     expectErr(
         'start.camera out of range',
         mod((s) => {
-            s.start.camera = 1;
+            s.start.camera = 2;
         })
     );
     expectErr(
@@ -1338,9 +1454,9 @@ describe('migration from v2', () => {
         near(placeOf(v3, 0).lookAt, [0, 0, 0]);
     });
 
-    it('turns annotations into annotation elements with a view, minus extras', () => {
+    it('turns annotations into annotation elements, each view a camera orbiting at its depth, minus extras', () => {
         const annotation = {
-            position: [1, 1, 1],
+            position: [0, 0, 0],
             title: 'T',
             text: 'X',
             extras: { a: 1 },
@@ -1348,14 +1464,29 @@ describe('migration from v2', () => {
         };
         const v3 = importSettings(v2({ annotations: [annotation] }));
         assert.deepStrictEqual(v3.elements.annotation, [
-            {
-                node: 0,
-                position: [1, 1, 1],
-                title: 'T',
-                text: 'X',
-                view: { position: [2, 2, 2], lookAt: [1, 1, 1], fov: 50 }
-            }
+            { node: 0, position: [0, 0, 0], title: 'T', text: 'X', camera: 1 }
         ]);
+        // on a node of its own under the top-level node, orbiting the annotation, which is twice
+        // as far along the view as the authored target; arriving as v2's move did
+        const { focus, ...camera } = v3.elements.camera[1];
+        assert.deepStrictEqual(camera, { node: 2, fov: 50, controls: { mode: 'orbit' }, transition: { type: 'blend' } });
+        // named by its node, after the annotation
+        assert.strictEqual(v3.nodes[2].name, 'T view');
+        assert.ok(Math.abs(focus - 2 * Math.sqrt(3)) < 1e-9);
+        assert.deepStrictEqual(v3.nodes[0].children, [1, 2]);
+        near(placeOf(v3, 1).lookAt, [0, 0, 0]);
+        assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
+    });
+
+    it('keeps the authored target for an annotation behind its view', () => {
+        const annotation = {
+            position: [3, 3, 3],
+            title: 'T',
+            text: 'X',
+            camera: { initial: { position: [2, 2, 2], target: [1, 1, 1], fov: 50 } }
+        };
+        const v3 = importSettings(v2({ annotations: [annotation] }));
+        assert.ok(Math.abs(v3.elements.camera[1].focus - Math.sqrt(3)) < 1e-9);
     });
 
     it('takes the skybox from the bootstrap url, not the dead background.skyboxUrl', () => {
@@ -1405,7 +1536,7 @@ describe('migration from v2', () => {
         assert.throws(() => validateSettings(v3, { strict: true }), /splat format 'splat'/);
     });
 
-    it('turns each track into a controllable animation moving camera 0, times in seconds', () => {
+    it('turns each track into a controllable animation moving a locked Tour camera that hands over to camera 0, times in seconds', () => {
         const v3 = importSettings(v2({ animTracks: [track({ loopMode: 'none' })], startMode: 'animTrack' }), {
             contentUrl: 'a.sog'
         });
@@ -1420,7 +1551,7 @@ describe('migration from v2', () => {
         const curve = { duration: 2, loopMode: 'none', interpolation: 'spline', smoothness: 0.5 };
         assert.deepStrictEqual(animation.tracks, [
             {
-                target: { node: 1 },
+                target: { node: 2 },
                 ...curve,
                 keyframes: {
                     times: [0, 1, 2],
@@ -1430,9 +1561,22 @@ describe('migration from v2', () => {
                     }
                 }
             },
-            { target: { camera: 0 }, ...curve, keyframes: { times: [0, 1, 2], values: { fov: [60, 65, 70] } } }
+            { target: { camera: 1 }, ...curve, keyframes: { times: [0, 1, 2], values: { fov: [60, 65, 70] } } }
         ]);
-        assert.deepStrictEqual(v3.start, { camera: 0, animations: [0], timeline: 0 });
+        // the Tour rests at the track's first key
+        // each named by its node
+        const [home, tour] = v3.elements.camera;
+        assert.strictEqual(v3.nodes[home.node].name, 'Camera');
+        assert.strictEqual(home.name, undefined);
+        assert.strictEqual(home.controls, undefined);
+        assert.strictEqual(v3.nodes[tour.node].name, 'Tour');
+        assert.deepStrictEqual(
+            { ...tour, focus: undefined },
+            { node: 2, fov: 60, focus: undefined, controls: { modes: [], takeover: 0 } }
+        );
+        assert.deepStrictEqual(placeOf(v3, 1).position, [0, 1, 2]);
+        near(placeOf(v3, 1).lookAt, [0, 0, 0]);
+        assert.deepStrictEqual(v3.start, { camera: 1, animations: [0], timeline: 0 });
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
     });
 
@@ -1476,16 +1620,18 @@ describe('migration from v2', () => {
         assert.strictEqual(orbit.loopMode, 'repeat');
         const [t, fov] = orbit.tracks;
         // 12 keys a second apart on a 20 s loop, so no extra second
-        assert.deepStrictEqual(t.target, { node: 1 });
+        assert.deepStrictEqual(t.target, { node: 2 });
         assert.strictEqual(t.duration, 20);
         assert.strictEqual(t.smoothness, 1);
         assert.strictEqual(t.keyframes.times.length, 12);
         // the first key is the camera, the target stays, the fov holds
         assert.deepStrictEqual(t.keyframes.values.position.slice(0, 3), [1, 2, 3]);
         assert.deepStrictEqual(t.keyframes.values.lookAt.slice(0, 3), [0, 1, 0]);
-        assert.deepStrictEqual(fov.target, { camera: 0 });
+        assert.deepStrictEqual(fov.target, { camera: 1 });
         assert.ok(fov.keyframes.values.fov.every((f) => f === 70));
-        assert.deepStrictEqual(v3.start, { camera: 0, animations: [1], timeline: 1 });
+        // the Tour rests where the orbit starts, at camera 0
+        assert.deepStrictEqual(placeOf(v3, 1).position, [1, 2, 3]);
+        assert.deepStrictEqual(v3.start, { camera: 1, animations: [1], timeline: 1 });
         // v2 never offered the authored track it didn't play
         assert.strictEqual(v3.animations[0].controllable, false);
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
@@ -1506,7 +1652,7 @@ describe('migration from v2', () => {
         const v3 = importSettings(v2({ cameras: inside }), { contentUrl: 'a.sog', bounds });
         assert.strictEqual(v3.animations[0].name, 'Figure 8');
         assert.strictEqual(v3.animations[0].tracks[0].keyframes.times.length, 24);
-        assert.deepStrictEqual(v3.start, { camera: 0, animations: [0], timeline: 0 });
+        assert.deepStrictEqual(v3.start, { camera: 1, animations: [0], timeline: 0 });
     });
 
     it('falls back to the made-up animation for startMode animTrack with no tracks', () => {
@@ -1542,11 +1688,12 @@ describe('migration from v2', () => {
         const v3 = importSettings(v2({ cameras: [], animTracks: [track()], startMode: 'animTrack' }), {
             contentUrl: 'a.sog'
         });
-        assert.deepStrictEqual(v3.elements.camera, [{ node: 1, fov: 60, focus: Math.hypot(0, 1, 2) }]);
+        assert.deepStrictEqual(v3.elements.camera[0], { node: 1, fov: 60, focus: Math.hypot(0, 1, 2) });
+        assert.strictEqual(v3.nodes[1].name, 'Camera');
         const place = placeOf(v3, 0);
         assert.deepStrictEqual(place.position, [0, 1, 2]);
         near(place.lookAt, [0, 0, 0]);
-        assert.strictEqual(v3.start.camera, 0);
+        assert.strictEqual(v3.start.camera, 1);
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
     });
 
