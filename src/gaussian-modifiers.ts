@@ -21,8 +21,8 @@
 // Scaling each gaussian's alpha isn't a linear fade: where gaussians overlap, coverage holds near
 // solid until the opacity is low. `fadeScale` bends it closer to linear; a per-pixel screen-door,
 // which is linear by construction, can replace it without changing the rest.
-import { ADDRESS_CLAMP_TO_EDGE, FILTER_NEAREST, Mat4, PIXELFORMAT_RGBA32F, Texture, Vec3 } from 'playcanvas';
-import type { AppBase, GraphNode, GSplatComponent } from 'playcanvas';
+import { ADDRESS_CLAMP_TO_EDGE, FILTER_NEAREST, Mat4, PIXELFORMAT_RGBA32F, Quat, Texture, TYPE_UINT32, Vec3 } from 'playcanvas';
+import type { AppBase, Entity, GraphNode, GSplatComponent } from 'playcanvas';
 
 import { effectType } from './effects/registry';
 import type { EffectType } from './effects/registry';
@@ -40,14 +40,39 @@ import {
     fadeScale,
     copyGlsl,
     copyWgsl,
+    cutPsGlsl,
+    cutPsWgsl,
     directWgsl,
     renderGlsl,
     renderWgsl
 } from './effects/shaders';
-import type { Effect, Volume, VolumeShape } from './settings';
+import type { Effect, SceneNode, Volume, VolumeShape } from './settings';
 
 /** A hide's transition, as its data gives it (effects/shaders.ts). */
-const HIDE_CODES = { fade: 0, dissolve: 1, reveal: 2, scatter: 3 } as const;
+const HIDE_CODES = { fade: 0, dissolve: 1, reveal: 2, scatter: 3, cut: 4 } as const;
+
+/** A cut's rim, by default: its colour, glow and width in pixels. */
+const CUT_COLOR = [1, 0.7, 0.3];
+
+const CUT_WIDTH = 2;
+
+/** WebGPU's clip depth, 0 to 1, from the engine's -1 to 1. */
+const WEBGPU_DEPTH = new Mat4().set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0.5, 0, 0, 0, 0.5, 1]);
+
+const viewProjection = new Mat4();
+
+// a move's node from rest: its parent's world, its place now and at rest, and the turn between
+const parentWorld = new Mat4();
+const parentInverse = new Mat4();
+const localNow = new Mat4();
+const localRest = new Mat4();
+const shift = new Mat4();
+const restTurn = new Quat();
+const turn = new Quat();
+const offset = new Vec3();
+const restPlace = new Vec3();
+
+const cutScreen = new Float32Array(4);
 
 /** PIXELFORMAT_RG32U, which the engine doesn't export by name in every build. */
 const PIXELFORMAT_RG32U = 43;
@@ -129,6 +154,12 @@ class GaussianModifiers {
     /** A node's entity, by its index into `nodes`. */
     private nodeEntity: (node: number) => GraphNode;
 
+    /** The camera drawing, whose view a cut's pixels are rebuilt in. */
+    private camera: Entity;
+
+    /** A node as the document has it, where it rests, by its index into `nodes`. */
+    private nodeRest: (node: number) => SceneNode | undefined;
+
     private installed = false;
 
     /** The engine material is due its parameters. */
@@ -171,11 +202,32 @@ class GaussianModifiers {
     /** The effects in use (a known type in a volume of a known shape), a bit each. */
     private used = 0;
 
-    /** The effects in use and enabled. */
+    /** The effects in use and acting: enabled, or easing off. */
     private active = 0;
+
+    /** Each effect's strength now, 0 to 1, eased toward on or off over its `fade` when switched. */
+    private strength = new Float32Array(MAX_EFFECTS);
+
+    /** Whether each effect was on when its strength was last set, to see it switched. */
+    private on = new Uint8Array(MAX_EFFECTS);
+
+    /** The effects easing on or off. */
+    private easing = 0;
+
+    /** When the easing last stepped, ms. */
+    private eased = 0;
 
     /** The winds in use, which move with time. */
     private windy = 0;
+
+    /** The cuts in use: hides cutting at their surface, pixel by pixel. */
+    private cuts = 0;
+
+    /** The moves in use with a node, which carry gaussians as it moves from rest. */
+    private moving = 0;
+
+    /** Whether the engine material has the cut's fragment stage. */
+    private cutting = false;
 
     /** Which effects rest (an authoring tool's choice while editing): a wind resting doesn't act. */
     private resting: (index: number) => boolean = () => false;
@@ -233,20 +285,24 @@ class GaussianModifiers {
     constructor(
         app: AppBase,
         loaded: () => Iterable<[number, GSplatComponent]>,
-        nodeEntity: (node: number) => GraphNode
+        nodeEntity: (node: number) => GraphNode,
+        camera: Entity,
+        nodeRest: (node: number) => SceneNode | undefined
     ) {
         this.app = app;
         this.loaded = loaded;
         this.nodeEntity = nodeEntity;
+        this.camera = camera;
+        this.nodeRest = nodeRest;
         // after the frame's animations have placed the volumes, before it draws
         app.on('prerender', this.update, this);
         // a frame asked for before the frame draws: a request made as it draws is cleared after
         app.on('update', this.blow, this);
     }
 
-    // A wind blowing asks for every frame
+    // A wind blowing, or an effect easing on or off, asks for every frame
     private blow() {
-        if (this.windy & this.active) this.app.renderNextFrame = true;
+        if (this.windy & this.active || this.easing) this.app.renderNextFrame = true;
     }
 
     destroy() {
@@ -339,6 +395,8 @@ class GaussianModifiers {
         const types: EffectType[] = [];
         let used = 0;
         let windy = 0;
+        let cuts = 0;
+        let moving = 0;
         this.data.fill(0);
         this.shapes = [];
         effects.slice(0, MAX_EFFECTS).forEach((effect, k) => {
@@ -359,15 +417,31 @@ class GaussianModifiers {
                 this.data.set([effect.gust ?? 0.5, ((effect.flutter ?? 12) * Math.PI) / 180, effect.flutterSpeed ?? 1.5, 0], b + 8);
                 this.data[b + 13] = 1;
                 windy |= 1 << k;
+            } else if (type.name === 'move') {
+                // its node's turn and offset from rest each frame; at rest, none
+                this.data[b + 7] = 1;
+                this.data[b + 13] = 1;
+                if (effect.node !== undefined) moving |= 1 << k;
             } else {
-                // a hide's transition: its kind and softness here, its lengths each frame
+                // a hide's transition: its kind and softness here, its lengths each frame; a cut's
+                // rim, brightened by its glow, and width
                 const transition = effect.transition;
                 this.data.set([HIDE_CODES[transition?.type ?? 'fade'], transition?.softness ?? 0.2], b + 4);
                 this.data[b + 13] = transition?.type === 'scatter' ? 1 : 0;
+                if (transition?.type === 'cut') {
+                    const glow = transition.glow ?? 1;
+                    const color = transition.color ?? CUT_COLOR;
+                    this.data.set([color[0] * glow, color[1] * glow, color[2] * glow, transition.width ?? CUT_WIDTH], b + 8);
+                    this.data[b + 15] = 1;
+                    cuts |= 1 << k;
+                }
             }
         });
         this.used = used;
         this.windy = windy;
+        this.moving = moving;
+        const cutChanged = !!cuts !== !!this.cuts;
+        this.cuts = cuts;
         // each element's effects: those not limited to some splats, and those naming it
         for (let i = 0; i < MAX_ELEMENTS; i++) {
             let mask = 0;
@@ -384,9 +458,9 @@ class GaussianModifiers {
                 ? { key: `fx-${types.map((t) => t.name).join('-')}`, wgsl: directWgsl(types) }
                 : null;
         }
-        this.writeAmounts();
+        this.writeAmounts(true);
         if (used) this.install();
-        if (this.installed && typesChanged) this.setRenderChunk();
+        if (this.installed && (typesChanged || cutChanged)) this.setRenderChunk();
         this.update();
         this.changed();
     }
@@ -422,26 +496,66 @@ class GaussianModifiers {
      */
     setResting(resting: (index: number) => boolean) {
         this.resting = resting;
-        this.writeAmounts();
+        this.writeAmounts(true);
         this.changed();
     }
 
     /** Every effect back as it is in the document. */
     clearEnabled() {
         this.switched.clear();
-        this.writeAmounts();
+        this.writeAmounts(true);
         this.changed();
     }
 
-    // Each effect's amount, 1 in use and enabled, else 0
-    private writeAmounts() {
+    // Each effect's amount, its strength: 1 in use and enabled, else 0, but one switched with a
+    // `fade` eases there (stepped each frame in update); at once when `instant` (the document set,
+    // or put back), as an effect isn't switched by loading or editing
+    private writeAmounts(instant = false) {
+        for (let k = 0; k < MAX_EFFECTS; k++) {
+            const bit = 1 << k;
+            const on = !!(this.used & bit) && this.enabled(k) && !(this.windy & bit && this.resting(k));
+            const switched = on !== !!this.on[k];
+            this.on[k] = on ? 1 : 0;
+            if (instant || !((this.effects[k]?.fade ?? 0) > 0)) {
+                this.strength[k] = on ? 1 : 0;
+                this.easing &= ~bit;
+            } else if (switched) {
+                if (!this.easing) this.eased = performance.now();
+                this.easing |= bit;
+            }
+        }
+        this.writeStrength();
+    }
+
+    // The strengths into the data, smoothed, and the effects acting
+    private writeStrength() {
         let active = 0;
         for (let k = 0; k < MAX_EFFECTS; k++) {
-            const on = !!(this.used & (1 << k)) && this.enabled(k) && !(this.windy & (1 << k) && this.resting(k));
-            this.data[k * EFFECT_VEC4S * 4] = on ? 1 : 0;
-            if (on) active |= 1 << k;
+            const t = this.strength[k];
+            this.data[k * EFFECT_VEC4S * 4] = t * t * (3 - 2 * t);
+            if (t > 0) active |= 1 << k;
         }
         this.active = active;
+    }
+
+    // Steps the effects easing on or off toward their targets, by the time since the last step
+    private ease() {
+        if (!this.easing) return;
+        const now = performance.now();
+        const dt = (now - this.eased) / 1000;
+        this.eased = now;
+        for (let k = 0; k < MAX_EFFECTS; k++) {
+            const bit = 1 << k;
+            if (!(this.easing & bit)) continue;
+            const target = this.on[k];
+            const step = dt / Math.max(this.effects[k]?.fade ?? 0, 1e-3);
+            const t = target ? Math.min(this.strength[k] + step, 1) : Math.max(this.strength[k] - step, 0);
+            this.strength[k] = t;
+            if (t === target) this.easing &= ~bit;
+        }
+        this.writeStrength();
+        this.dirty = true;
+        this.onChange?.();
     }
 
     private changed() {
@@ -454,6 +568,7 @@ class GaussianModifiers {
     // tagged again once it has rested a frame; the material's parameters if anything changed
     private update() {
         if (!this.installed) return;
+        this.ease();
         if (this.used) {
             for (const [index, component] of this.loaded()) this.elementByNode.set(component.entity, index);
         }
@@ -472,7 +587,12 @@ class GaussianModifiers {
                 this.data[b + 6] = (effect.strength ?? 0.02) * scale;
                 this.data[b + 11] = Math.max(effect.leafSize ?? 0.05, 1e-4) * scale;
                 this.data[b + 14] = (performance.now() - this.clock) / 1000;
-            } else {
+            } else if (this.moving & (1 << k)) {
+                if (this.shiftOf(effect.node!, b)) {
+                    this.dirty = true;
+                    this.onChange?.();
+                }
+            } else if (effect.type !== 'move') {
                 // a hide's scatter distance and dissolve grain, shares of the falloff
                 this.data[b + 6] = (effect.transition?.distance ?? 1) * falloff;
                 this.data[b + 7] = (effect.transition?.grain ?? 0) * falloff;
@@ -491,10 +611,11 @@ class GaussianModifiers {
                 const size = shapeSize(shape);
                 this.data.set([SHAPE_CODES[shape.shape], size[0] * s, size[1] * s, size[2] * s], at + 12);
             });
-            // everything but the amount and a wind's time
+            // everything but the amount, a wind's time and a move's turn and offset
             const inputs = k * TAG_INPUTS;
+            const shifts = effect.type === 'move';
             for (let i = 1; i < TAG_INPUTS; i++) {
-                if (i !== TIME_AT) moved |= this.compare(inputs + i, this.data[b + i]) << k;
+                if (i !== TIME_AT && !(shifts && i >= 4 && i < 12)) moved |= this.compare(inputs + i, this.data[b + i]) << k;
             }
         }
         for (let i = 0; i < MAX_ELEMENTS; i++) {
@@ -549,9 +670,52 @@ class GaussianModifiers {
             material.setParameter('uEffectActive', this.active);
             material.setParameter('uEffectLive', this.live);
             material.setParameter('uEffectTex', this.effectTex!);
+            if (this.cutting) material.setParameter('uEffectCut', this.cuts);
             material.update();
             if (moved) this.onChange?.();
         }
+        if (this.cuts & this.active) this.viewCut();
+    }
+
+    // A cut's view of the frame drawing: where the camera is, a pixel's width at a distance of 1,
+    // and the device's inverse view projection and target size, for its pixels to find their place
+    private viewCut() {
+        const camera = this.camera.camera?.camera;
+        if (!camera) return;
+        const device = this.app.graphicsDevice;
+        viewProjection.mul2(camera.projectionMatrix, camera.viewMatrix);
+        if (device.isWebGPU) viewProjection.mul2(WEBGPU_DEPTH, viewProjection);
+        viewProjection.invert();
+        cutScreen.set([device.width, device.height, 1 / device.width, 1 / device.height]);
+        const eye = this.camera.getPosition();
+        const material = this.app.scene.gsplat.material;
+        material.setParameter('uCutEye', [eye.x, eye.y, eye.z]);
+        material.setParameter('uCutPixel', 2 / (camera.projectionMatrix.data[5] * device.height));
+        material.setParameter('uCutViewProjectionInverse', viewProjection.data);
+        material.setParameter('uCutScreen', cutScreen);
+        // the render materials take the template's parameters only when it's updated
+        material.update();
+    }
+
+    // A move's node's turn and offset from rest, in world space, into its data at `b`: the change
+    // its own place has made, as seen in its parent's world. True if it changed
+    private shiftOf(node: number, b: number) {
+        const entity = this.nodeEntity(node);
+        const rest = this.nodeRest(node)?.transform;
+        const r = rest?.rotation ?? [0, 0, 0];
+        const at = rest?.position ?? [0, 0, 0];
+        localRest.setTRS(restPlace.set(at[0], at[1], at[2]), restTurn.setFromEulerAngles(r[0], r[1], r[2]), Vec3.ONE);
+        localNow.setTRS(entity.getLocalPosition(), entity.getLocalRotation(), Vec3.ONE);
+        parentWorld.copy(entity.parent?.getWorldTransform() ?? Mat4.IDENTITY);
+        parentInverse.copy(parentWorld).invert();
+        shift.mul2(parentWorld, localNow).mul(localRest.invert()).mul(parentInverse);
+        turn.setFromMat4(shift);
+        if (turn.w < 0) turn.set(-turn.x, -turn.y, -turn.z, -turn.w);
+        shift.getTranslation(offset);
+        const values = [turn.x, turn.y, turn.z, turn.w, offset.x, offset.y, offset.z, 0];
+        const changed = values.some((v, i) => this.data[b + 4 + i] !== v);
+        this.data.set(values, b + 4);
+        return changed;
     }
 
     // 1 if a tag input changed, and keeps it
@@ -576,10 +740,29 @@ class GaussianModifiers {
         this.dirty = true;
     }
 
+    // The render-stage chunk for the types in use, and with a cut in use, its fragment stage and
+    // the flags the render stage passes it
     private setRenderChunk() {
         const material = this.app.scene.gsplat.material;
-        material.shaderChunks.glsl.set('gsplatModifyVS', renderGlsl(this.types));
-        material.shaderChunks.wgsl.set('gsplatModifyVS', renderWgsl(this.types));
+        const { glsl, wgsl } = material.shaderChunks;
+        const cut = !!this.cuts;
+        glsl.set('gsplatModifyVS', renderGlsl(this.types, cut));
+        wgsl.set('gsplatModifyVS', renderWgsl(this.types, cut));
+        if (cut !== this.cutting) {
+            const varyings = this.app.scene.gsplat.varyings;
+            if (cut) {
+                glsl.set('gsplatModifyPS', cutPsGlsl);
+                wgsl.set('gsplatModifyPS', cutPsWgsl);
+                varyings.add([{ name: 'cutBits', type: TYPE_UINT32, components: 1 }]);
+                // the view set from the start, as the shaders read it before any cut acts
+                this.viewCut();
+            } else {
+                glsl.delete('gsplatModifyPS');
+                wgsl.delete('gsplatModifyPS');
+                varyings.remove(['cutBits']);
+            }
+            this.cutting = cut;
+        }
         this.dirty = true;
     }
 

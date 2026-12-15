@@ -678,7 +678,9 @@ class Viewer {
                 this.splats.flatMap((slot, index): [number, GSplatComponent][] =>
                     slot.loaded?.entity.gsplat ? [[index, slot.loaded.entity.gsplat]] : []
                 ),
-            (node) => this.graph.entity(node)
+            (node) => this.graph.entity(node),
+            global.camera,
+            (node) => this.settings?.nodes[node]
         );
         this.onDestroy(() => this.modifiers.destroy());
         this.modifiers.onChange = () => this.splatRenderer?.markChanged();

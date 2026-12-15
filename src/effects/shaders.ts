@@ -16,10 +16,11 @@
 // Every effect's data is `EFFECT_VEC4S` vec4s, its volume's shapes among them:
 //   0     amount (1 enabled, 0 off), falloff distance (world units), invert (0 or 1), the type's
 //         index in the types in use
-//   1, 2  the type's values (a hide's transition: kind, softness, scatter distance, grain; a
-//         wind's, wind.ts)
-//   3     how many shapes its volume has, whether it moves gaussians (1 or 0), and a wind's time
-//         (seconds), which is left out of what retags it
+//   1, 2  the type's values (a hide's transition: kind, softness, scatter distance, grain, then a
+//         cut's rim colour, brightened by its glow, and width in pixels; a move's node's turn from
+//         rest, a quaternion, then its offset, in world space; a wind's, wind.ts)
+//   3     how many shapes its volume has, whether it moves gaussians (1 or 0), a wind's time
+//         (seconds), which is left out of what retags it, and whether it cuts (1 or 0)
 //   4..   each shape, `SHAPE_VEC4S` apart: its world-to-node transform as rows, scaled by the node's
 //         world scale so distances come out in world units; then the shape (0 box, 1 sphere,
 //         2 capsule, 3 cylinder, 4 cone) and its size, scaled alike: half extents, or radius and
@@ -123,11 +124,30 @@ float effectWeight(int k, vec3 world) {
 }
 
 // whether the effect can reach the point when enabled: inside the volume, or inverted, outside its
-// full-weight core
-bool effectCandidate(int k, vec3 world) {
+// full-weight core, either widened by \`margin\` (a cut's band)
+bool effectCandidate(int k, vec3 world, float margin) {
     vec4 params = effectVec(k * ${EFFECT_VEC4S});
     float d = effectDistance(k, world);
-    return params.z > 0.5 ? d > -params.y : d <= 0.0;
+    return params.z > 0.5 ? d > -max(params.y, margin) : d <= margin;
+}
+
+// a cut: whether the effect cuts, and its distance, negative on the side it cuts away
+bool effectCuts(int k) {
+    return effectVec(k * ${EFFECT_VEC4S} + 3).w > 0.5;
+}
+
+float cutDistance(int k, vec3 world) {
+    float d = effectDistance(k, world);
+    return effectVec(k * ${EFFECT_VEC4S}).z > 0.5 ? -d : d;
+}
+
+// how far a gaussian reaches from its centre, world units, set as its scale is known
+float splatReach = 0.0;
+
+// a cut's share of a gaussian shown: one wholly on the side cut away fades by its strength; one
+// crossing the surface is cut pixel by pixel, the fragment stage's
+float hideCut(int k, vec3 p) {
+    return cutDistance(k, p) < -splatReach ? 1.0 - effectVec(k * ${EFFECT_VEC4S}).x : 1.0;
 }
 // the effect's time, seconds
 float effectTime(int k) {
@@ -223,10 +243,25 @@ fn effectWeight(k: u32, world: vec3f) -> f32 {
     return w * params.x;
 }
 
-fn effectCandidate(k: u32, world: vec3f) -> bool {
+fn effectCandidate(k: u32, world: vec3f, margin: f32) -> bool {
     let params = effectVec(k * ${EFFECT_VEC4S}u);
     let d = effectDistance(k, world);
-    return select(d <= 0.0, d > -params.y, params.z > 0.5);
+    return select(d <= margin, d > -max(params.y, margin), params.z > 0.5);
+}
+
+fn effectCuts(k: u32) -> bool {
+    return effectVec(k * ${EFFECT_VEC4S}u + 3u).w > 0.5;
+}
+
+fn cutDistance(k: u32, world: vec3f) -> f32 {
+    let d = effectDistance(k, world);
+    return select(d, -d, effectVec(k * ${EFFECT_VEC4S}u).z > 0.5);
+}
+
+var<private> splatReach: f32 = 0.0;
+
+fn hideCut(k: u32, p: vec3f) -> f32 {
+    return select(1.0, 1.0 - effectVec(k * ${EFFECT_VEC4S}u).x, cutDistance(k, p) < -splatReach);
 }
 fn effectTime(k: u32) -> f32 {
     return effectVec(k * ${EFFECT_VEC4S}u + 3u).z;
@@ -356,7 +391,7 @@ float hideShown(float w, vec4 v0, vec3 p, uint seed) {
 }
 
 vec3 hideOffset(float w, vec4 v0, uint seed) {
-    return v0.x > 2.5 ? scatterOffset(vec4(0.0, 0.0, 0.0, 1.0 - w), vec4(0.0, 0.0, 0.0, v0.z), seed) : vec3(0.0);
+    return abs(v0.x - 3.0) < 0.5 ? scatterOffset(vec4(0.0, 0.0, 0.0, 1.0 - w), vec4(0.0, 0.0, 0.0, v0.z), seed) : vec3(0.0);
 }
 `;
 
@@ -449,7 +484,7 @@ fn hideShown(w: f32, v0: vec4f, p: vec3f, seed: u32) -> f32 {
 }
 
 fn hideOffset(w: f32, v0: vec4f, seed: u32) -> vec3f {
-    if (v0.x > 2.5) {
+    if (abs(v0.x - 3.0) < 0.5) {
         return scatterOffset(vec4f(0.0, 0.0, 0.0, 1.0 - w), vec4f(0.0, 0.0, 0.0, v0.z), seed);
     }
     return vec3f(0.0);
@@ -658,7 +693,7 @@ void modifySplatColor(vec3 center, inout vec4 color) {
     uint flags = 0u;
     if (candidates != 0u) {
         for (int k = 0; k < ${MAX_EFFECTS}; k++) {
-            if (((candidates >> uint(k)) & 1u) != 0u && effectCandidate(k, center)) flags |= 1u << uint(k);
+            if (((candidates >> uint(k)) & 1u) != 0u && effectCandidate(k, center, 0.0)) flags |= 1u << uint(k);
         }
     }
     writeSplatTag(uvec4(min(uint(uSplatElement), 65535u) | (flags << 16u), splatSeed(getCenter()), 0u, 0u));
@@ -677,7 +712,7 @@ fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
     var flags = 0u;
     if (candidates != 0u) {
         for (var k = 0u; k < ${MAX_EFFECTS}u; k++) {
-            if (((candidates >> k) & 1u) != 0u && effectCandidate(k, center)) {
+            if (((candidates >> k) & 1u) != 0u && effectCandidate(k, center, 0.0)) {
                 flags = flags | (1u << k);
             }
         }
@@ -690,11 +725,23 @@ fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
 // transition, then the effects tagged, except that an effect being moved or reshaped
 // (`uEffectLive`) is tested here instead, its tags being stale until it rests and is tagged again.
 // `uSplatTex` holds each element's texels, `uEffectTex` the effect data now; `uEffectActive` is the
-// effects enabled
-const renderGlsl = (types: readonly EffectType[]) => /* glsl */ `
+// effects enabled.
+//
+// With `cut`, the cuts (`uEffectCut`) are always tested here, within a band of their surface (the
+// gaussian's reach and the rim's width at its distance: `uCutEye` is the camera's place, `uCutPixel`
+// a pixel's width at a distance of 1), and each gaussian in a band is flagged in `cutBits` for the
+// fragment stage (`cutPsGlsl`) to cut pixel by pixel
+const renderGlsl = (types: readonly EffectType[], cut: boolean) => /* glsl */ `
 uniform float uEffectActive;
 uniform float uEffectLive;
-${elementTexGlsl}
+${
+    cut
+        ? `uniform float uEffectCut;
+uniform vec3 uCutEye;
+uniform float uCutPixel;
+`
+        : ''
+}${elementTexGlsl}
 ${effectTexGlsl}
 ${preludeGlsl}
 ${transitionGlsl}
@@ -703,21 +750,31 @@ ${stageGlsl(types)}
 vec3 splatPlace = vec3(0.0);
 bool splatPlaced = false;
 
+${
+    cut
+        ? `// a cut's band about its surface: the gaussian's reach, and the rim's width at its distance
+float cutBand(int k, vec3 p) {
+    return splatReach + effectVec(k * ${EFFECT_VEC4S} + 2).w * uCutPixel * distance(uCutEye, p);
+}
+`
+        : ''
+}
 // the effects that may act on a gaussian: those of its element, as tagged, but those being moved
-// or reshaped, tested here
+// or reshaped${cut ? ', and cuts,' : ''} tested here
 uint effectBits(uvec4 tag, uint element, vec3 p) {
     uint candidates = element < ${MAX_ELEMENTS}u ? uint(elementVec(element, 0u).y) : ${(1 << MAX_EFFECTS) - 1}u;
-    uint live = uint(uEffectLive) & candidates;
+    uint live = ${cut ? '(uint(uEffectLive) | uint(uEffectCut))' : 'uint(uEffectLive)'} & candidates;
     uint bits = (tag.x >> 16u) & ~live;
     if (live != 0u) {
         for (int k = 0; k < ${MAX_EFFECTS}; k++) {
-            if (((live >> uint(k)) & 1u) != 0u && effectCandidate(k, p)) bits |= 1u << uint(k);
+            if (((live >> uint(k)) & 1u) != 0u && effectCandidate(k, p, ${cut ? 'effectCuts(k) ? cutBand(k, p) : 0.0' : '0.0'})) bits |= 1u << uint(k);
         }
     }
     return bits & uint(uEffectActive);
 }
 
 void modifySplatRotationScale(vec3 originalCenter, vec3 modifiedCenter, inout vec4 rotation, inout vec3 scale) {
+    splatReach = 3.0 * max(scale.x, max(scale.y, scale.z));
     vec3 p = splatPlaced ? splatPlace : originalCenter;
     uvec4 tag = loadSplatTag();
     uint bits = effectBits(tag, tag.x & 0xffffu, p);
@@ -746,14 +803,32 @@ void modifySplatColor(vec3 center, inout vec4 color) {
         if (e.z > 0.5) color.a *= transitionAlpha(e, elementVec(element, 1u), p, tag.y);
     }
     uint bits = effectBits(tag, element, p);
-    if (bits != 0u) color.a = applyEffectsOpacity(bits, p, color.a, tag.y);
+    if (bits != 0u) color.a = applyEffectsOpacity(bits, p, color.a, tag.y);${
+        cut
+            ? `
+    // the cuts whose surface the gaussian is near, for the fragment stage
+    uint cuts = bits & uint(uEffectCut);
+    uint flags = 0u;
+    for (int k = 0; k < ${MAX_EFFECTS}; k++) {
+        if (((cuts >> uint(k)) & 1u) != 0u && abs(cutDistance(k, p)) < cutBand(k, p)) flags |= 1u << uint(k);
+    }
+    setCutBits(flags);`
+            : ''
+    }
 }
 `;
 
-const renderWgsl = (types: readonly EffectType[]) => /* wgsl */ `
+const renderWgsl = (types: readonly EffectType[], cut: boolean) => /* wgsl */ `
 uniform uEffectActive: f32;
 uniform uEffectLive: f32;
-${elementTexWgsl}
+${
+    cut
+        ? `uniform uEffectCut: f32;
+uniform uCutEye: vec3f;
+uniform uCutPixel: f32;
+`
+        : ''
+}${elementTexWgsl}
 ${effectTexWgsl}
 ${preludeWgsl}
 ${transitionWgsl}
@@ -761,16 +836,24 @@ ${stageWgsl(types)}
 var<private> splatPlace: vec3f;
 var<private> splatPlaced: bool;
 
+${
+    cut
+        ? `fn cutBand(k: u32, p: vec3f) -> f32 {
+    return splatReach + effectVec(k * ${EFFECT_VEC4S}u + 2u).w * uniform.uCutPixel * distance(uniform.uCutEye, p);
+}
+`
+        : ''
+}
 fn effectBits(tag: vec4u, element: u32, p: vec3f) -> u32 {
     var candidates = ${(1 << MAX_EFFECTS) - 1}u;
     if (element < ${MAX_ELEMENTS}u) {
         candidates = u32(elementVec(element, 0u).y);
     }
-    let live = u32(uniform.uEffectLive) & candidates;
+    let live = ${cut ? '(u32(uniform.uEffectLive) | u32(uniform.uEffectCut))' : 'u32(uniform.uEffectLive)'} & candidates;
     var bits = (tag.x >> 16u) & ~live;
     if (live != 0u) {
         for (var k = 0u; k < ${MAX_EFFECTS}u; k++) {
-            if (((live >> k) & 1u) != 0u && effectCandidate(k, p)) {
+            if (((live >> k) & 1u) != 0u && effectCandidate(k, p, ${cut ? 'select(0.0, cutBand(k, p), effectCuts(k))' : '0.0'})) {
                 bits = bits | (1u << k);
             }
         }
@@ -779,6 +862,7 @@ fn effectBits(tag: vec4u, element: u32, p: vec3f) -> u32 {
 }
 
 fn modifySplatRotationScale(originalCenter: vec3f, modifiedCenter: vec3f, rotation: ptr<function, vec4f>, scale: ptr<function, vec3f>) {
+    splatReach = 3.0 * max((*scale).x, max((*scale).y, (*scale).z));
     var p = originalCenter;
     if (splatPlaced) {
         p = splatPlace;
@@ -825,7 +909,114 @@ fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
     if (bits != 0u) {
         alpha = applyEffectsOpacity(bits, p, alpha, tag.y);
     }
-    (*color).a = alpha;
+    (*color).a = alpha;${
+        cut
+            ? `
+    let cuts = bits & u32(uniform.uEffectCut);
+    var flags = 0u;
+    for (var k = 0u; k < ${MAX_EFFECTS}u; k++) {
+        if (((cuts >> k) & 1u) != 0u && abs(cutDistance(k, p)) < cutBand(k, p)) {
+            flags = flags | (1u << k);
+        }
+    }
+    setCutBits(flags);`
+            : ''
+    }
+}
+`;
+
+// The engine's fragment stage for cuts: for a gaussian flagged near a cut's surface (`cutBits`), each
+// pixel rebuilds its place in the world from its depth (`uCutViewProjectionInverse`, the device's:
+// on WebGPU, clip depth 0 to 1; `uCutScreen` the target's size and its inverse), is cut away on
+// the cut's side by the cut's strength, and glows within the rim's width outside it, gated by the
+// pixel's own opacity so faint pixels don't glow
+const cutPsGlsl = /* glsl */ `
+uniform vec3 uCutEye;
+uniform float uCutPixel;
+uniform mat4 uCutViewProjectionInverse;
+uniform vec4 uCutScreen;
+${effectTexGlsl}
+${preludeGlsl}
+vec3 cutWorld() {
+    vec2 ndc = gl_FragCoord.xy * uCutScreen.zw * 2.0 - 1.0;
+    vec4 world = uCutViewProjectionInverse * vec4(ndc, gl_FragCoord.z * 2.0 - 1.0, 1.0);
+    return world.xyz / world.w;
+}
+
+void modifySplatColor(vec2 gaussianUV, inout vec4 color) {
+    uint flags = getCutBits();
+    if (flags == 0u) return;
+    vec3 p = cutWorld();
+    float pixel = distance(uCutEye, p) * uCutPixel;
+    float fade = 0.0;
+    float rim = 0.0;
+    vec3 rimColor = vec3(0.0);
+    for (int k = 0; k < ${MAX_EFFECTS}; k++) {
+        if (((flags >> uint(k)) & 1u) == 0u) continue;
+        float s = effectVec(k * ${EFFECT_VEC4S}).x;
+        float d = cutDistance(k, p);
+        if (d < 0.0) {
+            fade = max(fade, s);
+            continue;
+        }
+        vec4 edge = effectVec(k * ${EFFECT_VEC4S} + 2);
+        float r = edge.w > 0.0 ? (1.0 - smoothstep(0.0, edge.w * pixel, d)) * s : 0.0;
+        if (r > rim) {
+            rim = r;
+            rimColor = edge.rgb;
+        }
+    }
+    color.a *= 1.0 - fade;
+    color.rgb = mix(color.rgb, rimColor, rim * color.a);
+}
+`;
+
+const cutPsWgsl = /* wgsl */ `
+uniform uCutEye: vec3f;
+uniform uCutPixel: f32;
+uniform uCutViewProjectionInverse: mat4x4f;
+uniform uCutScreen: vec4f;
+${effectTexWgsl}
+${preludeWgsl}
+fn cutWorld() -> vec3f {
+    let uv = pcPosition.xy * uniform.uCutScreen.zw;
+    let ndc = vec3f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, pcPosition.z);
+    let world = uniform.uCutViewProjectionInverse * vec4f(ndc, 1.0);
+    return world.xyz / world.w;
+}
+
+fn modifySplatColor(gaussianUV: vec2f, color: ptr<function, vec4f>) {
+    let flags = getCutBits();
+    if (flags == 0u) {
+        return;
+    }
+    let p = cutWorld();
+    let pixel = distance(uniform.uCutEye, p) * uniform.uCutPixel;
+    var fade = 0.0;
+    var rim = 0.0;
+    var rimColor = vec3f(0.0);
+    for (var k = 0u; k < ${MAX_EFFECTS}u; k++) {
+        if (((flags >> k) & 1u) == 0u) {
+            continue;
+        }
+        let s = effectVec(k * ${EFFECT_VEC4S}u).x;
+        let d = cutDistance(k, p);
+        if (d < 0.0) {
+            fade = max(fade, s);
+            continue;
+        }
+        let edge = effectVec(k * ${EFFECT_VEC4S}u + 2u);
+        var r = 0.0;
+        if (edge.w > 0.0) {
+            r = (1.0 - smoothstep(0.0, edge.w * pixel, d)) * s;
+        }
+        if (r > rim) {
+            rim = r;
+            rimColor = edge.rgb;
+        }
+    }
+    (*color).a = (*color).a * (1.0 - fade);
+    (*color) = vec4f(mix((*color).rgb, rimColor, rim * (*color).a), (*color).a);
 }
 `;
 
@@ -858,6 +1049,8 @@ export {
     fadeScale,
     copyGlsl,
     copyWgsl,
+    cutPsGlsl,
+    cutPsWgsl,
     directWgsl,
     renderGlsl,
     renderWgsl,

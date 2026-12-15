@@ -746,6 +746,45 @@ describe('validateV3', () => {
         })
     );
     expectOk(
+        'a cut with its rim, easing over a fade, strict',
+        mod((s) => {
+            el(s).effect[0].transition = { type: 'cut', color: [1, 0.5, 0], glow: 4, width: 3 };
+            el(s).effect[0].fade = 1.5;
+        }),
+        true
+    );
+    expectErr(
+        'a cut rim colour below 0',
+        mod((s) => {
+            el(s).effect[0].transition = { type: 'cut', color: [1, -0.5, 0] };
+        })
+    );
+    expectErr(
+        'a cut rim width below 0',
+        mod((s) => {
+            el(s).effect[0].transition = { type: 'cut', width: -1 };
+        })
+    );
+    expectOk(
+        'a move carried by a node, strict',
+        mod((s) => {
+            el(s).effect[1] = { volume: el(s).effect[1].volume, type: 'move', node: 0 };
+        }),
+        true
+    );
+    expectErr(
+        'a move node out of range',
+        mod((s) => {
+            el(s).effect[1] = { volume: el(s).effect[1].volume, type: 'move', node: 99 };
+        })
+    );
+    expectErr(
+        'an effect fade below 0',
+        mod((s) => {
+            el(s).effect[0].fade = -1;
+        })
+    );
+    expectOk(
         'a wind with its settings, strict',
         mod((s) => {
             el(s).effect[1] = { ...el(s).effect[1], type: 'wind', strength: 0.1, speed: 1, direction: 270, gust: 0, flutter: 0, flutterSpeed: 2, leafSize: 0.2 };

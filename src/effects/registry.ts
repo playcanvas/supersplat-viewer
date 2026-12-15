@@ -2,6 +2,7 @@
 // module declaring what it does to a gaussian, per stage, in GLSL and WGSL; the shaders are
 // generated from the types a document uses (`shaders.ts`), so adding a type is adding a module here.
 import { hide } from './hide';
+import { move } from './move';
 import { wind } from './wind';
 
 /**
@@ -28,7 +29,7 @@ type EffectType = {
     rotation?: StageCode;
 };
 
-const EFFECT_TYPES: readonly EffectType[] = [hide, wind];
+const EFFECT_TYPES: readonly EffectType[] = [hide, wind, move];
 
 const effectType = (name: string) => EFFECT_TYPES.find((type) => type.name === name) ?? null;
 

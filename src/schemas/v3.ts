@@ -318,17 +318,25 @@ type Volume = Named & {
 /**
  * How a hide effect hides across its volume's falloff: the transitions a splat appears by, played
  * through space instead of time, from shown at the volume's surface to gone at the falloff's depth inside.
- * With no falloff, each is a hard cut. Lengths are shares of the falloff.
+ * With no falloff, each is a hard cut. Lengths are shares of the falloff. A cut instead cuts
+ * through the gaussians exactly at the volume's surface, pixel by pixel, the falloff unused, with
+ * a glowing rim along the cut.
  */
 type HideTransition = {
-    /** `fade`: gaussians fade. `dissolve`: each goes at its own place in the falloff. `reveal`: a soft edge. `scatter`: they blow away. */
-    type: 'fade' | 'dissolve' | 'reveal' | 'scatter';
+    /** `fade`: gaussians fade. `dissolve`: each goes at its own place in the falloff. `reveal`: a soft edge. `scatter`: they blow away. `cut`: cut away at the surface. */
+    type: 'fade' | 'dissolve' | 'reveal' | 'scatter' | 'cut';
     /** Reveal: the edge's width, a share of the falloff (0 to 1). Default 0.2. */
     softness?: number;
     /** Scatter: how far gaussians fly, a share of the falloff. Default 1. */
     distance?: number;
     /** Dissolve: the size of the patches that go together, a share of the falloff. Default 0: each gaussian alone. */
     grain?: number;
+    /** Cut: the rim's colour. Default [1, 0.7, 0.3]. */
+    color?: Vec3;
+    /** Cut: the rim's brightness, a multiple of its colour; above 1 for bloom to catch it. Default 1. */
+    glow?: number;
+    /** Cut: the rim's width, in screen pixels; 0 for none. Default 2. */
+    width?: number;
 };
 
 /**
@@ -338,16 +346,27 @@ type HideTransition = {
  */
 type Effect = Named & {
     volume: number;
-    /** `hide` hides the gaussians (by `transition`). `wind` sways them and flutters them as leaves. */
-    type: 'hide' | 'wind';
+    /**
+     * `hide` hides the gaussians (by `transition`). `wind` sways them and flutters them as leaves.
+     * `move` carries them as `node` moves.
+     */
+    type: 'hide' | 'wind' | 'move';
     /** Whether it acts; default true. A value like any other: `set` and tracks write it as 0 or 1 (0.5 or more is on). */
     enabled?: boolean;
+    /** Seconds it takes to come on or go off when switched, easing its strength; default 0, at once. */
+    fade?: number;
     /** Acts on the gaussians outside the volume instead; default false. */
     invert?: boolean;
     /** Splats (indices into `elements.splat`) it applies to. Absent: every splat it overlaps. */
     splats?: number[];
     /** A hide's transition across the falloff. Default: a fade. */
     transition?: HideTransition;
+    /**
+     * Move: the node whose movement from where it rests (its `transform`) carries the gaussians,
+     * turning them about its origin, so a track or a `set` on it moves them; its scale is ignored.
+     * Absent, they stay.
+     */
+    node?: number;
     /** Wind: how far the gaussians sway at the top of the volume, in its node's units. Default 0.02. */
     strength?: number;
     /** Wind: sways per second. Default 0.5. */
@@ -609,7 +628,7 @@ const INTERPOLATIONS = ['step', 'linear', 'spline'] as const;
 const CAMERA_MODES = ['orbit', 'fly', 'walk'] as const;
 const TRANSITION_TYPES = ['blend', 'fade'] as const;
 const SPLAT_TRANSITION_TYPES = ['fade', 'dissolve', 'reveal', 'scatter'] as const;
-const HIDE_TRANSITION_TYPES = SPLAT_TRANSITION_TYPES;
+const HIDE_TRANSITION_TYPES = [...SPLAT_TRANSITION_TYPES, 'cut'] as const;
 const SKYBOX_TYPES = ['image', 'dynamic'] as const;
 const CLOUD_TYPES = ['none', 'flat', 'volumetric'] as const;
 const ASSET_TYPES = ['gsplat', 'image', 'audio', 'mesh', 'voxel'] as const;
@@ -653,7 +672,7 @@ const UNIT_VALUES = new Set(['fade', 'gain', 'enabled', 'visible', 'cloudCoverag
 // What this viewer supports, for the strict check. Shape validation accepts unknown names so new
 // features are additive; publishing checks against these so an older viewer can't silently drop one
 const ELEMENT_TYPES = ['splat', 'camera', 'sound', 'collision', 'volume', 'effect', 'annotation'];
-const EFFECT_TYPES = ['hide', 'wind'];
+const EFFECT_TYPES = ['hide', 'wind', 'move'];
 const VOLUME_SHAPES = ['box', 'sphere', 'capsule', 'cylinder', 'cone'];
 
 /** The most shapes a volume may have. */
@@ -1041,12 +1060,14 @@ const validateEffect = (data: unknown, path: string): Effect => {
     assertIndex(obj.volume, `${path}.volume`);
     assertString(obj.type, `${path}.type`);
     if (obj.enabled !== undefined) assertBoolean(obj.enabled, `${path}.enabled`);
+    if (obj.fade !== undefined) assertNonNegative(obj.fade, `${path}.fade`);
     if (obj.invert !== undefined) assertBoolean(obj.invert, `${path}.invert`);
     validateList(obj.splats, `${path}.splats`, assertIndex);
     if (obj.transition !== undefined) validateHideTransition(obj.transition, `${path}.transition`);
     for (const key of ['strength', 'speed', 'flutter', 'flutterSpeed'] as const) {
         if (obj[key] !== undefined) assertNonNegative(obj[key], `${path}.${key}`);
     }
+    if (obj.node !== undefined) assertIndex(obj.node, `${path}.node`);
     if (obj.direction !== undefined) assertNumber(obj.direction, `${path}.direction`);
     if (obj.gust !== undefined) assertUnit(obj.gust, `${path}.gust`);
     if (obj.leafSize !== undefined) assertPositive(obj.leafSize, `${path}.leafSize`);
@@ -1061,6 +1082,11 @@ const validateHideTransition = (data: unknown, path: string): HideTransition => 
     }
     if (obj.distance !== undefined) assertPositive(obj.distance, `${path}.distance`);
     if (obj.grain !== undefined) assertNonNegative(obj.grain, `${path}.grain`);
+    if (obj.color !== undefined) {
+        assertTuple3(obj.color, `${path}.color`).forEach((c, i) => assertNonNegative(c, `${path}.color[${i}]`));
+    }
+    if (obj.glow !== undefined) assertNonNegative(obj.glow, `${path}.glow`);
+    if (obj.width !== undefined) assertNonNegative(obj.width, `${path}.width`);
     return data as HideTransition;
 };
 
@@ -1428,6 +1454,7 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
     });
     effects.forEach((e, i) => {
         checkIndex(e.volume, volumes.length, 'elements.volume', `settings.elements.effect[${i}].volume`);
+        if (e.node !== undefined) checkNode(e.node, `settings.elements.effect[${i}].node`);
         (e.splats ?? []).forEach((s, j) =>
             checkIndex(s, splats.length, 'elements.splat', `settings.elements.effect[${i}].splats[${j}]`)
         );
