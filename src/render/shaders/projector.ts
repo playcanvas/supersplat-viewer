@@ -3,7 +3,7 @@
 // themselves to a dense cache with one global atomic per workgroup. The chunk table and node
 // visibility come from the cpu (resident-set rebuild on version change, frustum cull per frame).
 
-import { DATA_SIZE } from '../../effects/shaders';
+import { DATA_SIZE, transitionWgsl } from '../../effects/shaders';
 
 import { warpWGSL } from './warp';
 
@@ -480,7 +480,11 @@ struct ProjectorUniforms {
     antiAliasFilterSize: f32,
     fileAntiAlias: u32,
     // the dispatched file's splat opacity, which scales its alpha (1 for a single dispatch)
-    fileOpacity: f32${
+    fileOpacity: f32,
+    // the dispatched file's splat transition, as its element's texels (effects/shaders.ts): its
+    // type (0: none) and progress, then its origin and length
+    fileTransitionA: vec4f,
+    fileTransitionB: vec4f${
         effects
             ? `,
     // the effects acting on the dispatched file, a bit each, and every effect's data
@@ -574,19 +578,31 @@ struct Projected {
 }
 ${occlusion ? occlusionWGSL('', warp) : ''}${occlusion && stereo ? occlusionWGSL('Eye1', warp) : ''}${stereo ? footprintEye1WGSL(warp) : ''}
 ${effects ?? ''}
+${transitionWgsl}
 fn project(slot: u32, file: u32${stereo ? ', local: u32' : ''}) -> Projected {
     var result: Projected;
     result.valid = false;
     result.occluded = false;
 
     setSplat(slot);
-    let center = srcCenter();
+    var center = srcCenter();
+    // a splat partway through a transition: a scatter moves its gaussians, and each shows as far
+    // as the transition has reached it, its random numbers from its slot, which every source has
+    let transition = uniforms.fileTransitionA;
+    var shown = 1.0;
+    if (transition.z > 0.5) {
+        let seed = transitionHash(splat.index);
+        if (transition.z > 2.5) {
+            center = center + scatterOffset(transition, uniforms.fileTransitionB, seed);
+        }
+        shown = transitionAlpha(transition, uniforms.fileTransitionB, center, seed);
+    }
     // the file's alpha at its splat's opacity; the compensation for anti-aliasing (aa) only lowers
     // it, after the culls
     let opacityRaw = ${
         effects
-            ? 'applyEffectsOpacity(uniforms.fileEffects, center, srcOpacity() * uniforms.fileOpacity)'
-            : 'srcOpacity() * uniforms.fileOpacity'
+            ? 'applyEffectsOpacity(uniforms.fileEffects, center, srcOpacity() * uniforms.fileOpacity * shown)'
+            : 'srcOpacity() * uniforms.fileOpacity * shown'
     };
     if (opacityRaw < uniforms.alphaClip) {
         return result;

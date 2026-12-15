@@ -6,8 +6,11 @@
 //
 // The engine's renderer reads its data from RGBA32F textures, a texel a vec4, `TEXTURE_WIDTH`
 // texels to a row, rather than uniform arrays, whose space WebGL2 guarantees little of: each
-// element's texel in one (its alpha scale, then its effects as a bit mask), the effects' data in
-// another. The projector reads the same effect data from its uniform buffer. Each stage reads an
+// element's two texels in one (`ELEMENT_TEXELS`), the effects' data in another. An element's first
+// texel is its alpha scale, its effects as a bit mask, its transition's type (0 none, 1 dissolve,
+// 2 reveal, 3 scatter) and the transition's progress (for a reveal, its front's distance); the
+// second is the point a reveal grows from, and the transition's length (a dissolve's grain, a
+// reveal's softness, a scatter's distance), in world units. The projector reads the same effect data from its uniform buffer. Each stage reads an
 // effect vec4 by index through `effectVec`.
 //
 // Every effect's data is `EFFECT_VEC4S` vec4s, its volume's shapes among them:
@@ -32,6 +35,12 @@ const TEXTURE_WIDTH = 256;
 
 /** Elements with their own opacity and effect list; later ones are opaque and take every effect. */
 const MAX_ELEMENTS = TEXTURE_WIDTH * 4;
+
+/** Texels per element in the element texture. */
+const ELEMENT_TEXELS = 2;
+
+/** A splat transition's type, as an element's texel gives it; a fade is the alpha scale. */
+const TRANSITION_CODES = { dissolve: 1, reveal: 2, scatter: 3 } as const;
 
 const SHAPE_VEC4S = 4;
 
@@ -193,6 +202,134 @@ fn effectCandidate(k: u32, world: vec3f) -> bool {
 }
 `;
 
+// --- splat transitions: how much of a gaussian its splat's transition shows, and where ---
+//
+// Each gaussian has a seed, from its centre in its file's space, so it keeps its random numbers as
+// its node moves. `a` is an element's first texel, `b` its second (see above). A dissolve shows
+// each gaussian when the progress passes its threshold, random or, with a grain, value noise over
+// space; a reveal shows those inside its front; a scatter brings each in from an offset over the
+// part of the progress its seed gives it, fading in as it comes.
+
+const transitionGlsl = /* glsl */ `
+uint transitionHash(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float transitionRand(uint x) {
+    return float(transitionHash(x) >> 8u) / 16777216.0;
+}
+
+uint splatSeed(vec3 p) {
+    return transitionHash(floatBitsToUint(p.x) ^ transitionHash(floatBitsToUint(p.y) ^ transitionHash(floatBitsToUint(p.z))));
+}
+
+float transitionLattice(vec3 c) {
+    ivec3 q = ivec3(c);
+    return transitionRand(uint(q.x) * 73856093u ^ uint(q.y) * 19349663u ^ uint(q.z) * 83492791u);
+}
+
+float transitionNoise(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float x00 = mix(transitionLattice(i), transitionLattice(i + vec3(1, 0, 0)), f.x);
+    float x10 = mix(transitionLattice(i + vec3(0, 1, 0)), transitionLattice(i + vec3(1, 1, 0)), f.x);
+    float x01 = mix(transitionLattice(i + vec3(0, 0, 1)), transitionLattice(i + vec3(1, 0, 1)), f.x);
+    float x11 = mix(transitionLattice(i + vec3(0, 1, 1)), transitionLattice(i + vec3(1, 1, 1)), f.x);
+    return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
+}
+
+float scatterProgress(float p, uint seed) {
+    return clamp(p * 1.6 - transitionRand(seed) * 0.6, 0.0, 1.0);
+}
+
+vec3 scatterOffset(vec4 a, vec4 b, uint seed) {
+    float k = 1.0 - scatterProgress(a.w, seed);
+    vec3 dir = vec3(transitionRand(seed ^ 0x9e3779b9u), transitionRand(seed ^ 0x85ebca6bu), transitionRand(seed ^ 0xc2b2ae35u)) * 2.0 - 1.0;
+    return normalize(dir + 1e-5) * b.w * k * k * (0.5 + transitionRand(seed ^ 0x27d4eb2fu));
+}
+
+float transitionAlpha(vec4 a, vec4 b, vec3 center, uint seed) {
+    float h = transitionRand(seed);
+    if (a.z < 1.5) {
+        float g = b.w > 0.0 ? mix(transitionNoise(center / b.w), h, 0.2) : h;
+        return clamp((a.w * 1.2 - g) / 0.2, 0.0, 1.0);
+    }
+    if (a.z < 2.5) {
+        float d = distance(center, b.xyz) + (h - 0.5) * b.w * 0.5;
+        return clamp((a.w - d) / b.w, 0.0, 1.0);
+    }
+    return scatterProgress(a.w, seed);
+}
+`;
+
+const transitionWgsl = /* wgsl */ `
+fn transitionHash(x0: u32) -> u32 {
+    var x = x0;
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+fn transitionRand(x: u32) -> f32 {
+    return f32(transitionHash(x) >> 8u) / 16777216.0;
+}
+
+fn splatSeed(p: vec3f) -> u32 {
+    return transitionHash(bitcast<u32>(p.x) ^ transitionHash(bitcast<u32>(p.y) ^ transitionHash(bitcast<u32>(p.z))));
+}
+
+fn transitionLattice(c: vec3f) -> f32 {
+    let q = vec3i(c);
+    return transitionRand((bitcast<u32>(q.x) * 73856093u) ^ (bitcast<u32>(q.y) * 19349663u) ^ (bitcast<u32>(q.z) * 83492791u));
+}
+
+fn transitionNoise(p: vec3f) -> f32 {
+    let i = floor(p);
+    var f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    let x00 = mix(transitionLattice(i), transitionLattice(i + vec3f(1.0, 0.0, 0.0)), f.x);
+    let x10 = mix(transitionLattice(i + vec3f(0.0, 1.0, 0.0)), transitionLattice(i + vec3f(1.0, 1.0, 0.0)), f.x);
+    let x01 = mix(transitionLattice(i + vec3f(0.0, 0.0, 1.0)), transitionLattice(i + vec3f(1.0, 0.0, 1.0)), f.x);
+    let x11 = mix(transitionLattice(i + vec3f(0.0, 1.0, 1.0)), transitionLattice(i + vec3f(1.0, 1.0, 1.0)), f.x);
+    return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
+}
+
+fn scatterProgress(p: f32, seed: u32) -> f32 {
+    return clamp(p * 1.6 - transitionRand(seed) * 0.6, 0.0, 1.0);
+}
+
+fn scatterOffset(a: vec4f, b: vec4f, seed: u32) -> vec3f {
+    let k = 1.0 - scatterProgress(a.w, seed);
+    let dir = vec3f(transitionRand(seed ^ 0x9e3779b9u), transitionRand(seed ^ 0x85ebca6bu), transitionRand(seed ^ 0xc2b2ae35u)) * 2.0 - 1.0;
+    return normalize(dir + 1e-5) * b.w * k * k * (0.5 + transitionRand(seed ^ 0x27d4eb2fu));
+}
+
+fn transitionAlpha(a: vec4f, b: vec4f, center: vec3f, seed: u32) -> f32 {
+    let h = transitionRand(seed);
+    if (a.z < 1.5) {
+        var g = h;
+        if (b.w > 0.0) {
+            g = mix(transitionNoise(center / b.w), h, 0.2);
+        }
+        return clamp((a.w * 1.2 - g) / 0.2, 0.0, 1.0);
+    }
+    if (a.z < 2.5) {
+        let d = distance(center, b.xyz) + (h - 0.5) * b.w * 0.5;
+        return clamp((a.w - d) / b.w, 0.0, 1.0);
+    }
+    return scatterProgress(a.w, seed);
+}
+`;
+
 // --- the effects applied, per stage: each type's bodies, and a loop over the tagged effects ---
 
 const opacityGlsl = (types: readonly EffectType[]) => {
@@ -262,14 +399,37 @@ ${calls}    }
 
 // --- the engine's renderer: the copy-stage modifier per splat, the render-stage chunk ---
 
-const EMPTY_GLSL = /* glsl */ `
-void modifySplatCenter(inout vec3 center) {}
+const EMPTY_ROTATION_GLSL = /* glsl */ `
 void modifySplatRotationScale(vec3 originalCenter, vec3 modifiedCenter, inout vec4 rotation, inout vec3 scale) {}
 `;
 
+const EMPTY_ROTATION_WGSL = /* wgsl */ `
+fn modifySplatRotationScale(originalCenter: vec3f, modifiedCenter: vec3f, rotation: ptr<function, vec4f>, scale: ptr<function, vec3f>) {}
+`;
+
+const EMPTY_GLSL = /* glsl */ `
+void modifySplatCenter(inout vec3 center) {}
+${EMPTY_ROTATION_GLSL}`;
+
 const EMPTY_WGSL = /* wgsl */ `
 fn modifySplatCenter(center: ptr<function, vec3f>) {}
-fn modifySplatRotationScale(originalCenter: vec3f, modifiedCenter: vec3f, rotation: ptr<function, vec4f>, scale: ptr<function, vec3f>) {}
+${EMPTY_ROTATION_WGSL}`;
+
+// An element's texel `k` (0 or 1) in the element texture
+const elementTexGlsl = /* glsl */ `
+uniform highp sampler2D uSplatTex;
+vec4 elementVec(uint element, uint k) {
+    uint i = element * ${ELEMENT_TEXELS}u + k;
+    return texelFetch(uSplatTex, ivec2(int(i % ${TEXTURE_WIDTH}u), int(i / ${TEXTURE_WIDTH}u)), 0);
+}
+`;
+
+const elementTexWgsl = /* wgsl */ `
+var uSplatTex: texture_2d<f32>;
+fn elementVec(element: u32, k: u32) -> vec4f {
+    let i = element * ${ELEMENT_TEXELS}u + k;
+    return textureLoad(uSplatTex, vec2i(i32(i % ${TEXTURE_WIDTH}u), i32(i / ${TEXTURE_WIDTH}u)), 0);
+}
 `;
 
 const effectTexGlsl = /* glsl */ `
@@ -287,14 +447,16 @@ fn effectVec(i: u32) -> vec4f {
 }
 `;
 
-// Tags each gaussian as it's copied: its element, and a bit per effect it may be in. Takes the
-// splat's element (`uSplatElement`), the effects that act on it (`uEffectCandidates`, a bit mask)
-// and the effect data as of the last tagging (`uEffectTex`)
+// Tags each gaussian as it's copied, in its two words: its element (the low 16 bits) and a bit per
+// effect it may be in (the high 16), then its seed for transitions. Takes the splat's element
+// (`uSplatElement`), the effects that act on it (`uEffectCandidates`, a bit mask) and the effect
+// data as of the last tagging (`uEffectTex`)
 const copyGlsl = /* glsl */ `
 uniform float uSplatElement;
 uniform float uEffectCandidates;
 ${effectTexGlsl}
 ${preludeGlsl}
+${transitionGlsl}
 ${EMPTY_GLSL}
 void modifySplatColor(vec3 center, inout vec4 color) {
     uint candidates = uint(uEffectCandidates);
@@ -304,7 +466,7 @@ void modifySplatColor(vec3 center, inout vec4 color) {
             if (((candidates >> uint(k)) & 1u) != 0u && effectCandidate(k, center)) flags |= 1u << uint(k);
         }
     }
-    writeSplatTag(uvec4(uint(uSplatElement), flags, 0u, 0u));
+    writeSplatTag(uvec4(min(uint(uSplatElement), 65535u) | (flags << 16u), splatSeed(getCenter()), 0u, 0u));
 }
 `;
 
@@ -313,6 +475,7 @@ uniform uSplatElement: f32;
 uniform uEffectCandidates: f32;
 ${effectTexWgsl}
 ${preludeWgsl}
+${transitionWgsl}
 ${EMPTY_WGSL}
 fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
     let candidates = u32(uniform.uEffectCandidates);
@@ -324,33 +487,43 @@ fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
             }
         }
     }
-    writeSplatTag(vec4u(u32(uniform.uSplatElement), flags, 0u, 0u));
+    writeSplatTag(vec4u(min(u32(uniform.uSplatElement), 65535u) | (flags << 16u), splatSeed(getCenter()), 0u, 0u));
 }
 `;
 
-// Every frame, on what's drawn: the element's opacity, then the effects tagged, except that an
-// effect being moved or reshaped (`uEffectLive`) is tested here instead, its tags being stale until
-// it rests and is tagged again. `uSplatTex` holds each element's texel (its alpha scale and its
-// effects), `uEffectTex` the effect data now; `uEffectActive` is the effects enabled
+// Every frame, on what's drawn: a scattering element's gaussians moved, the element's opacity and
+// transition, then the effects tagged, except that an effect being moved or reshaped
+// (`uEffectLive`) is tested here instead, its tags being stale until it rests and is tagged again.
+// `uSplatTex` holds each element's texels, `uEffectTex` the effect data now; `uEffectActive` is the
+// effects enabled
 const renderGlsl = (types: readonly EffectType[]) => /* glsl */ `
-uniform highp sampler2D uSplatTex;
 uniform float uEffectActive;
 uniform float uEffectLive;
+${elementTexGlsl}
 ${effectTexGlsl}
 ${preludeGlsl}
+${transitionGlsl}
 ${opacityGlsl(types)}
-${EMPTY_GLSL}
+${EMPTY_ROTATION_GLSL}
+void modifySplatCenter(inout vec3 center) {
+    uvec4 tag = loadSplatTag();
+    uint element = tag.x & 0xffffu;
+    if (element >= ${MAX_ELEMENTS}u) return;
+    vec4 a = elementVec(element, 0u);
+    if (a.z > 2.5) center += scatterOffset(a, elementVec(element, 1u), tag.y);
+}
 void modifySplatColor(vec3 center, inout vec4 color) {
     uvec4 tag = loadSplatTag();
-    uint element = tag.x;
+    uint element = tag.x & 0xffffu;
     uint candidates = ${(1 << MAX_EFFECTS) - 1}u;
     if (element < ${MAX_ELEMENTS}u) {
-        vec4 e = texelFetch(uSplatTex, ivec2(int(element % ${TEXTURE_WIDTH}u), int(element / ${TEXTURE_WIDTH}u)), 0);
+        vec4 e = elementVec(element, 0u);
         color.a *= e.x;
+        if (e.z > 0.5) color.a *= transitionAlpha(e, elementVec(element, 1u), center, tag.y);
         candidates = uint(e.y);
     }
     uint live = uint(uEffectLive) & candidates;
-    uint bits = tag.y & ~live;
+    uint bits = (tag.x >> 16u) & ~live;
     if (live != 0u) {
         for (int k = 0; k < ${MAX_EFFECTS}; k++) {
             if (((live >> uint(k)) & 1u) != 0u && effectCandidate(k, center)) bits |= 1u << uint(k);
@@ -362,25 +535,40 @@ void modifySplatColor(vec3 center, inout vec4 color) {
 `;
 
 const renderWgsl = (types: readonly EffectType[]) => /* wgsl */ `
-var uSplatTex: texture_2d<f32>;
 uniform uEffectActive: f32;
 uniform uEffectLive: f32;
+${elementTexWgsl}
 ${effectTexWgsl}
 ${preludeWgsl}
+${transitionWgsl}
 ${opacityWgsl(types)}
-${EMPTY_WGSL}
+${EMPTY_ROTATION_WGSL}
+fn modifySplatCenter(center: ptr<function, vec3f>) {
+    let tag = loadSplatTag();
+    let element = tag.x & 0xffffu;
+    if (element >= ${MAX_ELEMENTS}u) {
+        return;
+    }
+    let a = elementVec(element, 0u);
+    if (a.z > 2.5) {
+        *center = *center + scatterOffset(a, elementVec(element, 1u), tag.y);
+    }
+}
 fn modifySplatColor(center: vec3f, color: ptr<function, vec4f>) {
     let tag = loadSplatTag();
-    let element = tag.x;
+    let element = tag.x & 0xffffu;
     var candidates = ${(1 << MAX_EFFECTS) - 1}u;
     var alpha = (*color).a;
     if (element < ${MAX_ELEMENTS}u) {
-        let e = textureLoad(uSplatTex, vec2i(i32(element % ${TEXTURE_WIDTH}u), i32(element / ${TEXTURE_WIDTH}u)), 0);
+        let e = elementVec(element, 0u);
         alpha = alpha * e.x;
+        if (e.z > 0.5) {
+            alpha = alpha * transitionAlpha(e, elementVec(element, 1u), center, tag.y);
+        }
         candidates = u32(e.y);
     }
     let live = u32(uniform.uEffectLive) & candidates;
-    var bits = tag.y & ~live;
+    var bits = (tag.x >> 16u) & ~live;
     if (live != 0u) {
         for (var k = 0u; k < ${MAX_EFFECTS}u; k++) {
             if (((live >> k) & 1u) != 0u && effectCandidate(k, center)) {
@@ -414,6 +602,8 @@ ${preludeWgsl}${opacityWgsl(types)}`;
 export {
     DATA_SIZE,
     EFFECT_VEC4S,
+    ELEMENT_TEXELS,
+    TRANSITION_CODES,
     MAX_EFFECTS,
     MAX_ELEMENTS,
     SHAPE_CODES,
@@ -425,5 +615,6 @@ export {
     copyWgsl,
     directWgsl,
     renderGlsl,
-    renderWgsl
+    renderWgsl,
+    transitionWgsl
 };

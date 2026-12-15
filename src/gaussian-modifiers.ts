@@ -1,6 +1,7 @@
-// Splat opacity and volume effects: one system modifying gaussians (gaussian-modifiers-design.md).
-// Nothing is installed until a splat is shown at an opacity between 0 and 1 or an effect is in
-// use, so a document with neither renders exactly as before.
+// Splat opacity, splat transitions and volume effects: one system modifying gaussians
+// (gaussian-modifiers-design.md). Nothing is installed until a splat is shown at an opacity between
+// 0 and 1 or partway through a transition, or an effect is in use, so a document with none of them
+// renders exactly as before.
 //
 // The engine's renderer draws every splat with one material, so per element and per effect values
 // are looked up by a tag on each gaussian: a copy-stage modifier on each splat writes its element's
@@ -14,7 +15,8 @@
 // RGBA32F textures rather than uniform arrays, whose space WebGL2 guarantees little of.
 //
 // The stochastic renderer reads each file in place and dispatches per file, so it takes the
-// opacity per file (`opacityOf`) and tests the file's effects every frame (`direct`).
+// opacity and transition per file (`opacityOf`, `transitionOf`) and tests the file's effects every
+// frame (`direct`).
 //
 // Scaling each gaussian's alpha isn't a linear fade: where gaussians overlap, coverage holds near
 // solid until the opacity is low. `fadeScale` bends it closer to linear; a per-pixel screen-door,
@@ -27,12 +29,14 @@ import type { EffectType } from './effects/registry';
 import {
     DATA_SIZE,
     EFFECT_VEC4S,
+    ELEMENT_TEXELS,
     MAX_EFFECTS,
     MAX_ELEMENTS,
     SHAPE_CODES,
     SHAPE_VEC4S,
     SHAPES_AT,
     TEXTURE_WIDTH,
+    TRANSITION_CODES,
     fadeScale,
     copyGlsl,
     copyWgsl,
@@ -83,6 +87,23 @@ const upload = (texture: Texture, values: Float32Array) => {
     texture.unlock();
 };
 
+/**
+ * A splat partway through a transition other than a fade, in world units: its type, its progress
+ * 0 to 1 (for a reveal, its front's distance from `origin`), the point a reveal grows from, and its
+ * length (a dissolve's grain, a reveal's softness, a scatter's distance).
+ */
+type SplatTransitionState = {
+    type: keyof typeof TRANSITION_CODES;
+    progress: number;
+    origin: [number, number, number];
+    length: number;
+};
+
+/** A splat entity's transition texels, as the stochastic renderer's projector takes them. */
+type TransitionTexels = { a: Float32Array; b: Float32Array };
+
+const NO_TRANSITION: TransitionTexels = { a: new Float32Array(4), b: new Float32Array(4) };
+
 /** What the stochastic renderer needs to apply effects in its projector. */
 type DirectEffects = {
     /** The projector's effect code and a key naming it; null while no effect acts. */
@@ -112,6 +133,12 @@ class GaussianModifiers {
 
     /** Each splat entity's alpha scale, for the renderer that takes it per file. */
     private byNode = new WeakMap<GraphNode, number>();
+
+    /** Each element's transition texels (type and progress, then origin and length), as shown. */
+    private transitions = new Float32Array(MAX_ELEMENTS * 8);
+
+    /** Each splat entity's transition texels, for the renderer that takes them per file. */
+    private transitionByNode = new WeakMap<GraphNode, TransitionTexels>();
 
     /** Each splat entity's element index, for the effects acting on it. */
     private elementByNode = new WeakMap<GraphNode, number>();
@@ -171,8 +198,8 @@ class GaussianModifiers {
     /** `tagData`, for the copy stage. */
     private tagTex: Texture | null = null;
 
-    /** The element texels, built from `alpha` and `elementEffects`. */
-    private splatTexels = new Float32Array(MAX_ELEMENTS * 4);
+    /** The element texels, built from `alpha`, `elementEffects` and `transitions`. */
+    private splatTexels = new Float32Array(MAX_ELEMENTS * ELEMENT_TEXELS * 4);
 
     /** Called when what's drawn changes, for a renderer whose history must know. */
     onChange: (() => void) | null = null;
@@ -228,6 +255,42 @@ class GaussianModifiers {
         if (index < MAX_ELEMENTS) this.alpha[index] = scale;
         if (this.installed && component) this.attach(index, component);
         if (changed) this.changed();
+    }
+
+    /**
+     * Shows a splat element partway through a transition, or not (a fade is its opacity).
+     *
+     * @param index - Index into `elements.splat`.
+     * @param state - Where its transition is, or null for none under way.
+     * @param component - The element's splat, if it has loaded.
+     */
+    setTransition(index: number, state: SplatTransitionState | null, component: GSplatComponent | null) {
+        if (state) this.install();
+        const a = [0, 0, state ? TRANSITION_CODES[state.type] : 0, state?.progress ?? 0];
+        const b = state ? [...state.origin, state.length] : [0, 0, 0, 0];
+        const node = component?.entity;
+        if (node) {
+            this.transitionByNode.set(node, state ? { a: new Float32Array(a), b: new Float32Array(b) } : NO_TRANSITION);
+            this.elementByNode.set(node, index);
+        }
+        if (index >= MAX_ELEMENTS) return;
+        const at = index * 8;
+        const changed = [...a, ...b].some((v, i) => this.transitions[at + i] !== v);
+        if (!changed) return;
+        this.transitions.set(a, at);
+        this.transitions.set(b, at + 4);
+        if (this.installed && component) this.attach(index, component);
+        this.changed();
+    }
+
+    /**
+     * A splat entity's transition texels; none for one not partway through one.
+     *
+     * @param node - The entity a splat's files belong to.
+     * @returns Its type and progress, then its origin and length.
+     */
+    transitionOf(node: GraphNode) {
+        return this.transitionByNode.get(node) ?? NO_TRANSITION;
     }
 
     /**
@@ -404,8 +467,10 @@ class GaussianModifiers {
         if (this.dirty) {
             this.dirty = false;
             for (let i = 0; i < MAX_ELEMENTS; i++) {
-                this.splatTexels[i * 4] = this.alpha[i];
-                this.splatTexels[i * 4 + 1] = this.elementEffects[i];
+                const at = i * ELEMENT_TEXELS * 4;
+                this.splatTexels.set(this.transitions.subarray(i * 8, i * 8 + 8), at);
+                this.splatTexels[at] = this.alpha[i];
+                this.splatTexels[at + 1] = this.elementEffects[i];
             }
             upload(this.splatTex!, this.splatTexels);
             upload(this.effectTex!, this.data);
@@ -431,7 +496,7 @@ class GaussianModifiers {
     private install() {
         if (this.installed) return;
         this.installed = true;
-        this.splatTex = dataTexture(this.app, 'SplatModifierElements', MAX_ELEMENTS / TEXTURE_WIDTH);
+        this.splatTex = dataTexture(this.app, 'SplatModifierElements', (MAX_ELEMENTS * ELEMENT_TEXELS) / TEXTURE_WIDTH);
         this.effectTex = dataTexture(this.app, 'SplatModifierEffects', Math.ceil(DATA_SIZE / TEXTURE_WIDTH));
         this.tagTex = dataTexture(this.app, 'SplatModifierTags', Math.ceil(DATA_SIZE / TEXTURE_WIDTH));
         upload(this.tagTex, this.tagData);
@@ -466,4 +531,4 @@ class GaussianModifiers {
 }
 
 export { GaussianModifiers };
-export type { DirectEffects };
+export type { DirectEffects, SplatTransitionState, TransitionTexels };

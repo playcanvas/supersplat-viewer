@@ -141,13 +141,48 @@ type Events<E extends string> = Partial<Record<E, Action[]>>;
 // --- elements ---
 
 /**
+ * How a splat appears when it becomes visible; disappearing plays it backwards, and a change
+ * partway through turns back from where it has got to. Lengths are fractions of the splat's own
+ * size, so a transition looks alike on any splat.
+ */
+type SplatTransition = {
+    /**
+     * `fade` fades the whole splat. `dissolve` shows each gaussian at its own moment. `reveal`
+     * grows the splat out from a point behind a soft front. `scatter` flies its gaussians in from
+     * around their places.
+     */
+    type: 'fade' | 'dissolve' | 'reveal' | 'scatter';
+    /** Seconds. 0 switches at once. */
+    duration: number;
+    /** Reveal: the node the front grows out from. Default: the centre of the splat's bounds. */
+    from?: number;
+    /** Reveal: the front's width, as a fraction of the farthest it travels. Default 0.2. */
+    softness?: number;
+    /** Scatter: how far gaussians fly in from, as a fraction of the splat's radius. Default 0.5. */
+    distance?: number;
+    /**
+     * Dissolve: the size of the patches that appear together, as a fraction of the splat's
+     * radius. Default 0: each gaussian at its own moment.
+     */
+    grain?: number;
+};
+
+/**
  * A gaussian splat placed at `node`: `gsplat` indexes `assets.gsplat`. `opacity` (0..1, default 1)
- * scales every gaussian's opacity, and expresses switching, layering, fades and blending.
+ * scales every gaussian's opacity, and expresses partial values, layering and blending; the splat
+ * shows at its opacity times how far its transition has shown it.
  */
 type Splat = Named & {
     node: number;
     gsplat: number;
     opacity?: number;
+    /**
+     * Whether it shows; default true. A value like any other: `set` and tracks write it as 0 or
+     * 1 (0.5 or more is visible), and each change plays `transition`.
+     */
+    visible?: boolean;
+    /** How it appears and disappears. Default: a fade over 0.5 seconds. */
+    transition?: SplatTransition;
 };
 
 /** A camera mode the user can choose. Animation playback is not a user mode. */
@@ -523,6 +558,7 @@ const LOOP_MODES = ['none', 'repeat', 'pingpong'] as const;
 const INTERPOLATIONS = ['step', 'linear', 'spline'] as const;
 const CAMERA_MODES = ['orbit', 'fly', 'walk'] as const;
 const TRANSITION_TYPES = ['blend', 'fade'] as const;
+const SPLAT_TRANSITION_TYPES = ['fade', 'dissolve', 'reveal', 'scatter'] as const;
 const SKYBOX_TYPES = ['image', 'dynamic'] as const;
 const CLOUD_TYPES = ['none', 'flat', 'volumetric'] as const;
 const ASSET_TYPES = ['gsplat', 'image', 'audio', 'mesh', 'voxel'] as const;
@@ -536,7 +572,8 @@ const TARGET_VALUES: Record<string, Map<string, number>> = {
     ]),
     splat: new Map([
         ['opacity', 1],
-        ['time', 1]
+        ['time', 1],
+        ['visible', 1]
     ]),
     sound: new Map([['gain', 1]]),
     effect: new Map([['enabled', 1]]),
@@ -561,7 +598,7 @@ const SETTING_VALUES: Record<string, Map<string, number>> = {
     'rendering.fog': new Map([['distance', 1]])
 };
 // Known values that run from 0 to 1
-const UNIT_VALUES = new Set(['fade', 'opacity', 'gain', 'enabled', 'cloudCoverage']);
+const UNIT_VALUES = new Set(['fade', 'opacity', 'gain', 'enabled', 'visible', 'cloudCoverage']);
 
 // What this viewer supports, for the strict check. Shape validation accepts unknown names so new
 // features are additive; publishing checks against these so an older viewer can't silently drop one
@@ -858,7 +895,20 @@ const validateSplat = (data: unknown, path: string): Splat => {
     assertIndex(obj.node, `${path}.node`);
     assertIndex(obj.gsplat, `${path}.gsplat`);
     if (obj.opacity !== undefined) assertUnit(obj.opacity, `${path}.opacity`);
+    if (obj.visible !== undefined) assertBoolean(obj.visible, `${path}.visible`);
+    if (obj.transition !== undefined) validateSplatTransition(obj.transition, `${path}.transition`);
     return data as Splat;
+};
+
+const validateSplatTransition = (data: unknown, path: string): SplatTransition => {
+    const obj = assertObject(data, path);
+    assertEnum(obj.type, SPLAT_TRANSITION_TYPES, `${path}.type`);
+    assertNonNegative(obj.duration, `${path}.duration`);
+    if (obj.from !== undefined) assertIndex(obj.from, `${path}.from`);
+    if (obj.softness !== undefined) assertPositive(obj.softness, `${path}.softness`);
+    if (obj.distance !== undefined) assertPositive(obj.distance, `${path}.distance`);
+    if (obj.grain !== undefined) assertNonNegative(obj.grain, `${path}.grain`);
+    return data as SplatTransition;
 };
 
 const validateCamera = (data: unknown, path: string): Camera => {
@@ -1240,6 +1290,7 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
     splats.forEach((s, i) => {
         checkNode(s.node, `settings.elements.splat[${i}].node`);
         checkAsset(s.gsplat, 'gsplat', `settings.elements.splat[${i}].gsplat`);
+        if (s.transition?.from !== undefined) checkNode(s.transition.from, `settings.elements.splat[${i}].transition.from`);
     });
     // each camera at a node of its own, as the node's transform is the camera's
     const nodeCamera = new Map<number, number>();
@@ -1534,6 +1585,7 @@ export type {
     Events,
     Elements,
     Splat,
+    SplatTransition,
     CameraMode,
     Range,
     OrbitLimits,

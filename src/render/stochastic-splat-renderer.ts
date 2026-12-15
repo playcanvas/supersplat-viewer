@@ -294,6 +294,9 @@ const STOCHASTIC_MODES = Object.keys(MODE_VARIANTS) as readonly (keyof typeof MO
 // while its 5x5 taps cost about 2.4 ms a frame for two eyes on the Quest
 const STEREO_VARIANT = 'taaMoveMax:64,taaMotion:1';
 
+// a file with no transition under way (shaders/projector.ts)
+const NO_TRANSITION = new Float32Array(4);
+
 type StochasticMode = keyof typeof MODE_VARIANTS;
 
 type StochasticRendererOptions = {
@@ -305,6 +308,8 @@ type StochasticRendererOptions = {
     requestFrame?: () => void;
     // each file's alpha scale, by the entity it belongs to (a splat's opacity); 1 by default
     opacity?: (node: GraphNode) => number;
+    // each file's transition, by the entity it belongs to (gaussian-modifiers.ts); none by default
+    transition?: (node: GraphNode) => { a: Float32Array; b: Float32Array };
     // the effects acting in volumes (gaussian-modifiers.ts): the projector's code for the types in
     // use and a key naming it (null while none acts), each file's effects by the entity it
     // belongs to, a bit each, and their data; none by default
@@ -1016,6 +1021,8 @@ class StochasticSplatRenderer {
 
     private opacityOf: (node: GraphNode) => number;
 
+    private transitionOf: ((node: GraphNode) => { a: Float32Array; b: Float32Array }) | null;
+
     private effects: StochasticRendererOptions['effects'] | null;
 
     // frames left after an opacity or an effect changed: each counts as a changed scene, whose
@@ -1167,6 +1174,7 @@ class StochasticSplatRenderer {
                 this.app.renderNextFrame = true;
             });
         this.opacityOf = options.opacity ?? (() => 1);
+        this.transitionOf = options.transition ?? null;
         this.effects = options.effects ?? null;
         this.modeName = options.mode ?? 'pixel';
         this.modeVariant = MODE_VARIANTS[this.modeName];
@@ -2073,6 +2081,10 @@ class StochasticSplatRenderer {
                     'fileOpacity',
                     group.fileIndex >= 0 ? this.opacityOf(set.files[group.fileIndex].node) : 1
                 );
+                const transition =
+                    group.fileIndex >= 0 ? this.transitionOf?.(set.files[group.fileIndex].node) : undefined;
+                projector.setParameter('fileTransitionA', transition?.a ?? NO_TRANSITION);
+                projector.setParameter('fileTransitionB', transition?.b ?? NO_TRANSITION);
                 if (effects) {
                     // the work-buffer source dispatches every file at once, so takes no effects
                     projector.setParameter(
@@ -2625,6 +2637,8 @@ class StochasticSplatRenderer {
                     new UniformFormat('antiAliasFilterSize', UNIFORMTYPE_FLOAT),
                     new UniformFormat('fileAntiAlias', UNIFORMTYPE_UINT),
                     new UniformFormat('fileOpacity', UNIFORMTYPE_FLOAT),
+                    new UniformFormat('fileTransitionA', UNIFORMTYPE_VEC4),
+                    new UniformFormat('fileTransitionB', UNIFORMTYPE_VEC4),
                     ...(effects
                         ? [
                               new UniformFormat('fileEffects', UNIFORMTYPE_UINT),

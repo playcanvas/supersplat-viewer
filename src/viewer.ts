@@ -43,9 +43,11 @@ import type { Collision } from './collision';
 import { MeshCollision, VoxelCollision } from './collision';
 import { easeOut, nearlyEquals } from './core/math';
 import { DebugPanel } from './debug';
+import { fadeScale } from './effects/shaders';
 import { FrameGate } from './frame-gate';
 import { initFullscreen } from './fullscreen';
 import { GaussianModifiers } from './gaussian-modifiers';
+import type { SplatTransitionState } from './gaussian-modifiers';
 import type { GsafPlayer } from './gsaf/gsaf-player';
 import { TAP_EPSILON } from './input/shared';
 import { InputController } from './input-controller';
@@ -70,6 +72,7 @@ import type {
     PostEffects,
     SceneBounds,
     Skybox,
+    SplatTransition,
     TrackTarget,
     Transition,
     Volume
@@ -287,6 +290,16 @@ type SplatSlot = {
 
 const box = new BoundingBox();
 
+/** How a splat appears and disappears when its element gives no transition. */
+const DEFAULT_SPLAT_TRANSITION: SplatTransition = { type: 'fade', duration: 0.5 };
+
+/**
+ * A splat's visibility as an animation, a `set` or an edit last switched it: on or off, how far
+ * its transition showed it then (0 to 1), and seconds since. `clocked` when the frame clock runs it
+ * on (a `set` or an edit), not a track's time.
+ */
+type Visibility = { on: boolean; from: number; since: number; clocked: boolean };
+
 const tonemapTable: Record<string, number> = {
     linear: TONEMAP_LINEAR,
     filmic: TONEMAP_FILMIC,
@@ -492,6 +505,9 @@ class Viewer {
 
     /** Each splat's opacity an animation or a `set` writes, over its element's. */
     private animatedOpacity = new Map<number, number>();
+
+    /** Each splat's visibility as last switched, over its element's. */
+    private visibility = new Map<number, Visibility>();
 
     /** The volumes the viewer camera is inside, for their `enter` and `exit` events. */
     private volumesInside = new Set<number>();
@@ -805,6 +821,7 @@ class Viewer {
             if (this.player.update(deltaTime)) {
                 app.renderNextFrame = true;
             }
+            this.advanceVisibility(deltaTime);
             if (state.timelineAnimation !== null) {
                 state.animationTime = this.player.time(state.timelineAnimation);
             }
@@ -1323,6 +1340,7 @@ class Viewer {
                     variant: config.variant,
                     requestFrame: () => this.frameGate.request(),
                     opacity: (node) => this.modifiers.opacityOf(node),
+                    transition: (node) => this.modifiers.transitionOf(node),
                     effects: this.modifiers.direct
                 });
             }
@@ -1554,6 +1572,7 @@ class Viewer {
         this.animatedFade.clear();
         this.animatedFov.clear();
         this.animatedOpacity.clear();
+        this.visibility.clear();
         this.modifiers.clearEnabled();
         this.global.app.renderNextFrame = true;
         this.graph.restore();
@@ -2137,6 +2156,19 @@ class Viewer {
         const splatsChanged = !prev || prevElements?.splat !== elements?.splat || prev.assets !== next.assets;
         if (splatsChanged) this.syncSplats();
         if (nodesChanged || splatsChanged) this.placeSplats();
+        // an edit switching a splat's visibility plays its transition
+        if (prevElements?.splat && prevElements.splat !== elements?.splat) {
+            elements?.splat?.forEach((splat, index) => {
+                const was = prevElements.splat?.[index];
+                const on = was?.visible ?? true;
+                if (!was || on === (splat.visible ?? true)) return;
+                // from where the previous document had it, unless something switched it since
+                if (!this.visibility.has(index)) {
+                    this.visibility.set(index, { on, from: on ? 1 : 0, since: Infinity, clocked: false });
+                }
+                this.switchVisible(index, splat.visible ?? true);
+            });
+        }
 
         if (
             prev &&
@@ -2287,6 +2319,8 @@ class Viewer {
             } else if (name === 'opacity') {
                 this.animatedOpacity.set(target.splat, value[0]);
                 this.showOpacity(target.splat);
+            } else if (name === 'visible') {
+                this.switchVisible(target.splat, value[0] >= 0.5, value[1]);
             }
         } else if ('node' in target) {
             this.graph.setAnimated(target.node, name, value);
@@ -2442,13 +2476,110 @@ class Viewer {
         if (this.splatsLanded) this.updateBounds();
     }
 
-    // A splat at the opacity an animation or a `set` wrote, else its element's: hidden at 0 (no
-    // cost), its gaussians' alpha scaled below 1
+    // A splat at the opacity an animation or a `set` wrote, else its element's, times how far its
+    // transition shows it: hidden at 0 (no cost), its gaussians' alpha scaled below 1, and partway
+    // through a transition other than a fade, its gaussians shown as far as the transition has got
     private showOpacity(index: number) {
-        const opacity = this.animatedOpacity.get(index) ?? this.settings.elements?.splat?.[index]?.opacity ?? 1;
+        const element = this.settings.elements?.splat?.[index];
+        const opacity = this.animatedOpacity.get(index) ?? element?.opacity ?? 1;
+        const shown = this.shown(index);
+        const transition = element?.transition ?? DEFAULT_SPLAT_TRANSITION;
         const entity = this.splats[index]?.loaded?.entity ?? null;
-        if (entity) entity.enabled = opacity > 0;
-        this.modifiers.setOpacity(index, opacity, entity?.gsplat ?? null);
+        const partway = shown > 0 && shown < 1 && transition.type !== 'fade';
+        if (entity) entity.enabled = opacity > 0 && shown > 0;
+        const component = entity?.gsplat ?? null;
+        this.modifiers.setOpacity(index, partway ? opacity : opacity * shown, component);
+        this.modifiers.setTransition(
+            index,
+            partway && entity ? this.transitionState(transition, shown, entity) : null,
+            component
+        );
+    }
+
+    // How far a splat's transition shows it, 0 to 1
+    private shown(index: number) {
+        const element = this.settings.elements?.splat?.[index];
+        const state = this.visibility.get(index);
+        if (!state) return element?.visible === false ? 0 : 1;
+        const { duration } = element?.transition ?? DEFAULT_SPLAT_TRANSITION;
+        if (!(duration > 0)) return state.on ? 1 : 0;
+        const p = state.from + ((state.on ? 1 : -1) * state.since) / duration;
+        return Math.max(0, Math.min(1, p));
+    }
+
+    // Switches a splat's visibility, its transition turning back from where it is. A track gives
+    // the seconds since it switched, so a seek shows the moment its clock is at; otherwise it runs
+    // from now on the frame clock
+    private switchVisible(index: number, on: boolean, since?: number) {
+        const state = this.visibility.get(index);
+        const was = state ? state.on : this.settings.elements?.splat?.[index]?.visible !== false;
+        if (state && on === was) {
+            if (since !== undefined) {
+                state.since = since;
+                state.clocked = false;
+            }
+        } else {
+            const switched = on !== was;
+            this.visibility.set(index, {
+                on,
+                from: this.shown(index),
+                since: switched ? (since ?? 0) : Infinity,
+                clocked: since === undefined
+            });
+        }
+        this.showOpacity(index);
+        this.global.app.renderNextFrame = true;
+    }
+
+    // The transitions the frame clock runs, moved on; a splat whose transition moved shown anew
+    private advanceVisibility(deltaTime: number) {
+        this.visibility.forEach((state, index) => {
+            if (!state.clocked) return;
+            const before = this.shown(index);
+            state.since += deltaTime;
+            if (this.shown(index) === before) return;
+            this.showOpacity(index);
+            this.global.app.renderNextFrame = true;
+        });
+    }
+
+    // A transition partway through, in world units. A reveal's front grows from its point (the
+    // splat's centre by default) past the farthest corner of its bounds; the shader jitters each
+    // gaussian's distance by up to a quarter of the softness, which the front's ends allow for
+    private transitionState(transition: SplatTransition, shown: number, entity: Entity): SplatTransitionState {
+        const aabb = entity.gsplat?.customAabb;
+        if (aabb) {
+            box.setFromTransformedAabb(aabb, entity.getWorldTransform());
+        } else {
+            box.center.copy(entity.getPosition());
+            box.halfExtents.set(0, 0, 0);
+        }
+        const radius = box.halfExtents.length();
+        if (transition.type === 'dissolve') {
+            // gaussians one by one thin a splat as alpha does, near solid until few are left, so
+            // the share shown bends as a fade's alpha does; patches cover area as they come
+            const grain = transition.grain ?? 0;
+            return { type: 'dissolve', progress: grain ? shown : fadeScale(shown), origin: [0, 0, 0], length: grain * radius };
+        }
+        if (transition.type === 'scatter') {
+            return { type: 'scatter', progress: shown, origin: [0, 0, 0], length: (transition.distance ?? 0.5) * radius };
+        }
+        const origin = transition.from === undefined ? box.center : this.graph.worldPosition(transition.from);
+        const { center, halfExtents } = box;
+        let reach = 0;
+        for (let corner = 0; corner < 8; corner++) {
+            const x = center.x + (corner & 1 ? 1 : -1) * halfExtents.x - origin.x;
+            const y = center.y + (corner & 2 ? 1 : -1) * halfExtents.y - origin.y;
+            const z = center.z + (corner & 4 ? 1 : -1) * halfExtents.z - origin.z;
+            reach = Math.max(reach, Math.hypot(x, y, z));
+        }
+        const softness = Math.max((transition.softness ?? 0.2) * reach, 1e-3);
+        return {
+            type: 'reveal',
+            progress: shown * (reach + 1.5 * softness) - 0.25 * softness,
+            origin: [origin.x, origin.y, origin.z],
+            length: softness
+        };
     }
 
     /**

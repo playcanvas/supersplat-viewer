@@ -172,6 +172,47 @@ class TrackCurve {
         }
         return result;
     }
+
+    /**
+     * For a value that switches (0.5 or more is on): the seconds since it last switched, at a time
+     * on its animation's clock. A curve between keys is taken as straight.
+     *
+     * @param clockTime - Seconds on the animation's clock.
+     * @param name - The value, one number per key.
+     * @returns Seconds; Infinity when it hasn't switched by then.
+     */
+    sinceSwitch(clockTime: number, name: string) {
+        const t = loopTime(clockTime, this.duration, this.loopMode);
+        const n = this.names.indexOf(name);
+        const offset = this.sizes.slice(0, n).reduce((a, b) => a + b, 0);
+        const { dim } = this;
+        let last = -Infinity;
+        let on: boolean | null = null;
+        for (const { times, points } of this.segments) {
+            for (let k = 0; k < times.length && times[k] <= t; k++) {
+                const v = points[k * dim + offset];
+                if (on !== null && v >= 0.5 !== on) {
+                    // a step or a cut switches at the key; a ramp where it crosses 0.5
+                    const prev = points[(k - 1) * dim + offset];
+                    last =
+                        k === 0 || this.interpolation === 'step'
+                            ? times[k]
+                            : times[k - 1] + ((0.5 - prev) / (v - prev)) * (times[k] - times[k - 1]);
+                }
+                on = v >= 0.5;
+                // the ramp to the next key crossing before t
+                const next = k + 1 < times.length ? points[(k + 1) * dim + offset] : v;
+                if (this.interpolation !== 'step' && k + 1 < times.length && times[k + 1] > t && next >= 0.5 !== on) {
+                    const at = times[k] + ((0.5 - v) / (next - v)) * (times[k + 1] - times[k]);
+                    if (at <= t) {
+                        last = at;
+                        on = !on;
+                    }
+                }
+            }
+        }
+        return Number.isFinite(last) ? t - last : Infinity;
+    }
 }
 
 export type { LoopMode };

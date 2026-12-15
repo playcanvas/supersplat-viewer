@@ -187,6 +187,39 @@ describe('AnimationPlayer', () => {
         });
     });
 
+    describe('a splat’s visible', () => {
+        const visible = (interpolation, times, values) => ({
+            target: { splat: 0 },
+            duration: 4,
+            loopMode: 'none',
+            interpolation,
+            keyframes: { times, values: { visible: values } }
+        });
+
+        it('comes with the seconds since it switched, on seek as in play', () => {
+            const { player, last } = recorder();
+            player.setAnimations([animation({ duration: 4, tracks: [visible('step', [0, 1, 2, 3], [0, 1, 1, 0])] })], true);
+            player.play(0);
+            player.seek(0, 0.5);
+            assert.deepEqual(last('visible'), [0, Infinity], 'not switched by then');
+            player.seek(0, 2.5);
+            assert.deepEqual(last('visible'), [1, 1.5], 'a key with the same value is no switch');
+            player.update(0.75);
+            assert.deepEqual(last('visible'), [0, 0.25]);
+        });
+
+        it('switches a ramp where it crosses 0.5, and a cut at its key', () => {
+            const { player, last } = recorder();
+            const ramp = visible('linear', [0, 2, 2, 4], [0, 1, 0, 0]);
+            player.setAnimations([animation({ duration: 4, tracks: [ramp] })], true);
+            player.play(0);
+            player.seek(0, 1.5);
+            assert.equal(last('visible')[1], 0.5);
+            player.seek(0, 3);
+            assert.deepEqual(last('visible'), [0, 1]);
+        });
+    });
+
     describe('markers', () => {
         const markers = [{ time: 0 }, { time: 1 }, { time: 2 }].map((m) => ({ ...m, actions: [] }));
 

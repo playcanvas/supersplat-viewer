@@ -61,6 +61,11 @@ const passes = (base: number, period: number, from: number, to: number, inclusiv
     for (; e <= to; e += period) out.push(e);
 };
 
+// The numbers a track writes for a value: a splat's `visible` also gives the seconds since it last
+// switched, so its transition shows the moment the clock is at, on seek as in play
+const written = (track: TrackRuntime, name: string, value: number[], clock: number) =>
+    'splat' in track.target && name === 'visible' ? [value[0], track.curve.sinceSwitch(clock, name)] : value;
+
 // Moves `from` toward `to` by a fraction; a quaternion takes the shorter way and stays unit length
 const blend = (from: number[], to: number[], f: number, quaternion: boolean) => {
     const sign = quaternion && from.reduce((dot, v, i) => dot + v * to[i], 0) < 0 ? -1 : 1;
@@ -368,7 +373,7 @@ class AnimationPlayer {
             let offset = 0;
             curve.names.forEach((name, n) => {
                 const size = curve.sizes[n];
-                this.write(track.target, name, result.slice(offset, offset + size));
+                this.write(track.target, name, written(track, name, result.slice(offset, offset + size), clock));
                 offset += size;
             });
         }
@@ -389,7 +394,7 @@ class AnimationPlayer {
                         curve.evaluate(clock, result);
                         evaluated = true;
                     }
-                    this.write(track.target, name, result.slice(offset, offset + size));
+                    this.write(track.target, name, written(track, name, result.slice(offset, offset + size), clock));
                 }
                 offset += size;
             });

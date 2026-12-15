@@ -453,6 +453,58 @@ describe('validateV3', () => {
         })
     );
     expectOk(
+        'a hidden splat with each transition and its settings',
+        mod((s) => {
+            el(s).splat[0].visible = false;
+            el(s).splat[0].transition = { type: 'reveal', duration: 1, from: 2, softness: 0.5 };
+            el(s).splat[1].transition = { type: 'scatter', duration: 0.8, distance: 2 };
+            s.animations[0].tracks.push({
+                target: { splat: 0 },
+                duration: 10,
+                loopMode: 'none',
+                interpolation: 'step',
+                keyframes: { times: [0, 5], values: { visible: [0, 1] } }
+            });
+        })
+    );
+    expectOk(
+        'a dissolve with no grain, and a set showing a splat',
+        mod((s) => {
+            el(s).splat[0].transition = { type: 'dissolve', duration: 0 };
+            s.animations[0].markers = [{ time: 1, actions: [{ action: 'set', target: { splat: 0 }, values: { visible: 1 } }] }];
+        })
+    );
+    expectErr(
+        'a splat transition without a duration',
+        mod((s) => {
+            el(s).splat[0].transition = { type: 'fade' };
+        })
+    );
+    expectErr(
+        'an unknown splat transition',
+        mod((s) => {
+            el(s).splat[0].transition = { type: 'blend', duration: 1 };
+        })
+    );
+    expectErr(
+        'a reveal from a node out of range',
+        mod((s) => {
+            el(s).splat[0].transition = { type: 'reveal', duration: 1, from: 9 };
+        })
+    );
+    expectErr(
+        'a scatter distance of 0',
+        mod((s) => {
+            el(s).splat[0].transition = { type: 'scatter', duration: 1, distance: 0 };
+        })
+    );
+    expectErr(
+        'a visible that is not a boolean',
+        mod((s) => {
+            el(s).splat[0].visible = 1;
+        })
+    );
+    expectOk(
         'a listed camera named by its node',
         mod((s) => {
             delete el(s).camera[0].name;

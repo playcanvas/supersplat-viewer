@@ -209,6 +209,7 @@ export type {
     Events,
     Elements,
     Splat,
+    SplatTransition,
     CameraMode,
     Range,
     OrbitLimits,
