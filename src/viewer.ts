@@ -79,6 +79,7 @@ import type {
     Volume
 } from './settings';
 import { elementName, isLocked } from './settings';
+import { Sounds } from './sounds';
 import type { CaptureOptions, Config, EditHidden, EventSource, Global, XrMode } from './types';
 import { VoxelDebugOverlay } from './voxel-debug-overlay';
 import { initXr } from './xr';
@@ -534,6 +535,9 @@ class Viewer {
     /** Draws each splat's transition, and the effects in volumes. */
     private modifiers: GaussianModifiers;
 
+    /** Plays the document's sounds. */
+    sounds: Sounds;
+
     /** Resolves once the first image skybox has loaded or failed; the reveal waits for it. */
     private skyboxReady: Promise<void> = initialSkyboxReady;
 
@@ -684,6 +688,8 @@ class Viewer {
         );
         this.onDestroy(() => this.modifiers.destroy());
         this.modifiers.onChange = () => this.splatRenderer?.markChanged();
+        this.sounds = new Sounds(resolveAsset, this.graph, global.camera);
+        this.onDestroy(() => this.sounds.destroy());
         this.player = new AnimationPlayer(
             (target, name, value) => this.writeValue(target, name, value),
             (target, name) => this.readValue(target, name)
@@ -871,8 +877,12 @@ class Viewer {
             }
         });
 
-        // the viewer camera entering and leaving volumes, once it is placed for the frame
-        app.on('update', () => this.updateVolumes());
+        // the viewer camera entering and leaving volumes, and hearing the sounds, once it is placed
+        // for the frame
+        app.on('update', () => {
+            this.updateVolumes();
+            this.sounds.update();
+        });
 
         // Render voxel debug overlay; the frame takes the look and fade of the camera the view is
         // through
@@ -894,6 +904,8 @@ class Viewer {
                 for (const index of this.settings.start?.animations ?? []) this.player.play(index);
                 this.syncTimeline();
             }
+            // the sounds start as the experience does; editing, none plays
+            this.sounds.setPlaying(!this.editing);
             state.loaded = true;
 
             // the window.* hooks below are the standalone document's api for the thumbnail
@@ -1431,6 +1443,7 @@ class Viewer {
         const { app, root, state } = this.global;
         root.classList.toggle('sse-editing', editing);
         this.global.events.fire('authoringMode:changed', mode);
+        if (editing) this.sounds.setPlaying(false);
         this.applyPlayingEffects();
         this.applyEditHidden();
         app.renderNextFrame = true;
@@ -1649,6 +1662,7 @@ class Viewer {
         this.animatedFov.clear();
         this.visibility.clear();
         this.modifiers.clearEnabled();
+        this.sounds.clearAnimated();
         this.global.app.renderNextFrame = true;
         this.graph.restore();
         this.animatedSky = {};
@@ -1670,6 +1684,7 @@ class Viewer {
             for (const index of this.settings.start?.animations ?? []) this.player.play(index);
         }
         this.syncTimeline();
+        this.sounds.setPlaying(true);
         this.fading = null;
         this.viewedAnnotation = null;
         this.setLive(this.player.viewCamera ?? this.settings.start?.camera ?? null);
@@ -1836,7 +1851,9 @@ class Viewer {
                   ? inRange(elements?.camera, action.camera)
                   : action.action === 'selectAnnotation'
                     ? inRange(elements?.annotation, action.annotation)
-                    : KNOWN_ACTIONS.has(action.action);
+                    : action.action === 'playSound' || action.action === 'stopSound'
+                      ? inRange(elements?.sound, action.sound)
+                      : KNOWN_ACTIONS.has(action.action);
         if (!runnable) return;
         events.fire('action', action, source);
         switch (action.action) {
@@ -1863,8 +1880,13 @@ class Viewer {
             case 'selectAnnotation':
                 this.selectAnnotation(action.annotation);
                 break;
-            // sounds play with phase 8; `openScene` (until the host's `sceneUrl` resolver) and
-            // `custom` only notify the host
+            case 'playSound':
+                this.sounds.play(action.sound);
+                break;
+            case 'stopSound':
+                this.sounds.stop(action.sound);
+                break;
+            // `openScene` (until the host's `sceneUrl` resolver) and `custom` only notify the host
         }
     }
 
@@ -2301,6 +2323,11 @@ class Viewer {
             this.modifiers.setEffects(elements?.effect ?? [], elements?.volume ?? []);
         }
 
+        // the sounds, and the nodes that place and scale them
+        if (!prev || prevElements?.sound !== elements?.sound || prev.assets !== next.assets || nodesChanged) {
+            this.sounds.apply(next);
+        }
+
         if (!prev || prev.animations !== next.animations || prevElements?.camera !== elements?.camera) {
             const animations = next.animations ?? [];
             const reset = !prev || remap.animations || (prev.animations?.length ?? 0) !== animations.length;
@@ -2445,6 +2472,8 @@ class Viewer {
             this.graph.setAnimated(target.node, name, value);
         } else if ('effect' in target && name === 'enabled') {
             this.modifiers.setEnabled(target.effect, value[0] >= 0.5);
+        } else if ('sound' in target) {
+            this.sounds.setAnimated(target.sound, name, value[0]);
         } else if ('camera' in target && name === 'fade') {
             this.animatedFade.set(target.camera, value[0]);
         } else if ('camera' in target && name === 'fov') {
@@ -2458,7 +2487,6 @@ class Viewer {
                 this.applyFog();
             }
         }
-        // sound gain lands with its phase
     }
 
     // A value as the scene shows it now, for a `set` to move from; null for one the viewer
@@ -2469,6 +2497,10 @@ class Viewer {
             return name === 'time' && sequence ? [sequence.time] : null;
         }
         if ('node' in target) return this.graph.animatedValue(target.node, name);
+        if ('sound' in target) {
+            const value = this.sounds.value(target.sound, name);
+            return value === null ? null : [value];
+        }
         if ('camera' in target) {
             if (name === 'fade') return [this.cameraFade(target.camera)];
             return name === 'fov' ? [this.cameraFov(target.camera)] : null;

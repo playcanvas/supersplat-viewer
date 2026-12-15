@@ -6,6 +6,7 @@ import type { Entity, Vec3 } from 'playcanvas';
 import { loopTime, TrackCurve } from './animation/track-curve';
 import { AUTHORING } from './authoring-key';
 import type { CameraPose, Track } from './settings';
+import type { SoundState } from './sounds';
 import type { EditHidden, ViewerHandle } from './types';
 
 type AuthoringMode = 'edit' | 'play';
@@ -25,6 +26,8 @@ type AuthoringMethods = {
     splatEntity(index: number): Entity | null;
     splatSequence(index: number): SplatSequence | null;
     pick(x: number, y: number): Promise<Vec3 | null>;
+    // a sound's playback, for checks
+    soundState(index: number): SoundState | null;
 };
 
 /** An animated splat sequence (a gsaf file), as a splat `time` track plays it. */
@@ -85,7 +88,7 @@ const setViewPose = (viewer: ViewerHandle, pose: CameraPose, options: { node?: n
 
 /**
  * Edit or play. Editing, the tool places the view with {@link setEditView}, every animation stops
- * with the document's values back, and the built-in controls, sound and the visitor's input are
+ * with the document's values back, and the built-in controls, sounds and the visitor's input are
  * off. The annotations' hotspots show, and selecting one shows its panel without moving the view;
  * the host hears of it through `selectedAnnotation:changed`. Playing starts the experience again as a visitor gets it: the start
  * camera, the start animations from 0, the controls. May be called before the scene loads.

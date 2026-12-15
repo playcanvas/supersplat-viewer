@@ -264,15 +264,17 @@ type Camera = Named & {
 };
 
 /**
- * A sound: `audio` indexes `assets.audio`. A sound with a `distance` is spatial: it sits at its
- * `node` (then required) and is heard up to `distance` away, in the node's units; the viewer picks
- * the falloff. Without a `distance` it is non-spatial. `gain` is its loudness, 0..1, and
- * animatable. `autoplay` starts at the first user gesture.
+ * A sound: `audio` indexes `assets.audio`. A sound with a `distance` is 3D: it sits at its `node`
+ * (then required), heard from where it is and up to `distance` away, in the node's units; the
+ * viewer picks the falloff. Without a `distance` it plays flat, as a backtrack. `gain` is its
+ * loudness, 0..1, and `pitch` its playback rate, 0.25..4 (default 1), both animatable. `autoplay`
+ * starts at the first user gesture.
  */
 type Sound = Named & {
     node?: number;
     audio: number;
     gain: number;
+    pitch?: number;
     loop: boolean;
     autoplay: boolean;
     distance?: number;
@@ -644,7 +646,10 @@ const TARGET_VALUES: Record<string, Map<string, number>> = {
         ['time', 1],
         ['visible', 1]
     ]),
-    sound: new Map([['gain', 1]]),
+    sound: new Map([
+        ['gain', 1],
+        ['pitch', 1]
+    ]),
     effect: new Map([['enabled', 1]]),
     // a node's transform in its parent's space: rotation as a quaternion (x, y, z, w), or a point
     // to look at in its place; scale uniform
@@ -668,6 +673,8 @@ const SETTING_VALUES: Record<string, Map<string, number>> = {
 };
 // Known values that run from 0 to 1
 const UNIT_VALUES = new Set(['fade', 'gain', 'enabled', 'visible', 'cloudCoverage']);
+// A sound's pitch, a playback rate: the range browsers play
+const PITCH_RANGE = [0.25, 4];
 
 // What this viewer supports, for the strict check. Shape validation accepts unknown names so new
 // features are additive; publishing checks against these so an older viewer can't silently drop one
@@ -730,6 +737,14 @@ const assertNonNegative = (value: unknown, path: string): number => {
     return n;
 };
 
+const assertPitch = (value: unknown, path: string): number => {
+    const n = assertNumber(value, path);
+    if (n < PITCH_RANGE[0] || n > PITCH_RANGE[1]) {
+        throw new Error(`${path} must be between ${PITCH_RANGE[0]} and ${PITCH_RANGE[1]}`);
+    }
+    return n;
+};
+
 const assertUnit = (value: unknown, path: string): number => {
     const n = assertNumber(value, path);
     if (n < 0 || n > 1) {
@@ -784,11 +799,12 @@ const validateTrackTarget = (data: unknown, path: string): TrackTarget => {
 const knownValues = (target: TrackTarget) =>
     'setting' in target ? SETTING_VALUES[target.setting] : TARGET_VALUES[Object.keys(target)[0]];
 
-// Values that run from 0 to 1 stay in range
+// Values that run from 0 to 1, and a pitch, stay in range
 const checkUnitValue = (name: string, numbers: number[], path: string) => {
     if (UNIT_VALUES.has(name) && numbers.some((n) => n < 0 || n > 1)) {
         throw new Error(`${path} must be between 0 and 1`);
     }
+    if (name === 'pitch') numbers.forEach((n) => assertPitch(n, path));
 };
 
 const validateRange = (data: unknown, path: string): Range => {
@@ -999,9 +1015,10 @@ const validateSound = (data: unknown, path: string): Sound => {
     if (obj.node !== undefined) assertIndex(obj.node, `${path}.node`);
     assertIndex(obj.audio, `${path}.audio`);
     assertUnit(obj.gain, `${path}.gain`);
+    if (obj.pitch !== undefined) assertPitch(obj.pitch, `${path}.pitch`);
     assertBoolean(obj.loop, `${path}.loop`);
     assertBoolean(obj.autoplay, `${path}.autoplay`);
-    // a distance makes the sound spatial, placed at its node
+    // a distance makes the sound 3D, placed at its node
     if (obj.distance !== undefined) {
         assertPositive(obj.distance, `${path}.distance`);
         assertIndex(obj.node, `${path}.node`);

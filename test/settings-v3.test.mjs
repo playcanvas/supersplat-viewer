@@ -571,6 +571,18 @@ describe('validateV3', () => {
             delete el(s).sound[0].gain;
         })
     );
+    expectOk(
+        'sound pitch',
+        mod((s) => {
+            el(s).sound[0].pitch = 0.5;
+        })
+    );
+    expectErr(
+        'sound pitch below 0.25',
+        mod((s) => {
+            el(s).sound[0].pitch = 0.1;
+        })
+    );
     expectErr(
         'two collisions',
         mod((s) => {
@@ -1094,7 +1106,9 @@ describe('validateV3', () => {
         setOn({ action: 'set', target: { setting: 'background.skybox' }, values: { timeOfDay: 20 } })
     );
     expectOk('set splat time', setOn({ action: 'set', target: { splat: 0 }, values: { time: 2.5 } }));
-    expectStrictErr('set with unknown value', setOn({ action: 'set', target: { sound: 0 }, values: { pitch: 2 } }));
+    expectStrictErr('set with unknown value', setOn({ action: 'set', target: { sound: 0 }, values: { speed: 2 } }));
+    expectOk('set sound pitch', setOn({ action: 'set', target: { sound: 0 }, values: { pitch: 2 } }));
+    expectErr('set sound pitch out of range', setOn({ action: 'set', target: { sound: 0 }, values: { pitch: 8 } }));
     expectOk('setWeight is not v3 (ignored)', setOn({ action: 'setWeight', splat: 99, weight: 5 }));
     expectErr(
         'selectAnnotation out of range',
@@ -1670,10 +1684,10 @@ describe('migration from v2', () => {
         );
     });
 
-    it('turns soundUrl into a non-spatial sound that autoplays once, as v2 played it', () => {
+    it('drops soundUrl', () => {
         const v3 = importSettings(v2({ soundUrl: 'music.mp3' }));
-        assert.deepStrictEqual(v3.assets.audio, [{ url: 'music.mp3' }]);
-        assert.deepStrictEqual(v3.elements.sound, [{ audio: 0, gain: 1, loop: false, autoplay: true }]);
+        assert.strictEqual(v3.assets.audio, undefined);
+        assert.strictEqual(v3.elements.sound, undefined);
     });
 
     it('names the collision table from the url: .glb is a mesh, anything else voxels', () => {

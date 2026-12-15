@@ -292,12 +292,6 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
     if (cameras.length > 0) elements.camera = cameras;
     if (annotations.length > 0) elements.annotation = annotations;
 
-    if (v2.soundUrl) {
-        assets.audio = [{ url: v2.soundUrl }];
-        // the v2 viewer played it once, from the first click
-        elements.sound = [{ audio: 0, gain: 1, loop: false, autoplay: true }];
-    }
-
     if (collisionUrl) {
         if (fileName(collisionUrl).endsWith('.glb')) {
             assets.mesh = [{ url: collisionUrl }];

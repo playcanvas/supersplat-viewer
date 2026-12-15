@@ -560,42 +560,6 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
         );
     }
 
-    // Sound: the first non-spatial one (phase 8 adds spatial and several). `autoplay` starts it
-    // at the first user gesture
-    let disposeAudio: (() => void) | undefined;
-    const soundElement = settings.elements?.sound?.find((s) => s.distance === undefined);
-    const audioAsset = soundElement ? settings.assets.audio?.[soundElement.audio] : undefined;
-    if (soundElement && audioAsset && soundElement.autoplay) {
-        let sound: HTMLAudioElement | null = null;
-        void resolveAsset.resolve(audioAsset.url).then((url) => {
-            if (destroyed) return;
-            sound = new Audio(url);
-            sound.crossOrigin = 'anonymous';
-            sound.loop = soundElement.loop;
-            sound.volume = soundElement.gain;
-        });
-        // an authoring tool editing the scene keeps it quiet; playing again waits for a click
-        let editing = false;
-        const unlock = () => {
-            if (editing) return;
-            void sound?.play();
-            root.removeEventListener('click', unlock, { capture: true });
-        };
-        root.addEventListener('click', unlock, { capture: true });
-        const modeChanged = events.on('authoringMode:changed', (mode: string) => {
-            editing = mode === 'edit';
-            if (!sound) return;
-            sound.pause();
-            sound.currentTime = 0;
-            root.addEventListener('click', unlock, { capture: true });
-        });
-        disposeAudio = () => {
-            root.removeEventListener('click', unlock, { capture: true });
-            modeChanged.off();
-            sound?.pause();
-        };
-    }
-
     // Create the viewer
     const viewer = new Viewer(global, resolveAsset, loadSplat, collisionLoad, remigrate);
     viewer.onDestroy(persistPreferences(events));
@@ -682,7 +646,8 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
             splatEntity: (index: number) => viewer.splatEntity(index),
             splatSequence: (index: number) => viewer.splatSequence(index),
             // the picker is made on load
-            pick: (x: number, y: number) => (viewer.picker ? viewer.picker.pick(x, y) : Promise.resolve(null))
+            pick: (x: number, y: number) => (viewer.picker ? viewer.picker.pick(x, y) : Promise.resolve(null)),
+            soundState: (index: number) => viewer.sounds.state(index)
         }
     });
 
@@ -703,9 +668,6 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
     viewer.onDestroy(disposeCanvas);
     if (disposeUI) {
         viewer.onDestroy(disposeUI);
-    }
-    if (disposeAudio) {
-        viewer.onDestroy(disposeAudio);
     }
 
     return handle;
