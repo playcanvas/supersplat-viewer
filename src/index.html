@@ -128,7 +128,10 @@
                 debug: flag('debug'),
                 lang: param('lang') ?? flags.lang,
                 // the standalone document is the one place the window.* hooks belong
-                exposeGlobals: true
+                exposeGlobals: true,
+                // the host's alone, from its own deep links
+                start: bootstrap.start,
+                annotationContent: bootstrap.annotationHtml ? (index) => bootstrap.annotationHtml[index] : undefined
             };
 
             window.sse = {

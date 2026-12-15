@@ -9,7 +9,8 @@ const vec = new Vec3();
  * - A hotspot: a dom circle with the annotation's number, kept over the annotation's position.
  * `Annotations` tests it against the scene and marks it occluded, which fades it rather than
  * letting the scene cover it pixel by pixel. It stays clickable either way.
- * - An annotation panel that shows title and description text, shared by every annotation.
+ * - An annotation panel that shows title and description text, or the host's content in their
+ * place, shared by every annotation.
  *
  * Styles live in `index.scss`, under `.sse-annotations`.
  */
@@ -36,6 +37,12 @@ export class Annotation extends Script {
      * @attribute
      */
     text: string;
+
+    /**
+     * Its index in `elements.annotation`, by which the host gives its content.
+     * @attribute
+     */
+    index: number;
 
     /**
      * @private
@@ -148,8 +155,13 @@ export class Annotation extends Script {
             // taken over only now, so the tooltip fades out with the previous annotation's text,
             // beside its hotspot; and with no side yet, rather than the one it left it on
             ctx.tooltipOwner = this;
-            ctx.titleDom.textContent = this.title;
-            ctx.textDom.textContent = this.text;
+            // the host's content in place of the title and text, when it gives some
+            const content = ctx.content?.(this.index) ?? null;
+            if (typeof content === 'string') ctx.contentDom.innerHTML = content;
+            else ctx.contentDom.replaceChildren(...(content ? [content] : []));
+            ctx.tooltipDom.classList.toggle('sse-annotation-host', content !== null);
+            ctx.titleDom.textContent = content === null ? this.title : '';
+            ctx.textDom.textContent = content === null ? this.text : '';
             ctx.tooltipDom.classList.remove('sse-arrow-left', 'sse-arrow-right');
         }
 
@@ -275,6 +287,11 @@ class AnnotationContext {
 
     textDom: HTMLDivElement;
 
+    // the host's content, when it gives an annotation some, in place of the title and text
+    contentDom: HTMLDivElement;
+
+    content: ((index: number) => string | Node | null | undefined) | undefined;
+
     activeAnnotation: Annotation | null = null;
 
     // whether the active annotation's tooltip has been revealed: it hides for each camera
@@ -289,10 +306,16 @@ class AnnotationContext {
 
     tooltipOffset: { x: number; y: number } | null = null;
 
-    constructor(canvas: HTMLCanvasElement, camera: Entity, parentDom: HTMLElement) {
+    constructor(
+        canvas: HTMLCanvasElement,
+        camera: Entity,
+        parentDom: HTMLElement,
+        content?: (index: number) => string | Node | null | undefined
+    ) {
         this.parentDom = parentDom;
         this.canvas = canvas;
         this.camera = camera;
+        this.content = content;
 
         this.hotspotsDom = document.createElement('div');
         this.hotspotsDom.className = 'sse-annotation-hotspots';
@@ -309,7 +332,10 @@ class AnnotationContext {
         this.textDom = document.createElement('div');
         this.textDom.className = 'sse-annotation-text';
 
-        this.tooltipDom.append(this.titleDom, this.textDom);
+        this.contentDom = document.createElement('div');
+        this.contentDom.className = 'sse-annotation-content';
+
+        this.tooltipDom.append(this.titleDom, this.textDom, this.contentDom);
         parentDom.appendChild(this.tooltipDom);
     }
 }

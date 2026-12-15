@@ -1,7 +1,7 @@
 import css from '../../public/index.css';
 import html from '../../public/index.html';
 import js from '../../public/index.js';
-import type { ViewerAssets, ViewerFlags } from '../options';
+import type { ViewerAssets, ViewerFlags, ViewerStart } from '../options';
 
 /**
  * Asset urls, settings and flag defaults the embedder supplies to the viewer. The asset urls are the same
@@ -28,6 +28,14 @@ type ViewerBootstrap = Partial<ViewerAssets> & {
      * not among them, as the document always publishes the `window.*` hooks.
      */
     flags?: Omit<ViewerFlags, 'exposeGlobals'>;
+    /** Where the experience starts, as `createViewer`'s `start`: from the host's deep link. */
+    start?: ViewerStart;
+    /**
+     * Html for annotations' panels in place of their title and text, by index in
+     * `elements.annotation`, as `createViewer`'s `annotationContent` gives it; null shows an
+     * annotation's own. Inserted as it is: the host sanitises anything a user wrote.
+     */
+    annotationHtml?: (string | null)[];
 };
 
 /** Options for {@link renderViewerHtml}. */

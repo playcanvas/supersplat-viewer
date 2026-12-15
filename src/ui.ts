@@ -551,7 +551,15 @@ const initUI = (
         annotations?.destroy();
         annotations =
             viewer.annotations.length > 0
-                ? new Annotations(viewer, root, global.camera, getPicker, getCameraProgress, nodeEntity)
+                ? new Annotations(
+                      viewer,
+                      root,
+                      global.camera,
+                      getPicker,
+                      getCameraProgress,
+                      nodeEntity,
+                      global.config.annotationContent
+                  )
                 : null;
     };
     showAnnotations();

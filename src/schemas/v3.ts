@@ -125,8 +125,8 @@ type Action =
     | { action: 'setCamera'; camera: number }
     | { action: 'selectAnnotation'; annotation: number }
     /**
-     * Opens another scene, named by an id the host resolves to a URL (the `sceneUrl` option).
-     * Without a resolver it does nothing but notify the host.
+     * Opens another scene, named by an id the host resolves: the viewer only reports it, as the
+     * `action` event, for the host to follow.
      */
     | { action: 'openScene'; scene: string }
     /** Does nothing in the viewer except notify the host, which can wire `name` to anything. */
@@ -413,12 +413,6 @@ type Annotation = Named & {
      * about the view; Reset still returns to the camera's home. Absent: the camera's home.
      */
     view?: AnnotationView;
-    /**
-     * A link to another scene, shown in the annotation's panel for the user to follow. `scene` is
-     * an id the host resolves to a URL; without a resolver the link is hidden. The format holds no
-     * URLs, so links can't point outside what the host allows.
-     */
-    link?: { scene: string };
     on?: Events<'select' | 'deselect'>;
 };
 
@@ -1120,10 +1114,6 @@ const validateAnnotation = (data: unknown, path: string): Annotation => {
         assertTuple3(view.position, `${path}.view.position`);
         assertTuple3(view.target, `${path}.view.target`);
         if (view.fov !== undefined) assertNumber(view.fov, `${path}.view.fov`);
-    }
-    if (obj.link !== undefined) {
-        const link = assertObject(obj.link, `${path}.link`);
-        assertSceneId(link.scene, `${path}.link.scene`);
     }
     if (obj.on !== undefined) validateEvents(obj.on, `${path}.on`, ANNOTATION_EVENTS);
     return data as Annotation;

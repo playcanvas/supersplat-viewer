@@ -901,12 +901,14 @@ class Viewer {
             // start.animations start together; the vr flag's prompt waits over a still camera, and
             // nothing plays while an authoring tool edits
             if (!(config.noanim || config.vr || this.editing)) {
-                for (const index of this.settings.start?.animations ?? []) this.player.play(index);
+                for (const index of this.startAnimations()) this.player.play(index);
                 this.syncTimeline();
             }
             // the sounds start as the experience does; editing, none plays
             this.sounds.setPlaying(!this.editing);
             state.loaded = true;
+            // the host's annotation is selected from the start, its `select` firing
+            if (!this.editing) this.selectStart();
 
             // the window.* hooks below are the standalone document's api for the thumbnail
             // pipeline and console debugging; an embedded instance keeps them off, since two
@@ -1087,12 +1089,11 @@ class Viewer {
 
             // the start animations take their first pose now, paused until the first frame; the
             // camera starts in the view of the one driving it
-            for (const index of this.editing ? [] : (this.settings.start?.animations ?? [])) {
+            for (const index of this.editing ? [] : this.startAnimations()) {
                 this.player.play(index);
                 this.player.pause(index);
             }
-            // the first live camera: the one a start animation moves, else the start camera
-            this.setLive(this.player.viewCamera ?? this.settings.start?.camera ?? null);
+            this.startLive();
             this.cameraManager = new CameraManager(global, sceneBound, this.liveOf(this.liveCamera), () =>
                 this.livePose()
             );
@@ -1676,19 +1677,63 @@ class Viewer {
     }
 
     // The experience from its start, as the load begins it: the start animations playing from 0,
-    // and the view cut to the camera one of them moves, else the start camera
+    // and the view cut to the host's start, else the camera one of them moves, else the start
+    // camera
     private restart() {
         const { config } = this.global;
         this.resetAnimations();
         if (!(config.noanim || config.vr)) {
-            for (const index of this.settings.start?.animations ?? []) this.player.play(index);
+            for (const index of this.startAnimations()) this.player.play(index);
         }
         this.syncTimeline();
         this.sounds.setPlaying(true);
         this.fading = null;
-        this.viewedAnnotation = null;
-        this.setLive(this.player.viewCamera ?? this.settings.start?.camera ?? null);
+        this.startLive();
         this.cameraManager.restart(this.liveOf(this.liveCamera));
+        this.selectStart();
+    }
+
+    // Where the host starts the experience (the `start` option): the camera it names, or the
+    // annotation it names with that annotation's camera. Nulls for none, or a name matching
+    // nothing; `given` when either matched
+    private hostStart() {
+        const { start } = this.global.config;
+        const { elements } = this.settings;
+        const annotation =
+            start?.annotation === undefined
+                ? -1
+                : (elements?.annotation ?? []).findIndex((a) => a.title === start.annotation);
+        const named =
+            start?.camera === undefined
+                ? -1
+                : (elements?.camera ?? []).findIndex((c) => elementName(this.settings, c) === start.camera);
+        const camera = annotation >= 0 ? (elements!.annotation![annotation].camera ?? -1) : named;
+        return {
+            camera: camera >= 0 ? camera : null,
+            annotation: annotation >= 0 ? annotation : null,
+            given: annotation >= 0 || named >= 0
+        };
+    }
+
+    // The start animations that play: every one, but those moving a camera when the host starts
+    // the experience somewhere of its own, so they don't take the view from there
+    private startAnimations() {
+        const all = this.settings.start?.animations ?? [];
+        return this.hostStart().given ? all.filter((index) => !this.player.drivesView(index)) : all;
+    }
+
+    // The first live camera: the host's, else the one a start animation moves, else the start
+    // camera. The host's annotation is seen from its view
+    private startLive() {
+        const host = this.hostStart();
+        this.viewedAnnotation = host.annotation !== null && host.camera !== null ? host.annotation : null;
+        this.setLive(host.camera ?? this.player.viewCamera ?? this.settings.start?.camera ?? null);
+    }
+
+    // The host's annotation, selected as the experience starts; the view is already at it
+    private selectStart() {
+        const { annotation } = this.hostStart();
+        if (annotation !== null) this.global.state.selectedAnnotation = annotation;
     }
 
     /** Moves the view to a pose in world space, or in the local space of `node`. */
@@ -1886,7 +1931,7 @@ class Viewer {
             case 'stopSound':
                 this.sounds.stop(action.sound);
                 break;
-            // `openScene` (until the host's `sceneUrl` resolver) and `custom` only notify the host
+            // `openScene` and `custom` only notify the host, which follows them
         }
     }
 

@@ -44,7 +44,8 @@ class Annotations {
         camera: Entity,
         getPicker: () => ScenePicker | undefined,
         getCameraProgress: () => number,
-        nodeEntity?: (index: number) => Entity
+        nodeEntity?: (index: number) => Entity,
+        content?: (index: number) => string | Node | null | undefined
     ) {
         const { app, state, events, annotations } = viewer;
         const parentDom = document.createElement('div');
@@ -54,7 +55,7 @@ class Annotations {
         this.parentDom = parentDom;
 
         const canvas = app.graphicsDevice.canvas as HTMLCanvasElement;
-        const context = new AnnotationContext(canvas, camera, parentDom);
+        const context = new AnnotationContext(canvas, camera, parentDom, content);
 
         const parent = new Entity('annotations', app);
         app.root.addChild(parent);
@@ -73,6 +74,7 @@ class Annotations {
             script.label = (i + 1).toString();
             script.title = ann.title;
             script.text = ann.text;
+            script.index = i;
             // at its node's origin, so the node's transform places it
             const node = nodeEntity?.(ann.node) ?? parent;
             node.addChild(entity);
@@ -238,10 +240,12 @@ class Annotations {
         const onPointerMove = (event: PointerEvent) => {
             if (event.buttons) pressMovement += Math.abs(event.movementX) + Math.abs(event.movementY);
         };
-        const onClick = () => {
+        const onClick = (event: MouseEvent) => {
             // consumed, so a later click from the keyboard is not taken for the drag
             const dragged = pressMovement >= TAP_EPSILON;
             pressMovement = 0;
+            // a click in the panel (a link or button in the host's content) is the panel's
+            if (context.tooltipDom.contains(event.target as Node)) return;
             if (!dragged && state.loaded && state.selectedAnnotation !== null) viewer.selectAnnotation(null);
         };
         root.addEventListener('pointerdown', onPointerDown);

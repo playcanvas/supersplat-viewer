@@ -1300,6 +1300,8 @@
         width: 100%;
         height: 100%;
         pointer-events: none;
+        // so the host's content in a panel can be held to the view's height
+        container-type: size;
     }
 
     .sse-annotations * {
@@ -1434,6 +1436,23 @@
                 margin-top: 4px;
             }
 
+            // the host's content, in place of the title and text: as wide as it is up to the
+            // view's width, scrolling when it is taller than the view, and taking the pointer for
+            // its links and buttons
+            &.sse-annotation-host {
+                max-width: calc(100% - 16px);
+                pointer-events: auto;
+            }
+
+            > .sse-annotation-content {
+                max-height: calc(100cqh - 38px);
+                overflow-y: auto;
+
+                &:empty {
+                    display: none;
+                }
+            }
+
             // a title with no text: one line, centred with even padding
             &:has(> .sse-annotation-text:empty) {
                 padding-bottom: 10px;
@@ -1443,8 +1462,8 @@
                 }
             }
 
-            // no title and no text: nothing to show, so no empty panel
-            &:has(> .sse-annotation-title:empty):has(> .sse-annotation-text:empty) {
+            // no title, no text and no content of the host's: nothing to show, so no empty panel
+            &:not(.sse-annotation-host):has(> .sse-annotation-title:empty):has(> .sse-annotation-text:empty) {
                 display: none;
             }
 

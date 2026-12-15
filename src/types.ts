@@ -7,7 +7,7 @@ import type { Entity, EventHandler, AppBase } from 'playcanvas';
 
 import type { CaptureResult } from './capture';
 import type { Localize } from './localization';
-import type { ViewerAssets, ViewerFlags } from './options';
+import type { ViewerAssets, ViewerFlags, ViewerStart } from './options';
 import type { Quality } from './quality';
 import type { Action, Annotation, ExperienceSettings, SceneBounds } from './settings';
 
@@ -57,6 +57,8 @@ type Config = ViewerAssets &
         poster?: HTMLImageElement;
         contents: Promise<Response>;
         onInfo?: (() => void) | false;
+        start?: ViewerStart;
+        annotationContent?: (index: number) => string | Node | null | undefined;
     };
 
 // observable state that can change at runtime

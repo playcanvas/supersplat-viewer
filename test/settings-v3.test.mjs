@@ -102,7 +102,6 @@ describe('validateV3', () => {
                     text: '…',
                     camera: 0,
                     view: { position: [0, 1.5, 0], target: [0, 1, -3], fov: 50 },
-                    link: { scene: 'abc123' },
                     on: { select: [{ action: 'custom', name: 'open-booking' }] }
                 }
             ]
@@ -915,18 +914,6 @@ describe('validateV3', () => {
         'annotation view without target',
         mod((s) => {
             delete el(s).annotation[0].view.target;
-        })
-    );
-    expectErr(
-        'annotation link as a URL string',
-        mod((s) => {
-            el(s).annotation[0].link = 'https://example.com';
-        })
-    );
-    expectErr(
-        'annotation link with empty scene',
-        mod((s) => {
-            el(s).annotation[0].link = { scene: '' };
         })
     );
 

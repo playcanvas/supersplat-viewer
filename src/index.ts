@@ -327,7 +327,9 @@ const resolveConfig = (options: CreateViewerOptions): Config => ({
     debug: options.debug ?? false,
     lang: options.lang,
     exposeGlobals: options.exposeGlobals ?? false,
-    onInfo: options.onInfo
+    onInfo: options.onInfo,
+    start: options.start,
+    annotationContent: options.annotationContent
 });
 
 const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle> => {
@@ -676,7 +678,7 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
 console.log(`SuperSplat Viewer v${appVersion} | Engine v${engineVersion} (${engineRevision})`);
 
 export type { CaptureResult } from './capture';
-export type { CreateViewerOptions, ViewerAssets, ViewerFlags } from './options';
+export type { CreateViewerOptions, ViewerAssets, ViewerFlags, ViewerStart } from './options';
 export type {
     ApplySettingsOptions,
     CaptureOptions,

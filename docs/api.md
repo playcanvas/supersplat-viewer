@@ -40,6 +40,8 @@ instance — except an inline `settings` object, which takes precedence over `?s
 
 The bootstrap's `flags` are the document's defaults for the same switches `createViewer` takes (`ui`, `noanim`, `lang`, `aa`, `budget` and the rest), so a page that should always open in German or paused does not depend on every link carrying `?lang=de&noanim`. URL parameters still win: a switch parameter such as `?noanim` can turn its flag on but not off, while `?hpr` and `?aa` take a value and so work either way. `exposeGlobals` is not a bootstrap flag, as the document always publishes the `window.*` hooks.
 
+The bootstrap's `start` and `annotationHtml` are `createViewer`'s `start` and `annotationContent` as data, for a host that renders the page on its server: where its deep link starts the experience, and html per annotation index for the panels ([Deep links and annotation content](#deep-links-and-annotation-content)). Neither has a URL parameter: the host reads its own URL and decides.
+
 Set both `inlineCss` and `inlineJs` for a single self-contained file, with the splat passed as
 a `data:` URI in `contentUrl` and the settings supplied inline through the bootstrap's
 `settings` object — without an inline settings object the page still fetches `./settings.json`
@@ -208,6 +210,31 @@ else viewer.events.once('loaded:changed', selectFirst);
 Selection switches to orbit and transitions to the annotation's authored camera without changing the animation pause flag. Selecting the same index again navigates again. `selectAnnotation(null)` clears selection while leaving the camera and any transition alone. Commands return immediately and throw before readiness, after destruction, or for an index that is not an integer in range. Clearing an empty annotation list is valid.
 
 With `ui: false`, the same data, selection and camera navigation are available; the host supplies presentation. `state.showAnnotations` controls built-in visibility and does not clear selection, so showing annotations again restores the selected panel. The built-in navigator retains its last title and navigation position after dismissal, greyed out while nothing is selected; clicking it selects that annotation again. Clicking elsewhere inside this viewer clears selection; clicking host controls or another viewer does not.
+
+### Deep links and annotation content
+
+Two options let a host link into an experience and present its annotations its own way. The viewer has no URL format of its own: the host reads its own URL, so its address scheme, which links it allows and what following one does stay the host's.
+
+`start: { camera }` starts the experience at a camera, by its name (its own, else its node's), and `start: { annotation }` at an annotation, by its title: selected from the start, its `select` actions running, with its camera live at its view. Either takes the place of the document's start camera, and start animations that move a camera don't play, so they don't take the view from there; the others do. A name that matches nothing is ignored.
+
+```ts
+const params = new URLSearchParams(location.search);
+const viewer = await createViewer({
+    container,
+    settings,
+    start: { camera: params.get('camera') ?? undefined, annotation: params.get('annotation') ?? undefined }
+});
+```
+
+`annotationContent(index)` gives an annotation's panel content in place of its title and text: html, or a node the host made. It is called as the panel takes an annotation; `null` or `undefined` shows its own title and text. Html is inserted as it is, so sanitise anything a user wrote. The panel keeps the viewer's frame and placement beside the hotspot; it is as wide as the content up to the view's width, scrolls when taller than the view, and takes pointer input, so links and buttons work, and a click in it doesn't deselect the annotation. Following a link is the host's to arrange (a target, or a handler of its own). Ignored when `ui` is `false`.
+
+```ts
+createViewer({
+    container,
+    settings,
+    annotationContent: (index) => renderAnnotation(settings.elements.annotation[index]) // the host's own, sanitised
+});
+```
 
 ### Events and actions
 

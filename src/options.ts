@@ -137,6 +137,18 @@ type ViewerFlags = {
     exposeGlobals?: boolean;
 };
 
+/**
+ * Where the experience starts for this instance, in place of its own start camera: a camera, by
+ * its name (its own, else its node's), or an annotation, by its title, selected from the start
+ * with its camera live at its view. Start animations that move a camera don't play, so they don't
+ * take the view from it; the others do. A name that matches nothing is ignored. For a host's deep
+ * links: the host reads its own url and passes what it names.
+ */
+type ViewerStart = {
+    camera?: string;
+    annotation?: string;
+};
+
 /** Options for `createViewer`. */
 type CreateViewerOptions = ViewerAssets &
     ViewerFlags & {
@@ -172,6 +184,17 @@ type CreateViewerOptions = ViewerAssets &
          * viewer's own info panel never opens. Ignored when {@link ViewerFlags.ui} is `false`.
          */
         onInfo?: (() => void) | false;
+        /** Where the experience starts, in place of its own start camera. */
+        start?: ViewerStart;
+        /**
+         * Content for an annotation's panel in place of its title and text, by its index in
+         * `elements.annotation`: html, or a node the host made. Called each time the panel shows
+         * an annotation; null or undefined shows its title and text. Html is inserted as it is,
+         * so the host sanitises anything a user wrote. The panel takes pointer input, so links and
+         * buttons in it work; following a link is the host's to arrange. Ignored when
+         * {@link ViewerFlags.ui} is `false`.
+         */
+        annotationContent?: (index: number) => string | Node | null | undefined;
     };
 
-export type { CreateViewerOptions, ViewerAssets, ViewerFlags };
+export type { CreateViewerOptions, ViewerAssets, ViewerFlags, ViewerStart };
