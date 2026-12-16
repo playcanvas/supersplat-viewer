@@ -41,7 +41,7 @@ import { Camera } from './cameras/camera';
 import { Capture } from './capture';
 import type { CaptureResult } from './capture';
 import type { Collision } from './collision';
-import { MeshCollision, VoxelCollision } from './collision';
+import { loadVoxelCollision, MeshCollision, VoxelCollision } from './collision';
 import { easeOut, nearlyEquals } from './core/math';
 import { DebugPanel } from './debug';
 import { fadeScale } from './effects/shaders';
@@ -281,6 +281,12 @@ type SplatLoad = {
 /** Loads a splat asset for one element; progress is 0 to 100. */
 type SplatLoader = (asset: GsplatAsset, onProgress: (progress: number) => void) => Promise<SplatLoad>;
 
+/** Where collision comes from: a file's url, and whether it's a mesh (else voxels). */
+type CollisionSource = { url: string; mesh: boolean };
+
+// a collision source as a string, the same for the same file; null for none
+const sourceKey = (source: CollisionSource | null) => (source ? `${source.mesh ? 'mesh' : 'voxel'} ${source.url}` : null);
+
 // One element's splat: which asset it shows, its load, and the load once it has landed
 type SplatSlot = {
     key: string;
@@ -440,6 +446,24 @@ class Viewer {
     /** Collision data, once attached; the visitor's input takes it when it is created. */
     private collision: Collision | null = null;
 
+    /** A host's collision in place of the document's at startup (the bootstrap's url). */
+    private collisionOverride: CollisionSource | null;
+
+    /** The document's collision at startup, which the override stands in for while it's the same. */
+    private startCollision: CollisionSource | null = null;
+
+    /** The collision loaded or loading, as `sourceKey` gives it, or null for none. */
+    private collisionKey: string | null = null;
+
+    /** Collision loaded before the scene could take it, attached once it can. */
+    private collisionReady: Collision | null = null;
+
+    /** Attaches collision data, once the scene is ready for it. */
+    private attachCollision: ((collision: Collision) => void) | null = null;
+
+    /** Undoes the listeners an attached collision added. */
+    private collisionOff: (() => void)[] = [];
+
     picker: ScenePicker;
 
     voxelOverlay: VoxelDebugOverlay | null = null;
@@ -591,13 +615,14 @@ class Viewer {
         global: Global,
         resolveAsset: AssetResolver,
         loadSplat: SplatLoader,
-        collisionLoad: Promise<Collision> | undefined,
+        collisionOverride: CollisionSource | null,
         remigrate: ((inputs: Pick<MigrationInputs, 'gsafDuration' | 'bounds'>) => ExperienceSettings) | null = null
     ) {
         this.global = global;
         this.resolveAsset = resolveAsset;
         this.loadSplat = loadSplat;
         this.remigrate = remigrate;
+        this.collisionOverride = collisionOverride;
 
         const { app, config, events, state, camera, renderer } = global;
         const { graphicsDevice } = app;
@@ -1020,22 +1045,14 @@ class Viewer {
         // themselves: 5.65 MB against 4.28 MB for the coarsest LOD level on a traced scene. So
         // it is kept out of the reveal path below, which would otherwise sit on a blank poster
         // with everything needed to render already in memory. `attachCollision` wires it up
-        // whenever it lands; the two chains can resolve in either order, so whichever is second
-        // performs the attach.
+        // whenever it lands (applySettings loads it, `syncCollision`); the load and the reveal
+        // can finish in either order, so whichever is second performs the attach.
         //
         // Nothing in the opening view depends on it. The scene always starts in `anim` mode, so
         // no collision-dependent controller is entered until the user takes over. Until it
         // attaches, `walkAllowed` stays false so walk mode cannot be entered without the data it
         // needs to place the camera, fly mode has no collision response, and nav targeting falls
         // back to splat depth instead of collision ray hits.
-        let collisionReady: Collision | null = null;
-        let attachCollision: ((collision: Collision) => void) | undefined;
-
-        collisionLoad?.then((collision) => {
-            if (this.destroyed || !collision) return;
-            collisionReady = collision;
-            attachCollision?.(collision);
-        }, ignoreLoadFailure);
 
         // wait for the splats to load: those that fail are left out, and with none the scene
         // never reveals
@@ -1185,7 +1202,7 @@ class Viewer {
             // detection and the voxel/mesh debug overlay availability).
             // walkAllowed = walk mode is offered to the user; requires both
             // collision data and a scene large enough to walk around in.
-            attachCollision = (collision: Collision) => {
+            this.attachCollision = (collision: Collision) => {
                 this.collision = collision;
                 if (this.inputController) this.inputController.collision = collision;
                 this.cameraManager.setCollision(collision);
@@ -1213,25 +1230,32 @@ class Viewer {
                         if (this.voxelOverlay) this.voxelOverlay.enabled = value;
                         app.renderNextFrame = true;
                     };
-                    events.on('collisionOverlayEnabled:changed', setOverlayEnabled);
-                    events.on('xrMode:changed', setOverlayEnabled);
+                    const onOverlay = events.on('collisionOverlayEnabled:changed', setOverlayEnabled);
+                    const onXr = events.on('xrMode:changed', setOverlayEnabled);
+                    this.collisionOff.push(
+                        () => onOverlay.off(),
+                        () => onXr.off()
+                    );
                     state.hasCollisionOverlay = true;
                     setOverlayEnabled();
                 } else if (collision instanceof MeshCollision) {
-                    this.meshOverlay = new MeshDebugOverlay(app, collision, camera);
+                    const overlay = new MeshDebugOverlay(app, collision, camera);
+                    this.meshOverlay = overlay;
+                    overlay.enabled = state.collisionOverlayEnabled;
                     state.hasCollisionOverlay = true;
 
-                    events.on('collisionOverlayEnabled:changed', (value: boolean) => {
-                        this.meshOverlay.enabled = value;
+                    const onOverlay = events.on('collisionOverlayEnabled:changed', (value: boolean) => {
+                        overlay.enabled = value;
                         app.renderNextFrame = true;
                     });
+                    this.collisionOff.push(() => onOverlay.off());
                 }
 
                 app.renderNextFrame = true;
             };
 
             // collision may already have landed while the splats were still streaming
-            if (collisionReady) attachCollision(collisionReady);
+            if (this.collisionReady) this.attachCollision(this.collisionReady);
 
             // the stochastic renderer if it draws now: switched off, it stays made but out
             const drawing = global.quality.stochastic ? this.splatRenderer : null;
@@ -2368,6 +2392,11 @@ class Viewer {
             this.modifiers.setEffects(elements?.effect ?? [], elements?.volume ?? []);
         }
 
+        // the collision: loaded again when the file it comes from changes
+        if (!prev || prevElements?.collision !== elements?.collision || prev.assets !== next.assets) {
+            this.syncCollision(next, !prev);
+        }
+
         // the sounds, and the nodes that place and scale them
         if (!prev || prevElements?.sound !== elements?.sound || prev.assets !== next.assets || nodesChanged) {
             this.sounds.apply(next);
@@ -2382,6 +2411,69 @@ class Viewer {
             if (this.previewing !== null) this.restoreValues();
         }
 
+        app.renderNextFrame = true;
+    }
+
+    // The collision a document asks for: the host's override in place of the document's own while
+    // that is the one it started with
+    private collisionSource(next: ExperienceSettings, first: boolean) {
+        const collision = next.elements?.collision?.[0];
+        const asset = collision
+            ? 'mesh' in collision
+                ? next.assets.mesh?.[collision.mesh]
+                : next.assets.voxel?.[collision.voxel]
+            : undefined;
+        const own: CollisionSource | null = collision && asset ? { url: asset.url, mesh: 'mesh' in collision } : null;
+        if (first) this.startCollision = own;
+        const unchanged = sourceKey(own) === sourceKey(this.startCollision);
+        return this.collisionOverride && unchanged ? this.collisionOverride : own;
+    }
+
+    // Loads the document's collision when it's a different file from the one loaded (or loading),
+    // first detaching that one; a load another has replaced meanwhile is dropped
+    private syncCollision(next: ExperienceSettings, first: boolean) {
+        const source = this.collisionSource(next, first);
+        const key = sourceKey(source);
+        if (key === this.collisionKey) return;
+        this.collisionKey = key;
+        this.detachCollision();
+        if (!source) return;
+        const { app } = this.global;
+        this.resolveAsset
+            .resolve(source.url)
+            .then((url) => (source.mesh ? MeshCollision.fromGlb(app, url) : (loadVoxelCollision(url) as Promise<Collision>)))
+            .then(
+                (collision) => {
+                    if (this.destroyed || this.collisionKey !== key) return;
+                    this.collisionReady = collision;
+                    this.attachCollision?.(collision);
+                },
+                (err: Error) => {
+                    if (this.collisionKey === key) console.warn(`Failed to load ${source.mesh ? 'mesh collision' : 'voxel data'}:`, err);
+                }
+            );
+    }
+
+    // Takes the collision out of everything that uses it: walking needs it, so a camera walking
+    // goes back to the mode it walked from
+    private detachCollision() {
+        this.collisionReady = null;
+        if (!this.collision) return;
+        const { app, events, state } = this.global;
+        if (state.cameraMode === 'walk') events.fire('inputEvent', 'exitWalk');
+        this.collision = null;
+        if (this.inputController) this.inputController.collision = null;
+        this.cameraManager?.setCollision(null);
+        this.xr.setCollision(null);
+        if (this.navCursor) this.navCursor.collision = null;
+        for (const off of this.collisionOff.splice(0)) off();
+        this.voxelOverlay?.destroy();
+        this.voxelOverlay = null;
+        this.meshOverlay?.destroy();
+        this.meshOverlay = null;
+        state.hasCollision = false;
+        state.hasCollisionOverlay = false;
+        state.walkAllowed = false;
         app.renderNextFrame = true;
     }
 
@@ -3105,5 +3197,5 @@ class Viewer {
     }
 }
 
-export type { SplatLoad, SplatLoader };
+export type { CollisionSource, SplatLoad, SplatLoader };
 export { Viewer };

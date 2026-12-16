@@ -692,7 +692,7 @@ const initXr = (global: Global) => {
     return {
         start,
         end,
-        setCollision: (value: Collision) => {
+        setCollision: (value: Collision | null) => {
             collision = value;
             navigation.castRay = castRay;
             target?.destroy();

@@ -15,8 +15,6 @@ import type { TextureHandler, AppBase } from 'playcanvas';
 
 import { App } from './app';
 import { AUTHORING } from './authoring-key';
-import { MeshCollision, loadVoxelCollision } from './collision';
-import type { Collision } from './collision';
 import { observe } from './core/observe';
 import { loadGsaf } from './gsaf/gsaf-player';
 import { initLocalization } from './localization';
@@ -537,33 +535,18 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
         );
     };
 
-    // Collision: the document's, or the bootstrap's url for a v3 document that gives one. The
-    // table it names says mesh or voxels; a bootstrap url says it by extension
-    let collisionLoad: Promise<Collision> | undefined;
-    const collision = settings.elements?.collision?.[0];
-    const collisionAsset = collision
-        ? 'mesh' in collision
-            ? settings.assets.mesh?.[collision.mesh]
-            : settings.assets.voxel?.[collision.voxel]
-        : undefined;
-    const collisionSource = native && config.collisionUrl ? config.collisionUrl : collisionAsset?.url;
-    if (collisionSource) {
-        const mesh =
-            native && config.collisionUrl
-                ? new URL(config.collisionUrl, location.href).pathname.toLowerCase().endsWith('.glb')
-                : 'mesh' in collision;
-        collisionLoad = resolveAsset.resolve(collisionSource).then((url) =>
-            (mesh ? MeshCollision.fromGlb(app, url) : (loadVoxelCollision(url) as Promise<Collision>)).catch(
-                (err: Error): null => {
-                    console.warn(`Failed to load ${mesh ? 'mesh collision' : 'voxel data'}:`, err);
-                    return null;
-                }
-            )
-        );
-    }
+    // Collision is the document's, which the viewer loads as it changes; a bootstrap url stands in
+    // for it in a v3 document that gives one, mesh or voxels by its extension
+    const collisionOverride =
+        native && config.collisionUrl
+            ? {
+                  url: config.collisionUrl,
+                  mesh: new URL(config.collisionUrl, location.href).pathname.toLowerCase().endsWith('.glb')
+              }
+            : null;
 
     // Create the viewer
-    const viewer = new Viewer(global, resolveAsset, loadSplat, collisionLoad, remigrate);
+    const viewer = new Viewer(global, resolveAsset, loadSplat, collisionOverride, remigrate);
     viewer.onDestroy(persistPreferences(events));
     viewer.onDestroy(() => quality.destroy());
     // methods taking an index also take a name, which must match exactly one entry
