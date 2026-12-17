@@ -262,5 +262,7 @@ export {
 
 export { gsplatFormatOf } from './schemas/migrate-v3';
 export { MAX_VOLUME_SHAPES, elementName, isLocked, validateV3 } from './schemas/v3';
+// whether a point is inside a volume's shape, for tools deciding which gaussians a volume holds
+export { shapeContains } from './scene/volume-shape';
 
 export { importSettings, validateSettings };
