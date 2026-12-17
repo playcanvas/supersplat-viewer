@@ -618,8 +618,10 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
             setViewPose: (pose: CameraPose, node?: number, transition?: boolean) =>
                 viewer.setViewPose(pose, node, transition),
             setMode: (mode: 'edit' | 'play') => viewer.setMode(mode),
-            setEditView: (position: ArrayLike<number>, target: ArrayLike<number>, fov: number, reach?: number) =>
-                viewer.setEditView(position, target, fov, reach),
+            setEditView: (position: ArrayLike<number>, target: ArrayLike<number>, fov: number, transition?: boolean) =>
+                viewer.setEditView(position, target, fov, transition),
+            setEditReach: (reach: number) => viewer.setEditReach(reach),
+            releaseEditInput: () => viewer.releaseEditInput(),
             previewAnimation: (index: number | null, time: number, through?: number | null) =>
                 viewer.previewAnimation(index, time, through),
             setViewThrough: (camera: number | null) => viewer.setViewThrough(camera),

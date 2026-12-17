@@ -18,6 +18,11 @@ import type { Global } from './types';
  * trackpad, gamepad) and app-level UX helpers (mode shortcuts, nav
  * interaction, pointer lock, input-mode tracker), and exposes the
  * resulting per-frame `InputFrame` for the camera manager to consume.
+ *
+ * For an authoring tool's view while it edits (`edit`), only the mouse,
+ * keyboard and trackpad move the camera, as they do the visitor's: the
+ * clicks, keys and pointer lock that are the experience's own are the
+ * tool's, and nothing interrupts the experience.
  */
 class InputController {
     moveSpeed = 4;
@@ -47,6 +52,8 @@ class InputController {
 
     private _canvas: HTMLCanvasElement;
 
+    private _edit: boolean;
+
     private _canvasListeners: [string, EventListener][] = [];
 
     private _moveInput = [0, 0];
@@ -69,8 +76,9 @@ class InputController {
         return this._navInteraction.collision;
     }
 
-    constructor(global: Global, picker: ScenePicker) {
+    constructor(global: Global, picker: ScenePicker, edit = false) {
         this._global = global;
+        this._edit = edit;
         this._navInteraction = new NavInteraction(picker);
 
         const { app, events } = global;
@@ -81,7 +89,9 @@ class InputController {
         // handler runs first; otherwise stopImmediatePropagation can't
         // block KeyboardMouseSource from also accumulating the wheel delta.
         this._trackpad.attach(canvas, global);
+        this._keyboardMouse.edit = edit;
         this._keyboardMouse.attach(canvas, global);
+        if (edit) return;
         this._touch.attach(canvas, global);
         this._gamepad.attach(canvas, global);
 
@@ -111,8 +121,18 @@ class InputController {
         });
     }
 
+    /** Lets go of the press the mouse is moving the view with, as a tool's widget takes it. */
+    release() {
+        this._keyboardMouse.release();
+    }
+
     /** Detach every device and helper, and remove the canvas listeners added above. */
     destroy() {
+        if (this._edit) {
+            this._keyboardMouse.detach();
+            this._trackpad.detach();
+            return;
+        }
         this._clearMoveInput();
         this._global.events.off('cameraMode:changed', this._clearMoveInput);
         this._global.events.off('xrMode:changed', this._clearMoveInput);
@@ -152,7 +172,8 @@ class InputController {
             isFly,
             isWalk,
             isFirstPerson,
-            gamingControls: state.gamingControls,
+            // an editing view's fly mode looks around with a drag, never the visitor's mouse look
+            gamingControls: state.gamingControls && !this._edit,
             // Touch must update first so the count is current; the running
             // count is also used by the keyboard-mouse pan flag.
             touchCount: this._touch.touchCount
@@ -160,6 +181,11 @@ class InputController {
 
         // order: touch first (so touchCount in ctx reflects this frame's
         // count delta), then everyone else.
+        if (this._edit) {
+            this._keyboardMouse.update(ctx, this.frame);
+            this._trackpad.update(ctx, this.frame);
+            return;
+        }
         this._touch.update(ctx, this.frame);
         ctx.touchCount = this._touch.touchCount;
         this._keyboardMouse.update(ctx, this.frame);

@@ -19,14 +19,26 @@ type KeyboardInternals = {
     _onKeyUp: (event: KeyboardEvent) => void;
 };
 
+type PointerInternals = {
+    _button: number[];
+    _pointerId: number;
+    _clearButtons: () => void;
+    _onPointerDown: (event: PointerEvent) => void;
+    deltas: { button: { append: (value: number[]) => void } };
+};
+
+// whether a key goes to a field being typed in
+const isTyping = (target: EventTarget | null) =>
+    target instanceof HTMLElement && (target.isContentEditable || target.matches('input, textarea, select'));
+
 // Patch keydown / keyup so meta-key combinations don't leave keys stuck on
 // macOS (the OS swallows keyup for any key released while Cmd is held), and so
 // keydown is turned away while the host has input disabled: the engine source
 // listens on window, so this is the only place a key can be refused.
-const patchKeyboardMeta = (desktopInput: KeyboardInternals, enabled: () => boolean) => {
+const patchKeyboardMeta = (desktopInput: KeyboardInternals, accepts: (event: KeyboardEvent) => boolean) => {
     const origOnKeyDown = desktopInput._onKeyDown;
     desktopInput._onKeyDown = (event: KeyboardEvent) => {
-        if (!enabled()) return;
+        if (!accepts(event)) return;
         if (event.key === 'Meta') {
             desktopInput._keyNow.fill(0);
         } else if (!event.metaKey) {
@@ -45,6 +57,12 @@ const patchKeyboardMeta = (desktopInput: KeyboardInternals, enabled: () => boole
 };
 
 class KeyboardMouseDevice implements InputDevice {
+    /**
+     * For an authoring tool's view while it edits: keys typed into its fields, or taken by its own
+     * controls, don't move the view, nor does a press its widgets took ({@link release}).
+     */
+    edit = false;
+
     moveSpeed = 4;
 
     orbitSpeed = 18;
@@ -96,9 +114,31 @@ class KeyboardMouseDevice implements InputDevice {
 
     attach(canvas: HTMLCanvasElement, global: Global): void {
         this._global = global;
-        patchKeyboardMeta(this._source as unknown as KeyboardInternals, () => global.state.inputEnabled);
+        patchKeyboardMeta(
+            this._source as unknown as KeyboardInternals,
+            (event) => global.state.inputEnabled && !(this.edit && (event.defaultPrevented || isTyping(event.target)))
+        );
+        if (this.edit) {
+            // a press a widget's listener took before this one's
+            const source = this._source as unknown as PointerInternals;
+            const onPointerDown = source._onPointerDown;
+            source._onPointerDown = (event: PointerEvent) => {
+                if (!event.defaultPrevented) onPointerDown(event);
+            };
+        }
         this._source.attach(canvas);
         global.events.on('inputEnabled:changed', this._onInputEnabled);
+    }
+
+    /**
+     * Lets go of the press under way, as when an authoring tool's widget takes it after this has:
+     * the view stops following the pointer until the next press.
+     */
+    release(): void {
+        const source = this._source as unknown as PointerInternals;
+        source._clearButtons();
+        source.deltas.button.append(source._button);
+        source._pointerId = -1;
     }
 
     detach(): void {

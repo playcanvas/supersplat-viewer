@@ -15,7 +15,9 @@ type AuthoringMethods = {
     getViewPose(node?: number): CameraPose;
     setViewPose(pose: CameraPose, node?: number, transition?: boolean): void;
     setMode(mode: AuthoringMode): void;
-    setEditView(position: ArrayLike<number>, target: ArrayLike<number>, fov: number, reach?: number): void;
+    setEditView(position: ArrayLike<number>, target: ArrayLike<number>, fov: number, transition?: boolean): void;
+    setEditReach(reach: number): void;
+    releaseEditInput(): void;
     previewAnimation(index: number | null, time: number, through?: number | null): void;
     setViewThrough(camera: number | null): void;
     setPlayingEffects(effects: readonly number[] | null): void;
@@ -64,8 +66,8 @@ const methods = (viewer: ViewerHandle): AuthoringMethods => {
 };
 
 /**
- * The view's current pose, to set a camera from what the user is looking at. While editing, the
- * view {@link setEditView} placed.
+ * The view's current pose, to set a camera from what the user is looking at, while editing or
+ * playing. Its look-at point is the one orbited.
  *
  * @param viewer - A loaded viewer.
  * @param node - A node to express the pose in its local space, as a camera on that node stores
@@ -87,9 +89,12 @@ const setViewPose = (viewer: ViewerHandle, pose: CameraPose, options: { node?: n
     methods(viewer).setViewPose(pose, options.node, options.transition);
 
 /**
- * Edit or play. Editing, the tool places the view with {@link setEditView}, every animation stops
- * with the document's values back, and the built-in controls, sounds and the visitor's input are
- * off. The annotations' hotspots show, and selecting one shows its panel without moving the view;
+ * Edit or play. Editing, the view orbits and flies under the mouse, keyboard and trackpad as the
+ * visitor's does (the same speeds, smoothing and keys), free of the experience's cameras, limits
+ * and collision, and the tool can place it with {@link setEditView}. Its modes are `orbit` and
+ * `fly`, `state.cameraMode` as while playing: the tool writes it to switch, and the movement keys
+ * in orbit switch to fly. The visitor's clicks, keys and pointer lock are off, every animation
+ * stops with the document's values back, and no sound plays. The annotations' hotspots show, and selecting one shows its panel without moving the view;
  * the host hears of it through `selectedAnnotation:changed`. Playing starts the experience again as a visitor gets it: the start
  * camera, the start animations from 0, the controls. May be called before the scene loads.
  *
@@ -99,22 +104,40 @@ const setViewPose = (viewer: ViewerHandle, pose: CameraPose, options: { node?: n
 const setMode = (viewer: ViewerHandle, mode: AuthoringMode) => methods(viewer).setMode(mode);
 
 /**
- * Places the view while editing.
+ * Places the view while editing, keeping its mode; given before the scene loads or while playing,
+ * it's where editing starts. Editing otherwise comes back to the view as it was left.
  *
  * @param viewer - A viewer.
  * @param position - The eye, world space.
- * @param target - The point looked at, world space.
+ * @param target - The point looked at, and orbited, world space.
  * @param fov - Field of view, degrees.
- * @param reach - A radius about the scene's center that the clipping planes keep in view, so the
- * tool's widgets around the scene are drawn. The scene's own radius when smaller.
+ * @param transition - Glide there, as focusing on something does, rather than cut.
  */
 const setEditView = (
     viewer: ViewerHandle,
     position: ArrayLike<number>,
     target: ArrayLike<number>,
     fov: number,
-    reach?: number
-) => methods(viewer).setEditView(position, target, fov, reach);
+    transition = false
+) => methods(viewer).setEditView(position, target, fov, transition);
+
+/**
+ * Keeps a radius about the scene's center inside the editing view's clipping planes, so the tool's
+ * widgets around the scene are drawn. The scene's own radius when smaller.
+ *
+ * @param viewer - A viewer.
+ * @param reach - The radius, world units.
+ */
+const setEditReach = (viewer: ViewerHandle, reach: number) => methods(viewer).setEditReach(reach);
+
+/**
+ * Lets go of the press moving the editing view, for a tool whose widget (a gizmo's handle) takes
+ * a press the view's controls have already seen. A press whose `pointerdown` a widget's listener
+ * prevented before theirs never reaches them.
+ *
+ * @param viewer - A viewer.
+ */
+const releaseEditInput = (viewer: ViewerHandle) => methods(viewer).releaseEditInput();
 
 /**
  * Shows an animation at a time while editing, for a tool's timeline: every value it writes (splat
@@ -230,7 +253,9 @@ export {
     loopTime,
     pick,
     previewAnimation,
+    releaseEditInput,
     sampleTrack,
+    setEditReach,
     setEditView,
     setMode,
     setEditHidden,

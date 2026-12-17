@@ -37,7 +37,7 @@ import { CameraFadeEffect, usesFade } from './camera-fade';
 import { CameraManager, HANDOVER_DURATION, isWalkAllowed } from './camera-manager';
 import type { Arrival, HomeCamera, LiveCamera } from './camera-manager';
 import type { ViewPose } from './cameras/anim-controller';
-import { Camera } from './cameras/camera';
+import type { Camera } from './cameras/camera';
 import { Capture } from './capture';
 import type { CaptureResult } from './capture';
 import type { Collision } from './collision';
@@ -373,8 +373,8 @@ const anyPostEffectEnabled = (settings: PostEffects): boolean => {
 
 const vec = new Vec3();
 
-// The view an authoring tool places
-const editCamera = new Camera();
+// How long an authoring tool's view glides to a view it is given, seconds
+const EDIT_GLIDE_SECONDS = 0.5;
 
 // post effects with every effect off, for the nofx flag when the dynamic sky still needs a frame
 const disabledPostEffects: PostEffects = {
@@ -429,19 +429,27 @@ class Viewer {
 
     cameraFrame: CameraFrame;
 
-    /** The visitor's input; null while an authoring tool edits the scene. */
+    /** The input moving the camera: the visitor's, or while an authoring tool edits, its view's. */
     inputController: InputController | null = null;
 
     cameraManager: CameraManager;
 
     /**
-     * Whether an authoring tool is editing the scene ({@link setMode}): it places the view, nothing
-     * plays, and the built-in controls and visitor input are off.
+     * Whether an authoring tool is editing the scene ({@link setMode}): the view orbits and flies
+     * freely, nothing plays, and the experience's cameras and the visitor's clicks and keys are off.
      */
     private editing = false;
 
-    /** The view an authoring tool placed, in world space, while editing. */
-    private editView: { position: Vec3; target: Vec3; fov: number; reach: number } | null = null;
+    /**
+     * The editing view, world space: where it was left on playing, or a tool placed it before the
+     * scene loaded; editing goes back to it. With the mode it was in.
+     */
+    private editView: { position: Vec3; target: Vec3; fov: number } | null = null;
+
+    private editMode: 'orbit' | 'fly' = 'orbit';
+
+    /** A radius about the scene's center that the editing view's clipping planes keep in view. */
+    private editReach = 0;
 
     /** Collision data, once attached; the visitor's input takes it when it is created. */
     private collision: Collision | null = null;
@@ -877,19 +885,8 @@ class Viewer {
                 return;
             }
 
-            // an authoring tool places the view while it edits
-            if (this.editing) {
-                const view = this.editView;
-                if (view) {
-                    editCamera.fov = view.fov;
-                    editCamera.look(view.position, view.target);
-                    applyCamera(editCamera, view.reach);
-                }
-                return;
-            }
-
             if (this.inputController && this.cameraManager) {
-                this.advanceArrival(deltaTime);
+                if (!this.editing) this.advanceArrival(deltaTime);
 
                 // update inputs
                 this.inputController.update(deltaTime, this.cameraManager.camera.distance);
@@ -898,7 +895,7 @@ class Viewer {
                 this.cameraManager.update(deltaTime, this.inputController.frame);
 
                 // apply to the camera entity
-                applyCamera(this.cameraManager.camera);
+                applyCamera(this.cameraManager.camera, this.editing ? this.editReach : 0);
             }
         });
 
@@ -1102,7 +1099,7 @@ class Viewer {
             };
             // for development pages (the bench measures pick noise), as splatRenderer:ready
             events.fire('picker:ready', this.picker);
-            if (!this.editing) this.inputController = new InputController(global, this.picker);
+            this.inputController = new InputController(global, this.picker, this.editing);
 
             // the start animations take their first pose now, paused until the first frame; the
             // camera starts in the view of the one driving it
@@ -1122,6 +1119,8 @@ class Viewer {
             // Play from a camera the user moves goes back to the timeline's animation when it moves
             // a camera, else the last one that did
             this.cameraManager.onResume = () => {
+                // the editing view is no animation's
+                if (this.editing) return null;
                 const timeline = state.timelineAnimation;
                 const index = timeline !== null && this.player.drivesView(timeline) ? timeline : this.player.view;
                 const camera = index === null ? null : this.player.camera(index);
@@ -1175,6 +1174,7 @@ class Viewer {
             const timelineChanged = events.on('timelineAnimation:changed', () => this.syncTimeline());
             this.onDestroy(() => timelineChanged.off());
             this.syncTimeline();
+            if (this.editing) this.enterEditView();
             applyCamera(this.cameraManager.camera);
 
             // the first splat is what an object experience grabs
@@ -1205,7 +1205,8 @@ class Viewer {
             this.attachCollision = (collision: Collision) => {
                 this.collision = collision;
                 if (this.inputController) this.inputController.collision = collision;
-                this.cameraManager.setCollision(collision);
+                // the editing view flies through it
+                this.cameraManager.setCollision(this.editing ? null : collision);
                 this.xr.setCollision(collision);
                 if (this.navCursor) {
                     this.navCursor.collision = collision;
@@ -1429,13 +1430,10 @@ class Viewer {
     /** The view's pose: world space, or the local space of `node`. For authoring tools. */
     getViewPose(node?: number): CameraPose {
         this.requireLoaded('getViewPose');
-        // while editing, the view the tool placed
-        const view = this.editing ? this.editView : null;
         const { camera } = this.cameraManager;
-        const position = view ? view.position.clone() : camera.position.clone();
+        const position = camera.position.clone();
         const lookAt = new Vec3();
-        if (view) lookAt.copy(view.target);
-        else camera.calcFocusPoint(lookAt);
+        camera.calcFocusPoint(lookAt);
         if (node !== undefined) {
             const inverse = new Mat4().copy(this.graph.entity(node).getWorldTransform()).invert();
             inverse.transformPoint(position, position);
@@ -1444,17 +1442,17 @@ class Viewer {
         return {
             position: [position.x, position.y, position.z],
             lookAt: [lookAt.x, lookAt.y, lookAt.z],
-            fov: view ? view.fov : camera.fov
+            fov: camera.fov
         };
     }
 
     /**
-     * Edit or play, for authoring tools. Editing, the tool places the view ({@link setEditView}),
-     * every animation stops with the document's values back, and the built-in controls and the
-     * visitor's input are off; the annotations show, and selecting one doesn't move the view.
-     * Playing starts the experience again as a
-     * visitor gets it: the start camera, the start animations from 0, the controls. Takes effect
-     * at once, or when the scene loads.
+     * Edit or play, for authoring tools. Editing, the view orbits and flies as the visitor's does,
+     * free of the experience's cameras, limits and collision, and the tool can place it
+     * ({@link setEditView}); every animation stops with the document's values back, and the
+     * visitor's clicks and keys are off; the annotations show, and selecting one doesn't move the
+     * view. Playing starts the experience again as a visitor gets it: the start camera, the start
+     * animations from 0, the controls. Takes effect at once, or when the scene loads.
      *
      * @param mode - 'edit' or 'play'.
      */
@@ -1474,36 +1472,88 @@ class Viewer {
         app.renderNextFrame = true;
         // before the scene has loaded, the load reads the flag
         if (!this.cameraManager) return;
+        if (!editing) {
+            // editing comes back to the view as it was left
+            this.editView = this.currentView();
+            this.editMode = state.cameraMode === 'fly' ? 'fly' : 'orbit';
+        }
+        this.inputController?.destroy();
+        this.inputController = new InputController(this.global, this.picker, editing);
         if (editing) {
-            this.inputController?.destroy();
-            this.inputController = null;
             state.selectedAnnotation = null;
+            this.fading = null;
             this.resetAnimations();
+            this.cameraManager.setCollision(null);
+            this.enterEditView();
         } else {
-            this.inputController = new InputController(this.global, this.picker);
             if (this.collision) this.inputController.collision = this.collision;
+            this.cameraManager.setCollision(this.collision);
             this.restart();
         }
     }
 
+    // The editing view: a camera with no limits, orbiting and flying, where editing was left (or the
+    // view as it is, the first time)
+    private enterEditView() {
+        this.cameraManager.setCamera(this.editLive(this.editView ?? this.currentView(), this.editMode), null);
+    }
+
+    // The view as it is, world space
+    private currentView() {
+        const { camera } = this.cameraManager;
+        const target = new Vec3();
+        camera.calcFocusPoint(target);
+        return { position: camera.position.clone(), target, fov: camera.fov };
+    }
+
+    // The editing view as a live camera the user moves, in a mode
+    private editLive(view: { position: Vec3; target: Vec3; fov: number }, mode: 'orbit' | 'fly'): LiveCamera {
+        return { home: { ...view, controls: { modes: ['orbit', 'fly'], mode }, scale: 1 }, locked: false };
+    }
+
     /**
-     * Places the view while editing, in world space.
+     * Places the view while editing, in world space, keeping its mode; before the scene loads, or
+     * while playing, it's where editing starts.
      *
      * @param position - The eye.
-     * @param target - The point looked at.
+     * @param target - The point looked at, and orbited.
      * @param fov - Field of view, degrees.
-     * @param reach - A radius about the scene's center that the clipping planes keep in view, for
-     * the tool's widgets around the scene.
+     * @param transition - Glide there rather than cut.
      */
-    setEditView(position: ArrayLike<number>, target: ArrayLike<number>, fov: number, reach = 0): void {
+    setEditView(position: ArrayLike<number>, target: ArrayLike<number>, fov: number, transition = false): void {
         this.requireAlive('setEditView');
-        this.editView = {
+        const view = {
             position: new Vec3(position[0], position[1], position[2]),
             target: new Vec3(target[0], target[1], target[2]),
-            fov,
-            reach
+            fov
         };
+        if (!this.editing || !this.cameraManager) {
+            this.editView = view;
+            return;
+        }
+        const mode = this.global.state.cameraMode === 'fly' ? 'fly' : 'orbit';
+        this.cameraManager.setCamera(
+            this.editLive(view, mode),
+            transition ? { type: 'blend', duration: EDIT_GLIDE_SECONDS } : null
+        );
         this.global.app.renderNextFrame = true;
+    }
+
+    /**
+     * Keeps a radius about the scene's center inside the editing view's clipping planes, for a
+     * tool's widgets around the scene. The scene's own radius when smaller.
+     *
+     * @param reach - The radius, world units.
+     */
+    setEditReach(reach: number): void {
+        this.requireAlive('setEditReach');
+        this.editReach = reach;
+        this.global.app.renderNextFrame = true;
+    }
+
+    /** Lets go of the press moving the editing view, as when a tool's widget takes it. */
+    releaseEditInput(): void {
+        if (this.editing) this.inputController?.release();
     }
 
     /**
@@ -1818,6 +1868,8 @@ class Viewer {
     // Arrives at a camera by a transition: a fade goes dark, cuts at its middle, and comes back;
     // anything else goes live at once
     private arrive(index: number, transition: Transition | null) {
+        // while editing, the view is the tool's; playing starts from the start camera
+        if (this.editing) return;
         this.fading = null;
         if (transition?.type === 'fade' && (transition.duration ?? 0) > 0) {
             this.fading = { camera: index, duration: transition.duration, elapsed: 0 };
@@ -2353,6 +2405,8 @@ class Viewer {
         if (
             prev &&
             this.cameraManager &&
+            // while editing, the view is the tool's; playing starts from the start camera
+            !this.editing &&
             (nodesChanged ||
                 prevElements?.camera !== elements?.camera ||
                 prevElements?.annotation !== elements?.annotation ||
