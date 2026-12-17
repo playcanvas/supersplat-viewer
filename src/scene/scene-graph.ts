@@ -84,7 +84,7 @@ class SceneGraph {
 
     /**
      * Sets a value an animation writes on a node, in place of its transform's: `position`,
-     * `rotation` (a quaternion, x y z w), `lookAt` (a point in the parent's space the node's -Z
+     * `rotation` (Euler degrees, as its transform's), `lookAt` (a point in the parent's space the node's -Z
      * turns to, the parent's +Y up, kept as the node moves) or `scale` (uniform). Unknown values
      * and nodes are ignored.
      *
@@ -100,8 +100,10 @@ class SceneGraph {
             if (this.aims.has(index)) this.aim(index);
         } else if (name === 'rotation') {
             this.aims.delete(index);
-            entity.setLocalRotation(quat.set(value[0], value[1], value[2], value[3]));
+            this.turns.set(index, value.slice(0, 3));
+            entity.setLocalEulerAngles(value[0], value[1], value[2]);
         } else if (name === 'lookAt') {
+            this.turns.delete(index);
             this.aims.set(index, value.slice(0, 3));
             this.aim(index);
         } else if (name === 'scale') {
@@ -114,6 +116,10 @@ class SceneGraph {
 
     // the points animated nodes look at, in their parents' space
     private aims = new Map<number, number[]>();
+
+    // the Euler angles animated nodes are turned to, as written: the entity's own come back
+    // wrapped, which would turn a `set` the wrong way
+    private turns = new Map<number, number[]>();
 
     // turns a node to the point it looks at
     private aim(index: number) {
@@ -174,8 +180,7 @@ class SceneGraph {
             return [p.x, p.y, p.z];
         }
         if (name === 'rotation') {
-            const q = entity.getLocalRotation();
-            return [q.x, q.y, q.z, q.w];
+            return (this.turns.get(index) ?? this.nodes[index]?.transform?.rotation ?? [0, 0, 0]).slice();
         }
         return name === 'scale' ? [entity.getLocalScale().x] : null;
     }
@@ -183,6 +188,7 @@ class SceneGraph {
     /** Puts every node back at its own transform, after animations moved them. */
     restore() {
         this.aims.clear();
+        this.turns.clear();
         this.nodes.forEach((node, i) => this.place(i, node));
         this.app.renderNextFrame = true;
     }

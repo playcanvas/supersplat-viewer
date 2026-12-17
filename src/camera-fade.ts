@@ -1,6 +1,7 @@
 import { CameraFrameEffect, COMPOSESLOT_OUTPUT } from 'playcanvas';
 import type { GraphicsDevice } from 'playcanvas';
 
+import { isKeyed } from './settings';
 import type { ExperienceSettings } from './settings';
 
 // A camera's fade (0 clear, 1 black), a post effect: CameraFrame's compose applies it last, to the
@@ -88,7 +89,7 @@ const usesFade = (settings: ExperienceSettings) => {
     }
     if (
         settings.animations?.some((animation) =>
-            animation.tracks.some((track) => 'camera' in track.target && 'fade' in track.keyframes.values)
+            animation.tracks.some((track) => 'camera' in track.target && isKeyed(track) && 'fade' in track.keyframes.values)
         )
     ) {
         return true;

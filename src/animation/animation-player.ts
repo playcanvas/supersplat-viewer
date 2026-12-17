@@ -1,5 +1,6 @@
-import type { Animation, TrackTarget } from '../settings';
+import type { TrackTarget } from '../settings';
 
+import type { PlayedAnimation as Animation } from './generate-tracks';
 import { loopTime, TrackCurve } from './track-curve';
 
 // Node values that move what the node places: an animation writing them on a camera's node drives
@@ -66,16 +67,9 @@ const passes = (base: number, period: number, from: number, to: number, inclusiv
 const written = (track: TrackRuntime, name: string, value: number[], clock: number) =>
     'splat' in track.target && name === 'visible' ? [value[0], track.curve.sinceSwitch(clock, name)] : value;
 
-// Moves `from` toward `to` by a fraction; a quaternion takes the shorter way and stays unit length
-const blend = (from: number[], to: number[], f: number, quaternion: boolean) => {
-    const sign = quaternion && from.reduce((dot, v, i) => dot + v * to[i], 0) < 0 ? -1 : 1;
-    const out = from.map((v, i) => v + (to[i] * sign - v) * f);
-    if (quaternion) {
-        const length = Math.hypot(...out) || 1;
-        out.forEach((v, i) => (out[i] = v / length));
-    }
-    return out;
-};
+// Moves `from` toward `to` by a fraction, each number on its own: a rotation's Euler angles turn as
+// far as they say
+const blend = (from: number[], to: number[], f: number) => from.map((v, i) => v + (to[i] - v) * f);
 
 /**
  * Plays a document's animations, as `docs/experience-settings-v3.md` §2.5 describes. Each
@@ -347,8 +341,7 @@ class AnimationPlayer {
             if (this.owners.get(tween.key) !== tween.owner) return false;
             tween.elapsed += dt;
             const f = Math.min(1, tween.elapsed / tween.duration);
-            const quaternion = 'node' in tween.target && tween.name === 'rotation';
-            this.write(tween.target, tween.name, blend(tween.from, tween.to, f, quaternion));
+            this.write(tween.target, tween.name, blend(tween.from, tween.to, f));
             advanced = true;
             return f < 1;
         });

@@ -76,9 +76,13 @@ const lookRotation = (direction: Vec3Like, up: Vec3Like = [0, 1, 0]): [number, n
     return [qx / ql, qy / ql, qz / ql, qw / ql];
 };
 
+// How near ±90° about Y the angles about X and Z become undefined, and one stands for both
+const GIMBAL = 1 - 1e-12;
+
 /**
  * A quaternion as Euler angles in degrees, in the engine's order (`Quat.getEulerAngles`), as a
- * node's transform keeps its rotation.
+ * node's transform keeps its rotation. Exact to the gimbal itself: the engine folds anything
+ * within 0.26° of ±90° about Y into it, which a camera looking along X would lose.
  *
  * @param q - A unit quaternion, x y z w.
  * @returns The angles about X, Y and Z.
@@ -87,8 +91,8 @@ const eulerAngles = (q: readonly number[]): [number, number, number] => {
     const [qx, qy, qz, qw] = q;
     const toDeg = 180 / Math.PI;
     const a2 = 2 * (qw * qy - qx * qz);
-    if (a2 <= -0.99999) return [2 * Math.atan2(qx, qw) * toDeg, -90, 0];
-    if (a2 >= 0.99999) return [2 * Math.atan2(qx, qw) * toDeg, 90, 0];
+    if (a2 <= -GIMBAL) return [2 * Math.atan2(qx, qw) * toDeg, -90, 0];
+    if (a2 >= GIMBAL) return [2 * Math.atan2(qx, qw) * toDeg, 90, 0];
     return [
         Math.atan2(2 * (qw * qx + qy * qz), 1 - 2 * (qx * qx + qy * qy)) * toDeg,
         Math.asin(a2) * toDeg,

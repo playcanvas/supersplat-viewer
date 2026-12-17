@@ -1,5 +1,3 @@
-import { createFigure8Track } from '../animation/create-figure8-track';
-import { createRotateTrack } from '../animation/create-rotate-track';
 import { eulerAngles, lookRotation } from '../scene/look-rotation';
 
 import type { AnimTrack as AnimTrackV2, ExperienceSettings as V2 } from './v2';
@@ -47,14 +45,16 @@ type MigrationInputs = {
     /**
      * The splat's bounds in world space (its aabb through the entity transform the v2 viewer
      * gave its format). Without them, a document with no camera takes camera 0 from its first
-     * track's first key, and one with no started track starts no animation: the v2 viewer's
-     * framing camera and orbit or figure-8 animation need the bounds.
+     * track's first key: the v2 viewer's framing camera needs the bounds.
      */
     bounds?: SceneBounds;
 };
 
 // The fov the v2 viewer framed the scene with when the document had no camera
 const DEFAULT_FOV = 85;
+
+// Seconds the v2 viewer's made-up orbit and figure-8 took to go round
+const IDLE_DURATION = 20;
 
 // The v2 viewer's framing camera: looking at the bounds' centre from (2, 1, 2), far enough back
 // for the bounds' half diagonal to fill the fov
@@ -81,12 +81,6 @@ const placeCamera = (pose: CameraPose, node: number): { node: SceneNode; camera:
         camera: { node, fov: pose.fov, focus: Math.hypot(...direction) || 1 }
     };
 };
-
-// Whether a point is inside the bounds, edges included, as the engine's BoundingBox tests it
-const contains = ({ center, halfExtents }: SceneBounds, p: number[]) =>
-    p.every((v, i) => v >= center[i] - halfExtents[i] && v <= center[i] + halfExtents[i]);
-
-const point = (p: number[]) => ({ x: p[0], y: p[1], z: p[2] });
 
 // The name a url or filename ends in, lower case, without a query or fragment
 const fileName = (url: string) => {
@@ -218,30 +212,18 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
     if (cameras.length > 0) start.camera = 0;
 
     // The camera tracks move a locked camera of their own, "Tour", which hands the view to camera
-    // 0 when the user takes over, as the v2 viewer's one camera did. It rests at the first pose
-    // of the animation the scene starts with, else of the first track
-    const madeUp = !gsaf && !(v2.startMode === 'animTrack' && v2.animTracks.length > 0) && !!bounds && poses.length > 0;
+    // 0 when the user takes over, as the v2 viewer's one camera did. Every other v2 scene animated
+    // from its first frame: a camera outside the bounds orbited its target, one inside traced a
+    // small figure-8 (v1.44.0 `camera-manager.ts`). That's an `auto` generated animation, which the
+    // viewer makes as it loads, after the authored ones so their indices hold. The tour rests at
+    // camera 0's pose for it, else at the first pose of the animation the scene starts with, else
+    // of the first track
+    const madeUp = !gsaf && !(v2.startMode === 'animTrack' && v2.animTracks.length > 0) && poses.length > 0;
     const tracks: AnimTrackV2[] = v2.animTracks.slice();
-    let madeUpName = '';
-    if (madeUp) {
-        // Every other v2 scene animated from its first frame: a camera outside the bounds orbits
-        // its target, one inside traces a small figure-8 (v1.44.0 `camera-manager.ts`). The
-        // animation joins the document, after the authored tracks so their indices hold
-        const home = poses[0];
-        const object = !contains(bounds, home.position);
-        tracks.push(
-            (object ? createRotateTrack : createFigure8Track)(point(home.position), point(home.lookAt), home.fov)
-        );
-        madeUpName = object ? 'Orbit' : 'Figure 8';
-    }
-    const startTrack = madeUp
-        ? tracks[tracks.length - 1]
-        : !gsaf && v2.startMode === 'animTrack'
-          ? tracks[0]
-          : undefined;
-    const restTrack = [startTrack, ...tracks].find((t) => t && t.keyframes.times.length > 0);
+    const startTrack = !gsaf && v2.startMode === 'animTrack' ? tracks[0] : undefined;
+    const restTrack = madeUp ? undefined : [startTrack, ...tracks].find((t) => t && t.keyframes.times.length > 0);
     let tour: { node: number; camera: number } | null = null;
-    if (cameras.length > 0 && tracks.length > 0) {
+    if (cameras.length > 0 && (tracks.length > 0 || madeUp)) {
         const keyed = restTrack?.keyframes.values;
         const pose: CameraPose = keyed
             ? {
@@ -303,7 +285,15 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
     }
 
     const animations = tour ? tracks.map((track) => migrateAnimTrack(track, tour)) : [];
-    if (madeUp && tour) animations[animations.length - 1].name = madeUpName;
+    if (madeUp && tour) {
+        animations.push({
+            name: 'Idle',
+            controllable: true,
+            duration: IDLE_DURATION,
+            loopMode: 'repeat',
+            tracks: [{ target: { node: tour.node }, generate: 'auto', duration: IDLE_DURATION, loopMode: 'repeat' }]
+        });
+    }
 
     // an animated GSAF plays its sequence on a controllable animation of its own, after the
     // camera tracks so their indices hold. The v2 viewer never animated the camera of GSAF
@@ -338,7 +328,7 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
     }
 
     // the v2 viewer offered only the animation it played: the others stay in the document, not
-    // controllable, so the timeline lists just that one. Still undecided without the bounds
+    // controllable, so the timeline lists just that one. With none started, each stays controllable
     if (start.timeline !== undefined || gsaf) {
         animations.forEach((animation, i) => {
             animation.controllable = i === start.timeline;

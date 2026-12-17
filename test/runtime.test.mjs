@@ -324,15 +324,12 @@ describe('AnimationPlayer', () => {
             assert.deepEqual(last('gain'), [0.5]);
         });
 
-        it('turns a quaternion the shorter way, keeping it unit length', () => {
-            const { player, last } = recorder(() => [0, 0, 0, 1]);
-            const half = Math.SQRT1_2;
-            // the same rotation as [0, half, 0, half], given the long way round
-            player.set({ node: 0 }, { rotation: [0, -half, 0, -half] }, 1);
+        it('turns a rotation each angle as far as it says', () => {
+            const { player, last } = recorder(() => [0, 10, 0]);
+            // 10° to 350° is 340° on, not 20° back
+            player.set({ node: 0 }, { rotation: [0, 350, 0] }, 1);
             player.update(0.5);
-            const q = last('rotation');
-            assert.ok(Math.abs(Math.hypot(...q) - 1) < 1e-9);
-            assert.ok(q[1] > 0 && q[3] > 0, JSON.stringify(q));
+            assert.deepEqual(last('rotation'), [0, 180, 0]);
         });
 
         it('is the newest writer: an animation writing the value stops until it restarts', () => {
@@ -379,7 +376,7 @@ describe('AnimationPlayer', () => {
                 duration: 1,
                 loopMode: 'none',
                 interpolation: 'linear',
-                keyframes: { times: [0, 1], values: { rotation: [0, 0, 0, 1, 0, 0, 0, 1] } }
+                keyframes: { times: [0, 1], values: { rotation: [0, 0, 0, 0, 0, 0] } }
             };
             player.setAnimations([animation({ tracks: [turn] })], true);
             player.play(0);

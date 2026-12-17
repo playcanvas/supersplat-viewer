@@ -421,8 +421,9 @@ type Annotation = Named & {
 /**
  * Keyframed values on one target. Value names are relative to the target (`fov` and `fade` on a
  * camera; `visible` (0 or 1) and `time` on a splat; `gain` on a sound; `enabled` on an effect;
- * `position`, `rotation` (a quaternion, x y z w) and `scale` (uniform) on a node, in its parent's
- * space, in place of its `transform`, or `lookAt` in place of `rotation`: a point in the parent's
+ * `position`, `rotation` (Euler degrees, as its `transform`'s, interpolated each angle on its own,
+ * so a key 360 on turns once round) and `scale` (uniform) on a node, in its parent's space, in
+ * place of its `transform`, or `lookAt` in place of `rotation`: a point in the parent's
  * space the node's -Z turns to, the parent's +Y up; `timeOfDay` on `background.skybox`). A camera
  * moves with its node. The viewer ignores targets and values it doesn't know. All
  * times are in seconds, as in glTF. Keyframe times are non-decreasing and within `duration`; two
@@ -452,10 +453,27 @@ type Marker = {
 };
 
 /**
+ * A camera path the viewer makes, in place of keys, for the camera on the target node (a locked
+ * one): from where the camera rests and, for `auto`, the splats' bounds, so the viewer can change
+ * how it's made and every document asking for it follows. `rotate` orbits the camera's focus
+ * point, `figure8` traces a small figure 8 about where it is, and `auto` chooses as the viewer
+ * does for a scene with no animation (rotate from outside the splats' bounds, else the figure 8).
+ * It writes the node's `position` and `lookAt`, going round once per `duration`, which `loopMode`
+ * maps the animation's clock onto as a keyed track's does.
+ */
+type GeneratedTrack = {
+    target: { node: number };
+    generate: 'auto' | 'rotate' | 'figure8';
+    /** Seconds: once round. */
+    duration: number;
+    loopMode: 'none' | 'repeat' | 'pingpong';
+};
+
+/**
  * Tracks played together on one clock. `duration` (seconds) and `loopMode` drive that clock; each
- * track maps clock time onto its own curve. No two tracks write the same value on the same target.
- * `end` fires when a non-looping animation finishes; `interrupt` when the user takes the camera
- * from it.
+ * track maps clock time onto its own curve, keyed or generated. No two tracks write the same value
+ * on the same target. `end` fires when a non-looping animation finishes; `interrupt` when the user
+ * takes the camera from it.
  */
 type Animation = Named & {
     /**
@@ -468,7 +486,7 @@ type Animation = Named & {
     loopMode: 'none' | 'repeat' | 'pingpong';
     /** Frames a second its keys were authored on, for editors to show and snap to; playback ignores it. */
     frameRate?: number;
-    tracks: Track[];
+    tracks: (Track | GeneratedTrack)[];
     markers?: Marker[];
     on?: Events<'end' | 'interrupt'>;
 };
@@ -571,8 +589,9 @@ type Skybox = ImageSkybox | DynamicSkybox;
  */
 type Start = {
     /**
-     * An index into `elements.camera`: the first live camera, unless a start animation moves
-     * another. Required when the scene has a splat, so the opening view never depends on bounds.
+     * An index into `elements.camera`: the first live camera. Animations move cameras but never
+     * make one live: to open on a tour, start on its locked camera. Required when the scene has a
+     * splat, so the opening view never depends on bounds.
      */
     camera?: number;
     /** Indices into `animations`, started together on load; order doesn't matter. */
@@ -620,6 +639,14 @@ type ExperienceSettingsV3 = {
 
 const TONEMAPPING = ['linear', 'filmic', 'hejl', 'aces', 'aces2', 'neutral'] as const;
 const LOOP_MODES = ['none', 'repeat', 'pingpong'] as const;
+const GENERATED_PATHS = ['auto', 'rotate', 'figure8'] as const;
+
+/** Whether a track is keyed, not generated. */
+const isKeyed = (track: Track | GeneratedTrack): track is Track => !('generate' in track);
+
+// The values a track writes on its target: its keys', or a generated path's
+const trackValues = (track: Track | GeneratedTrack) =>
+    isKeyed(track) ? Object.keys(track.keyframes.values) : ['position', 'lookAt'];
 const INTERPOLATIONS = ['step', 'linear', 'spline'] as const;
 const CAMERA_MODES = ['orbit', 'fly', 'walk'] as const;
 const TRANSITION_TYPES = ['blend', 'fade'] as const;
@@ -645,11 +672,11 @@ const TARGET_VALUES: Record<string, Map<string, number>> = {
         ['pitch', 1]
     ]),
     effect: new Map([['enabled', 1]]),
-    // a node's transform in its parent's space: rotation as a quaternion (x, y, z, w), or a point
-    // to look at in its place; scale uniform
+    // a node's transform in its parent's space: rotation as Euler degrees, as its transform's, or a
+    // point to look at in its place; scale uniform
     node: new Map([
         ['position', 3],
-        ['rotation', 4],
+        ['rotation', 3],
         ['lookAt', 3],
         ['scale', 1]
     ])
@@ -1119,8 +1146,17 @@ const validateAnnotation = (data: unknown, path: string): Annotation => {
     return data as Annotation;
 };
 
-const validateTrack = (data: unknown, path: string): Track => {
+const validateTrack = (data: unknown, path: string): Track | GeneratedTrack => {
     const obj = assertObject(data, path);
+    if (obj.generate !== undefined) {
+        const target = validateTrackTarget(obj.target, `${path}.target`);
+        if (!('node' in target)) throw new Error(`${path}.target must be a node: a generated path moves a camera's node`);
+        assertEnum(obj.generate, GENERATED_PATHS, `${path}.generate`);
+        assertPositive(obj.duration, `${path}.duration`);
+        assertEnum(obj.loopMode, LOOP_MODES, `${path}.loopMode`);
+        if (obj.keyframes !== undefined) throw new Error(`${path} is generated, so has no keyframes`);
+        return data as GeneratedTrack;
+    }
     const target = validateTrackTarget(obj.target, `${path}.target`);
     const duration = assertPositive(obj.duration, `${path}.duration`);
     assertEnum(obj.loopMode, LOOP_MODES, `${path}.loopMode`);
@@ -1192,8 +1228,8 @@ const validateAnimation = (data: unknown, path: string): Animation => {
 
     // tracks start together, so two writing the same value can't be ordered: reject them
     const written = new Map<string, number>();
-    (obj.tracks as Track[]).forEach((track, j) => {
-        Object.keys(track.keyframes.values).forEach((name) => {
+    (obj.tracks as (Track | GeneratedTrack)[]).forEach((track, j) => {
+        trackValues(track).forEach((name) => {
             const key = `${JSON.stringify(track.target)} ${writtenName(track.target, name)}`;
             if (written.has(key)) {
                 throw new Error(
@@ -1530,10 +1566,10 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
             const t = track.target;
             checkTarget(t, `${ap}.tracks[${j}].target`);
             const camera = 'node' in t ? nodeCamera.get(t.node) : undefined;
-            if (
-                camera !== undefined &&
-                Object.keys(track.keyframes.values).some((name) => NODE_PLACE_VALUES.includes(name))
-            ) {
+            if (!isKeyed(track) && camera === undefined) {
+                throw new Error(`${ap}.tracks[${j}] generates a camera path on a node that places no camera`);
+            }
+            if (camera !== undefined && trackValues(track).some((name) => NODE_PLACE_VALUES.includes(name))) {
                 if (!isLocked(cameras[camera])) {
                     throw new Error(
                         `${ap}.tracks[${j}] moves camera ${camera}, which the user moves: lock it (controls.modes: [])`
@@ -1633,7 +1669,7 @@ const checkSupported = (settings: ExperienceSettingsV3) => {
     (settings.animations ?? []).forEach((animation, i) => {
         const ap = `settings.animations[${i}]`;
         animation.tracks.forEach((track, j) =>
-            checkTarget(track.target, Object.keys(track.keyframes.values), `${ap}.tracks[${j}]`)
+            checkTarget(track.target, trackValues(track), `${ap}.tracks[${j}]`)
         );
         (animation.markers ?? []).forEach((m, j) => checkActions(m.actions, `${ap}.markers[${j}].actions`));
         checkEvents(animation.on, ANIMATION_EVENTS, `${ap}.on`);
@@ -1680,7 +1716,7 @@ const validateV3 = (data: unknown, options: { strict?: boolean } = {}): Experien
     return settings;
 };
 
-export { MAX_VOLUME_SHAPES, elementName, isLocked, validateV3 };
+export { MAX_VOLUME_SHAPES, elementName, isKeyed, isLocked, validateV3 };
 export type {
     Vec3,
     Named,
@@ -1712,6 +1748,7 @@ export type {
     AnnotationView,
     TrackTarget,
     Track,
+    GeneratedTrack,
     Marker,
     Animation,
     PostEffects,

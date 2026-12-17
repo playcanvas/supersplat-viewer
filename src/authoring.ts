@@ -3,6 +3,7 @@
 
 import type { Entity, Vec3 } from 'playcanvas';
 
+import { generatedTrack, playedAnimation, playedAnimations } from './animation/generate-tracks';
 import { loopTime, TrackCurve } from './animation/track-curve';
 import { AUTHORING } from './authoring-key';
 import type { CameraPose, Track } from './settings';
@@ -245,13 +246,17 @@ const sampleTrack = (track: Track, times: readonly number[]): Record<string, num
     });
 };
 
+export type { PlayedAnimation } from './animation/generate-tracks';
 export type { AuthoringMode, EditHidden, EditorScene, SplatSequence };
 export {
+    generatedTrack,
     getEditorScene,
     getSplatSequence,
     getViewPose,
     loopTime,
     pick,
+    playedAnimation,
+    playedAnimations,
     previewAnimation,
     releaseEditInput,
     sampleTrack,

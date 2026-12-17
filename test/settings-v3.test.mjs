@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 
 // Tests run against the built artifact. Run `npm run build` first (`npm test` does both).
-import { sampleTrack } from '../dist/authoring.js';
+import { generatedTrack, sampleTrack } from '../dist/authoring.js';
 import { gsplatFormatOf, importSettings, validateSettings, validateV3 } from '../dist/settings.js';
 
 // The v3 schema's shape, reference and strict checks, case by case, ending with the spec's own
@@ -1249,7 +1249,7 @@ describe('validateV3', () => {
         target: { node: 1 },
         keyframes: {
             times: [0, 10],
-            values: { position: [0, 0, 0, 1, 2, 3], rotation: [0, 0, 0, 1, 0, 0.7071, 0, 0.7071], scale: [1, 2] }
+            values: { position: [0, 0, 0, 1, 2, 3], rotation: [0, 0, 0, 0, 90, 0], scale: [1, 2] }
         }
     };
     expectOk('a node transform track, strict', withTracks([nodeTrack]), true);
@@ -1258,17 +1258,17 @@ describe('validateV3', () => {
         withTracks([
             {
                 ...nodeTrack,
-                keyframes: { times: [0], values: { rotation: [0, 0, 0, 1], lookAt: [0, 0, -1] } }
+                keyframes: { times: [0], values: { rotation: [0, 0, 0], lookAt: [0, 0, -1] } }
             }
         ])
     );
     expectErr(
         'rotation and lookAt on one node from two tracks',
-        withTracks([{ ...nodeTrack, target: { node: 2 }, keyframes: { times: [0], values: { rotation: [0, 0, 0, 1] } } }])
+        withTracks([{ ...nodeTrack, target: { node: 2 }, keyframes: { times: [0], values: { rotation: [0, 0, 0] } } }])
     );
     expectErr(
-        'a node rotation that is not a quaternion',
-        withTracks([{ ...nodeTrack, keyframes: { times: [0, 10], values: { rotation: [0, 0, 0, 0, 90, 0] } } }])
+        'a node rotation that is not three Euler angles',
+        withTracks([{ ...nodeTrack, keyframes: { times: [0, 10], values: { rotation: [0, 0, 0, 1, 0, 90, 0, 1] } } }])
     );
     expectErr('a node target out of range', withTracks([{ ...nodeTrack, target: { node: 9 } }]));
     expectStrictErr(
@@ -1582,10 +1582,22 @@ describe('migration from v2', () => {
             `${JSON.stringify(actual)} is not ${JSON.stringify(expected)}`
         );
 
+    it('keeps the aim of a camera looking nearly along X, within the engine\'s gimbal fold', () => {
+        // 066b582a's: 0.2° from looking straight along -X, which getEulerAngles would fold into 90°
+        const initial = {
+            position: [9.969188690185547, 3.4449944496154785, 0.8302668333053589],
+            target: [-4.196501414110719, 4.634531040102908, 0.7808039301073293],
+            fov: 110
+        };
+        const v3 = importSettings(v2({ cameras: [{ initial }] }));
+        near(placeOf(v3, 0).lookAt, initial.target);
+    });
+
     it('puts everything under one top-level node with no transform, each camera on a child', () => {
         const v3 = importSettings(v2(), { contentUrl: 'scene/lod-meta.json' });
-        assert.deepStrictEqual(v3.nodes[0], { children: [1] });
-        assert.strictEqual(v3.nodes.length, 2);
+        // camera 0's, and the tour's that its idle animation moves
+        assert.deepStrictEqual(v3.nodes[0], { children: [1, 2] });
+        assert.strictEqual(v3.nodes.length, 3);
         assert.deepStrictEqual(v3.elements.splat, [{ node: 0, gsplat: 0 }]);
         assert.deepStrictEqual(v3.assets.gsplat, [{ url: 'scene/lod-meta.json', format: 'streamed-sog' }]);
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
@@ -1601,11 +1613,10 @@ describe('migration from v2', () => {
 
     it('puts each camera on a node of its own looking at its target, its focus the distance, camera 0 the home view', () => {
         const v3 = importSettings(v2(), { contentUrl: 'a.sog' });
-        assert.deepStrictEqual(v3.elements.camera, [{ node: 1, fov: 70, focus: Math.hypot(1, 1, 3) }]);
+        assert.deepStrictEqual(v3.elements.camera[0], { node: 1, fov: 70, focus: Math.hypot(1, 1, 3) });
         const place = placeOf(v3, 0);
         assert.deepStrictEqual(place.position, [1, 2, 3]);
         near(place.lookAt, [0, 1, 0]);
-        assert.deepStrictEqual(v3.start, { camera: 0 });
     });
 
     it('turns a camera looking straight down without losing its place', () => {
@@ -1623,28 +1634,29 @@ describe('migration from v2', () => {
             camera: { initial: { position: [2, 2, 2], target: [1, 1, 1], fov: 50 } }
         };
         const v3 = importSettings(v2({ annotations: [annotation, { ...annotation, position: [1, 0, 0], title: 'U' }] }));
-        // nodes: 0 the scene, 1 camera 0's, 2 the group, 3 the shared camera's, 4 and 5 the annotations
-        assert.deepStrictEqual(v3.nodes[0].children, [1, 2]);
-        assert.deepStrictEqual(v3.nodes[2], { name: 'Annotations', children: [3, 4, 5] });
-        assert.deepStrictEqual(v3.nodes[4], { transform: { position: [0, 0, 0] } });
-        assert.deepStrictEqual(v3.nodes[5], { transform: { position: [1, 0, 0] } });
+        // nodes: 0 the scene, 1 camera 0's, 2 the idle tour's, 3 the group, 4 the shared camera's,
+        // 5 and 6 the annotations
+        assert.deepStrictEqual(v3.nodes[0].children, [1, 2, 3]);
+        assert.deepStrictEqual(v3.nodes[3], { name: 'Annotations', children: [4, 5, 6] });
+        assert.deepStrictEqual(v3.nodes[5], { transform: { position: [0, 0, 0] } });
+        assert.deepStrictEqual(v3.nodes[6], { transform: { position: [1, 0, 0] } });
         // each viewed from v2's eye, orbiting the annotation's depth along the view, in its node's
         // space, with its own fov where it isn't the camera's
         const [t, u] = v3.elements.annotation;
-        assert.deepStrictEqual({ ...t, view: null }, { node: 4, title: 'T', text: 'X', camera: 1, view: null });
-        assert.deepStrictEqual({ ...u, view: null }, { node: 5, title: 'U', text: 'X', camera: 1, view: null });
+        assert.deepStrictEqual({ ...t, view: null }, { node: 5, title: 'T', text: 'X', camera: 2, view: null });
+        assert.deepStrictEqual({ ...u, view: null }, { node: 6, title: 'U', text: 'X', camera: 2, view: null });
         near(t.view.position, [2, 2, 2]);
         near(t.view.target, [0, 0, 0]);
         assert.strictEqual(t.view.fov, 50);
         near(u.view.position, [1, 2, 2]);
         near(u.view.target, [-2 / 3, 1 / 3, 1 / 3]);
         // one camera under the group, at camera 0's pose, where v2's Reset went; arriving as v2's move did
-        const { focus, ...camera } = v3.elements.camera[1];
-        assert.deepStrictEqual(camera, { node: 3, fov: 70, controls: { mode: 'orbit' }, transition: { type: 'blend' } });
-        assert.strictEqual(v3.elements.camera.length, 2);
-        assert.strictEqual(v3.nodes[3].name, 'Camera');
+        const { focus, ...camera } = v3.elements.camera[2];
+        assert.deepStrictEqual(camera, { node: 4, fov: 70, controls: { mode: 'orbit' }, transition: { type: 'blend' } });
+        assert.strictEqual(v3.elements.camera.length, 3);
+        assert.strictEqual(v3.nodes[4].name, 'Camera');
         assert.strictEqual(focus, v3.elements.camera[0].focus);
-        near(placeOf(v3, 1).lookAt, placeOf(v3, 0).lookAt);
+        near(placeOf(v3, 2).lookAt, placeOf(v3, 0).lookAt);
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
     });
 
@@ -1771,40 +1783,93 @@ describe('migration from v2', () => {
         assert.strictEqual(once.animations[0].tracks[0].duration, 2);
     });
 
-    it('starts nothing for startMode default without the bounds', () => {
+    it('starts the idle animation for startMode default, the bounds not needed', () => {
         const v3 = importSettings(v2({ animTracks: [track()] }));
-        assert.deepStrictEqual(v3.start, { camera: 0 });
+        assert.deepStrictEqual(v3.start, { camera: 1, animations: [1], timeline: 1 });
     });
 
     // a 2 m cube about (0, 1, 0)
     const bounds = { center: [0, 1, 0], halfExtents: [1, 1, 1] };
 
-    it("orbits a camera outside the bounds for startMode default, as v1.44.0's viewer made up", () => {
+    it("generates the idle animation for startMode default, orbiting a camera outside the bounds as v1.44.0's viewer made up", () => {
         const v3 = importSettings(v2({ animTracks: [track()] }), { contentUrl: 'a.sog', bounds });
         // after the authored track, so its index holds
         assert.strictEqual(v3.animations.length, 2);
-        const orbit = v3.animations[1];
-        assert.strictEqual(orbit.name, 'Orbit');
-        assert.strictEqual(orbit.controllable, true);
-        assert.strictEqual(orbit.duration, 20);
-        assert.strictEqual(orbit.loopMode, 'repeat');
-        const [t, fov] = orbit.tracks;
-        // 12 keys a second apart on a 20 s loop, so no extra second
+        const idle = v3.animations[1];
+        // its camera path made by the viewer, not keyed: the path is the viewer's to change
+        assert.deepStrictEqual(idle, {
+            name: 'Idle',
+            controllable: true,
+            duration: 20,
+            loopMode: 'repeat',
+            tracks: [{ target: { node: 2 }, generate: 'auto', duration: 20, loopMode: 'repeat' }]
+        });
+        // from outside the bounds, the orbit: 12 keys on a 20 s loop, moving the tour's node
+        const t = generatedTrack(v3, idle.tracks[0], () => false);
         assert.deepStrictEqual(t.target, { node: 2 });
         assert.strictEqual(t.duration, 20);
+        assert.strictEqual(t.loopMode, 'repeat');
         assert.strictEqual(t.smoothness, 1);
         assert.strictEqual(t.keyframes.times.length, 12);
-        // the first key is the camera, the target stays, the fov holds
-        assert.deepStrictEqual(t.keyframes.values.position.slice(0, 3), [1, 2, 3]);
-        assert.deepStrictEqual(t.keyframes.values.lookAt.slice(0, 3), [0, 1, 0]);
-        assert.deepStrictEqual(fov.target, { camera: 1 });
-        assert.ok(fov.keyframes.values.fov.every((f) => f === 70));
-        // the Tour rests where the orbit starts, at camera 0
+        // the first key is the camera, the target stays
+        near(t.keyframes.values.position.slice(0, 3), [1, 2, 3]);
+        for (let k = 0; k < 12; k++) near(t.keyframes.values.lookAt.slice(k * 3, k * 3 + 3), [0, 1, 0]);
+        // the tour rests where the orbit starts, at camera 0, and looks where it looks
         assert.deepStrictEqual(placeOf(v3, 1).position, [1, 2, 3]);
+        near(placeOf(v3, 1).lookAt, [0, 1, 0]);
         assert.deepStrictEqual(v3.start, { camera: 1, animations: [1], timeline: 1 });
         // v2 never offered the authored track it didn't play
         assert.strictEqual(v3.animations[0].controllable, false);
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
+    });
+
+    it('makes a chosen path whatever the bounds, going round once per the track’s duration', () => {
+        const v3 = importSettings(v2(), { contentUrl: 'a.sog', bounds });
+        const generated = v3.animations[0].tracks[0];
+        const figure8 = generatedTrack(v3, { ...generated, generate: 'figure8' }, () => false);
+        assert.strictEqual(figure8.keyframes.times.length, 24);
+        const rotate = generatedTrack(v3, { ...generated, duration: 40, loopMode: 'pingpong', generate: 'rotate' }, () => true);
+        assert.strictEqual(rotate.keyframes.times.length, 12);
+        assert.strictEqual(rotate.duration, 40);
+        assert.strictEqual(rotate.loopMode, 'pingpong');
+        near([rotate.keyframes.times[1]], [40 / 12]);
+        // none for a node that places no camera
+        assert.strictEqual(generatedTrack(v3, { ...generated, target: { node: 0 } }, () => true), null);
+    });
+
+    it('plays a generated path beside keyed tracks on other values, and refuses one that clashes', () => {
+        const v3 = importSettings(v2(), { contentUrl: 'a.sog', bounds });
+        // a fov track on the tour beside its path: one camera, different values
+        const beside = structuredClone(v3);
+        beside.animations[0].tracks.push({
+            target: { camera: 1 },
+            duration: 20,
+            loopMode: 'repeat',
+            interpolation: 'linear',
+            keyframes: { times: [0, 20], values: { fov: [60, 70] } }
+        });
+        assert.doesNotThrow(() => validateSettings(beside, { strict: true }));
+        // a keyed position on the same node clashes with the path
+        const clash = structuredClone(v3);
+        clash.animations[0].tracks.push({
+            target: { node: 2 },
+            duration: 20,
+            loopMode: 'repeat',
+            interpolation: 'linear',
+            keyframes: { times: [0], values: { position: [0, 0, 0] } }
+        });
+        assert.throws(() => validateSettings(clash), /writes position on the same target/);
+        // a path on a camera the user moves, or on a node with no camera
+        const free = structuredClone(v3);
+        free.animations[0].tracks[0].target = { node: 1 };
+        assert.throws(() => validateSettings(free), /which the user moves/);
+        const none = structuredClone(v3);
+        none.animations[0].tracks[0].target = { node: 0 };
+        assert.throws(() => validateSettings(none), /places no camera/);
+        // keys on a generated track
+        const keyed = structuredClone(v3);
+        keyed.animations[0].tracks[0].keyframes = { times: [0], values: {} };
+        assert.throws(() => validateSettings(keyed), /has no keyframes/);
     });
 
     it('leaves only the played track controllable for startMode animTrack', () => {
@@ -1820,14 +1885,14 @@ describe('migration from v2', () => {
     it('traces a figure-8 from a camera inside the bounds', () => {
         const inside = [{ initial: { position: [0.5, 1, 0.5], target: [0, 1, -3], fov: 70 } }];
         const v3 = importSettings(v2({ cameras: inside }), { contentUrl: 'a.sog', bounds });
-        assert.strictEqual(v3.animations[0].name, 'Figure 8');
-        assert.strictEqual(v3.animations[0].tracks[0].keyframes.times.length, 24);
+        assert.strictEqual(v3.animations[0].tracks[0].generate, 'auto');
+        assert.strictEqual(generatedTrack(v3, v3.animations[0].tracks[0], () => true).keyframes.times.length, 24);
         assert.deepStrictEqual(v3.start, { camera: 1, animations: [0], timeline: 0 });
     });
 
     it('falls back to the made-up animation for startMode animTrack with no tracks', () => {
         const v3 = importSettings(v2({ startMode: 'animTrack' }), { contentUrl: 'a.sog', bounds });
-        assert.strictEqual(v3.animations[0].name, 'Orbit');
+        assert.strictEqual(v3.animations[0].tracks[0].generate, 'auto');
         assert.deepStrictEqual(v3.start.animations, [0]);
     });
 
@@ -1840,7 +1905,7 @@ describe('migration from v2', () => {
         near(place.position, [(2 * distance) / 3, 1 + distance / 3, (2 * distance) / 3]);
         near(place.lookAt, [0, 1, 0]);
         assert.strictEqual(camera.fov, 85);
-        assert.strictEqual(v3.animations[0].name, 'Orbit');
+        assert.strictEqual(v3.animations[0].tracks[0].generate, 'auto');
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
     });
 
@@ -1960,9 +2025,8 @@ describe('validateSettings with v3', () => {
     });
 });
 
-// A node's rotation keys are quaternions, interpolated the short way round and normalised
+// A node's rotation keys are Euler degrees, each angle interpolated on its own, as far as they say
 describe('node rotation tracks', () => {
-    const half = Math.SQRT1_2;
     const track = (rotation, interpolation = 'linear') => ({
         target: { node: 0 },
         duration: 2,
@@ -1970,31 +2034,26 @@ describe('node rotation tracks', () => {
         interpolation,
         keyframes: { times: [0, 2], values: { rotation } }
     });
-    const angleAboutY = ([x, y, z, w]) => {
-        assert.ok(Math.abs(x) < 1e-9 && Math.abs(z) < 1e-9);
-        return (2 * Math.atan2(y, w) * 180) / Math.PI;
-    };
 
-    it('halfway between 0° and 90° about y is 45°, unit length', () => {
-        const [mid] = sampleTrack(track([0, 0, 0, 1, 0, half, 0, half]), [1]);
-        assert.ok(Math.abs(Math.hypot(...mid.rotation) - 1) < 1e-9);
-        assert.ok(Math.abs(angleAboutY(mid.rotation) - 45) < 1e-6);
+    it('halfway between 0° and 90° about y is 45°', () => {
+        const [mid] = sampleTrack(track([0, 0, 0, 0, 90, 0]), [1]);
+        assert.deepEqual(mid.rotation, [0, 45, 0]);
     });
 
-    it('turns the short way when a key has the other sign', () => {
-        // -q is the same 90° turn; without flipping, the halfway point would be a 225° turn
-        const [mid] = sampleTrack(track([0, 0, 0, 1, 0, -half, 0, -half]), [1]);
-        assert.ok(Math.abs(angleAboutY(mid.rotation) - 45) < 1e-6, String(angleAboutY(mid.rotation)));
+    it('turns once round between 0° and 360°, not standing still', () => {
+        const samples = sampleTrack(track([0, 0, 0, 0, 360, 0]), [0.5, 1, 1.5]);
+        assert.deepEqual(samples.map((s) => s.rotation[1]), [90, 180, 270]);
     });
 
-    it('stays unit length along a spline', () => {
-        const samples = sampleTrack(track([0, 0, 0, 1, 0, half, 0, half], 'spline'), [0.3, 1, 1.7]);
-        for (const { rotation } of samples) assert.ok(Math.abs(Math.hypot(...rotation) - 1) < 1e-9);
+    it('turns twice round between 0° and 720°', () => {
+        const [mid] = sampleTrack(track([0, 0, 0, 0, 720, 0]), [1]);
+        assert.equal(mid.rotation[1], 360);
     });
 
-    it('leaves a camera track\'s values as they are', () => {
-        const [mid] = sampleTrack({ ...track([0, 0, 0, 1, 0, -half, 0, -half]), target: { camera: 0 } }, [1]);
-        assert.ok(Math.abs(Math.hypot(...mid.rotation) - 1) > 1e-3);
+    it('takes the long way when the keys say so', () => {
+        // 10° to 350° is 340° on, not 20° back
+        const [mid] = sampleTrack(track([0, 10, 0, 0, 350, 0]), [1]);
+        assert.equal(mid.rotation[1], 180);
     });
 });
 

@@ -33,6 +33,7 @@ import {
 import type { CameraComponent, Entity, GraphicsDevice, GSplatComponent, Layer, Texture } from 'playcanvas';
 
 import { AnimationPlayer } from './animation/animation-player';
+import { playedAnimations } from './animation/generate-tracks';
 import { CameraFadeEffect, usesFade } from './camera-fade';
 import { CameraManager, HANDOVER_DURATION, isWalkAllowed } from './camera-manager';
 import type { Arrival, HomeCamera, LiveCamera } from './camera-manager';
@@ -78,7 +79,7 @@ import type {
     Transition,
     Volume
 } from './settings';
-import { elementName, isLocked } from './settings';
+import { elementName, isKeyed, isLocked } from './settings';
 import { Sounds } from './sounds';
 import type { CaptureOptions, Config, EditHidden, EventSource, Global, XrMode } from './types';
 import { VoxelDebugOverlay } from './voxel-debug-overlay';
@@ -1101,8 +1102,11 @@ class Viewer {
             events.fire('picker:ready', this.picker);
             this.inputController = new InputController(global, this.picker, this.editing);
 
-            // the start animations take their first pose now, paused until the first frame; the
-            // camera starts in the view of the one driving it
+            // a generated animation's `auto` path chooses now the splats' bounds are known
+            if (this.settings.animations?.some((a) => !a.tracks.every(isKeyed))) {
+                this.player.setAnimations(this.played(this.settings), false, this.cameraNodes());
+            }
+            // the start animations take their first pose now, paused until the first frame
             for (const index of this.editing ? [] : this.startAnimations()) {
                 this.player.play(index);
                 this.player.pause(index);
@@ -1140,10 +1144,12 @@ class Viewer {
                     // the user took the camera from it, or another camera became live
                     this.interruptView();
                 } else if (value === 'anim') {
-                    // the timeline's animation when it drives the view, else the last one that did
+                    // the timeline's animation when it drives the view, else the last one that did,
+                    // when it moves the camera now live
                     const timeline = state.timelineAnimation;
                     const index = timeline !== null && this.player.drivesView(timeline) ? timeline : view;
-                    if (index !== null && !(index === timeline && state.animationPaused)) this.player.play(index);
+                    const moves = index !== null && this.player.camera(index) === this.liveCamera;
+                    if (moves && !(index === timeline && state.animationPaused)) this.player.play(index);
                 }
             });
             this.onDestroy(() => modeChanged.off());
@@ -1720,9 +1726,15 @@ class Viewer {
         return (this.settings.elements?.camera ?? []).map((camera) => camera.node);
     }
 
+    // The animations as the player plays them: a generated one's tracks made, `auto` choosing by
+    // whether its camera rests inside the splats' bounds
+    private played(settings: ExperienceSettings) {
+        return playedAnimations(settings, (node) => this.sceneBound.containsPoint(this.graph.worldPosition(node)));
+    }
+
     // Every animation stops, and the values they wrote go back to the document's
     private resetAnimations() {
-        this.player.setAnimations(this.settings.animations ?? [], true, this.cameraNodes());
+        this.player.setAnimations(this.played(this.settings), true, this.cameraNodes());
         this.restoreValues();
         this.syncTimeline(this.firstTimeline(this.settings));
     }
@@ -1790,18 +1802,18 @@ class Viewer {
     }
 
     // The start animations that play: every one, but those moving a camera when the host starts
-    // the experience somewhere of its own, so they don't take the view from there
+    // the experience somewhere of its own, so a tour doesn't run unseen until Play joins it
     private startAnimations() {
         const all = this.settings.start?.animations ?? [];
         return this.hostStart().given ? all.filter((index) => !this.player.drivesView(index)) : all;
     }
 
-    // The first live camera: the host's, else the one a start animation moves, else the start
-    // camera. The host's annotation is seen from its view
+    // The first live camera: the host's, else the start camera. The host's annotation is seen
+    // from its view
     private startLive() {
         const host = this.hostStart();
         this.viewedAnnotation = host.annotation !== null && host.camera !== null ? host.annotation : null;
-        this.setLive(host.camera ?? this.player.viewCamera ?? this.settings.start?.camera ?? null);
+        this.setLive(host.camera ?? this.settings.start?.camera ?? null);
     }
 
     // The host's annotation, selected as the experience starts; the view is already at it
@@ -2065,11 +2077,6 @@ class Viewer {
         const { state } = this.global;
         if (this.player.animation(index).controllable) state.timelineAnimation = index;
         this.player.play(index);
-        // one that moves a camera makes it live, arriving by its transition
-        const camera = this.player.camera(index);
-        if (camera !== null && camera !== this.liveCamera) {
-            this.arrive(camera, this.settings.elements?.camera?.[camera]?.transition ?? null);
-        }
         this.syncTimeline();
         this.global.app.renderNextFrame = true;
     }
@@ -2456,10 +2463,17 @@ class Viewer {
             this.sounds.apply(next);
         }
 
-        if (!prev || prev.animations !== next.animations || prevElements?.camera !== elements?.camera) {
+        // a generated animation follows its camera's node too
+        const generated = next.animations?.some((a) => !a.tracks.every(isKeyed));
+        if (
+            !prev ||
+            prev.animations !== next.animations ||
+            prevElements?.camera !== elements?.camera ||
+            (generated && nodesChanged)
+        ) {
             const animations = next.animations ?? [];
             const reset = !prev || remap.animations || (prev.animations?.length ?? 0) !== animations.length;
-            this.player.setAnimations(animations, reset, this.cameraNodes());
+            this.player.setAnimations(this.played(next), reset, this.cameraNodes());
             this.syncTimeline(reset ? this.firstTimeline(next) : undefined);
             // a previewed animation's values go back to the document's, for the tool to preview again
             if (this.previewing !== null) this.restoreValues();

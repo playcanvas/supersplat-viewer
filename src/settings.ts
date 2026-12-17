@@ -226,6 +226,7 @@ export type {
     AnnotationView,
     TrackTarget,
     Track,
+    GeneratedTrack,
     Marker,
     Animation,
     PostEffects,
@@ -261,7 +262,7 @@ export {
 } from './schemas/defaults';
 
 export { gsplatFormatOf } from './schemas/migrate-v3';
-export { MAX_VOLUME_SHAPES, elementName, isLocked, validateV3 } from './schemas/v3';
+export { MAX_VOLUME_SHAPES, elementName, isKeyed, isLocked, validateV3 } from './schemas/v3';
 // whether a point is inside a volume's shape, for tools deciding which gaussians a volume holds
 export { shapeContains } from './scene/volume-shape';
 

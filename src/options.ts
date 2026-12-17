@@ -140,8 +140,8 @@ type ViewerFlags = {
 /**
  * Where the experience starts for this instance, in place of its own start camera: a camera, by
  * its name (its own, else its node's), or an annotation, by its title, selected from the start
- * with its camera live at its view. Start animations that move a camera don't play, so they don't
- * take the view from it; the others do. A name that matches nothing is ignored. For a host's deep
+ * with its camera live at its view. Start animations that move a camera don't play, so a tour
+ * doesn't run unseen; the others do. A name that matches nothing is ignored. For a host's deep
  * links: the host reads its own url and passes what it names.
  */
 type ViewerStart = {
