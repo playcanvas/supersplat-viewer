@@ -245,12 +245,13 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
     }
 
     // each annotation on a node of its own at its position, siblings under a node "Annotations"
-    // with the camera they share, "Camera", each arriving at its own view: v2's camera pose,
+    // with the scene's annotation camera, "Camera", each arriving at its own view: v2's camera pose,
     // orbiting at the annotation's depth along the view rather than about the authored target
     // (often a hair in front of the lens or far past the subject; the pose is the same). One whose
     // annotation is behind it keeps the authored target. The camera moves there in orbit, longer
     // for a longer move, as v2 did, and its home is camera 0's pose, where v2's Reset went
     const annotations: Annotation[] = [];
+    let annotationCamera: number | undefined;
     if (v2.annotations.length > 0) {
         const group = nodes.length;
         nodes[0].children = [...(nodes[0].children ?? []), group];
@@ -261,6 +262,7 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
         nodes.push({ name: 'Camera', ...placed.node });
         cameras.push({ ...placed.camera, controls: { mode: 'orbit' }, transition: { type: 'blend' } });
         const camera = cameras.length - 1;
+        annotationCamera = camera;
         for (const a of v2.annotations) {
             const { position, target, fov } = a.camera.initial;
             const direction = target.map((v, i) => v - position[i]);
@@ -275,7 +277,7 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
             const node = nodes.length;
             nodes[group].children!.push(node);
             nodes.push({ transform: { position: [...a.position] } });
-            annotations.push({ node, title: a.title, text: a.text, camera, view });
+            annotations.push({ node, title: a.title, text: a.text, view });
         }
     }
     if (cameras.length > 0) elements.camera = cameras;
@@ -368,6 +370,7 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
     }
     if (animations.length > 0) result.animations = animations;
     if (Object.keys(start).length > 0) result.start = start;
+    if (annotationCamera !== undefined) result.annotationCamera = annotationCamera;
 
     return result;
 };

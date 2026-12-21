@@ -103,8 +103,6 @@ type HomeCamera = {
     target: Vec3;
     fov: number;
     controls?: CameraControls;
-    // the node's uniform world scale, which carries the orbit distance range into world units
-    scale: number;
     bound?: Bound;
 };
 
@@ -286,22 +284,26 @@ class CameraManager {
             return isOffered(preferred) ? preferred : (offered()[0] ?? 'orbit');
         };
 
-        // Orbit limits from the camera the user moves: pitch is elevation above the horizon (the
-        // engine's pitch is the negated look-down angle), yaw is either side of the camera's view
-        // and distance is in the camera node's units. Its bounds keep orbit's focus point, and the
-        // camera in fly and walk, inside its volume
+        // Orbit limits from the camera the user moves, each about the view it arrives at (its
+        // home, else the view it was given), so one camera's limits mean the same for every view:
+        // pitch is degrees below and above the view's elevation (the engine's pitch is the negated
+        // look-down angle, kept within straight up and down), yaw degrees either side of its
+        // heading, and distance a factor of its distance from its focus point. Its bounds keep
+        // orbit's focus point, and the camera in fly and walk, inside its volume
         const applyConstraints = () => {
             const orbit = current?.controls?.orbit;
             const { controller } = controllers.orbit;
+            const view = viewCamera ?? toCamera(current);
             const pitch = orbit?.pitch;
-            controller.pitchRange = pitch ? new Vec2(-pitch[1], -pitch[0]) : new Vec2(-90, 90);
+            controller.pitchRange = pitch
+                ? new Vec2(Math.max(-90, view.angles.x - pitch[1]), Math.min(90, view.angles.x - pitch[0]))
+                : new Vec2(-90, 90);
             const yaw = orbit?.yaw;
-            const yaw0 = (viewCamera ?? toCamera(current)).angles.y;
+            const yaw0 = view.angles.y;
             controller.yawRange = yaw ? new Vec2(yaw0 + yaw[0], yaw0 + yaw[1]) : new Vec2(-Infinity, Infinity);
             const distance = orbit?.distance;
-            const scale = current?.scale ?? 1;
             controller.zoomRange = distance
-                ? new Vec2(distance[0] * scale, distance[1] * scale)
+                ? new Vec2(distance[0] * view.distance, distance[1] * view.distance)
                 : new Vec2(0.01, Infinity);
             controllers.orbit.pan = orbit?.pan ?? true;
             const bound = current?.bound ?? null;

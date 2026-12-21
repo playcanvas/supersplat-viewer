@@ -80,7 +80,7 @@ import type {
     Transition,
     Volume
 } from './settings';
-import { elementName, isKeyed, isLocked } from './settings';
+import { annotationCamera, elementName, isKeyed, isLocked } from './settings';
 import { Sounds } from './sounds';
 import type { CaptureOptions, Config, EditHidden, EventSource, Global, XrMode } from './types';
 import { VoxelDebugOverlay } from './voxel-debug-overlay';
@@ -1517,7 +1517,7 @@ class Viewer {
 
     // The editing view as a live camera the user moves, in a mode
     private editLive(view: { position: Vec3; target: Vec3; fov: number }, mode: 'orbit' | 'fly'): LiveCamera {
-        return { home: { ...view, controls: { modes: ['orbit', 'fly'], mode }, scale: 1 }, locked: false };
+        return { home: { ...view, controls: { modes: ['orbit', 'fly'], mode } }, locked: false };
     }
 
     /**
@@ -1808,7 +1808,7 @@ class Viewer {
             start?.camera === undefined
                 ? -1
                 : (elements?.camera ?? []).findIndex((c) => elementName(this.settings, c) === start.camera);
-        const camera = annotation >= 0 ? (elements!.annotation![annotation].camera ?? -1) : named;
+        const camera = annotation >= 0 ? (annotationCamera(this.settings, elements!.annotation![annotation]) ?? -1) : named;
         return {
             camera: camera >= 0 ? camera : null,
             annotation: annotation >= 0 ? annotation : null,
@@ -1865,7 +1865,8 @@ class Viewer {
             }
             // its camera becomes live, arriving by its transition at the annotation's view, else its
             // home; without one it shows in place. While editing, the tool places the view
-            const { camera, view } = annotations[index];
+            const { view } = annotations[index];
+            const camera = annotationCamera(this.settings, annotations[index]);
             const cameras = this.settings.elements?.camera ?? [];
             if (camera !== undefined && camera < cameras.length && !this.editing) {
                 this.viewedAnnotation = view ? index : null;
@@ -1914,7 +1915,8 @@ class Viewer {
         const prev = this.liveCamera;
         const prevMode = state.cameraMode;
         // another camera going live leaves the annotation's view behind
-        if (this.viewedAnnotation !== null && this.settings.elements?.annotation?.[this.viewedAnnotation]?.camera !== index) {
+        const viewed = this.viewedAnnotation === null ? undefined : this.settings.elements?.annotation?.[this.viewedAnnotation];
+        if (viewed && annotationCamera(this.settings, viewed) !== index) {
             this.viewedAnnotation = null;
         }
         // the blend of fade and look lasts as long as the view's transition, known once it starts
@@ -2624,7 +2626,7 @@ class Viewer {
     private annotationView(index: number): LiveCamera['view'] {
         const annotation =
             this.viewedAnnotation === null ? undefined : this.settings.elements?.annotation?.[this.viewedAnnotation];
-        if (!annotation?.view || annotation.camera !== index) return undefined;
+        if (!annotation?.view || annotationCamera(this.settings, annotation) !== index) return undefined;
         const transform = this.graph.entity(annotation.node).getWorldTransform();
         const { position, target, fov } = annotation.view;
         return {
@@ -2647,7 +2649,6 @@ class Viewer {
             target,
             fov: camera.fov,
             controls: camera.controls,
-            scale: this.graph.worldScale(camera.node),
             bound: volume ? (point, level) => this.keepInside(volume, point, level) : undefined
         };
     }

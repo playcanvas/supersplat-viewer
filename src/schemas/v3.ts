@@ -201,13 +201,17 @@ type CameraMode = 'orbit' | 'fly' | 'walk';
 /** A `[min, max]` range. */
 type Range = [number, number];
 
-/** Limits on orbit mode. Absent fields are unrestricted. */
+/**
+ * Limits on orbit mode, each about the view the camera arrives at (its home, or an annotation's
+ * view), so one camera's limits mean the same for every view it's given. Absent fields are
+ * unrestricted.
+ */
 type OrbitLimits = {
-    /** The camera's elevation above the world horizon, in degrees. */
+    /** Degrees below and above the view's elevation, kept within straight down and up. */
     pitch?: Range;
-    /** Degrees either side of this camera's view direction. */
+    /** Degrees either side of the view's heading. */
     yaw?: Range;
-    /** Distance from the focus point, in the camera node's units. `min` is greater than 0. */
+    /** Factors of the view's distance from its focus point, `[0.5, 2]` half to double. `min` is greater than 0. */
     distance?: Range;
     /** Whether the user can move the focus point. Default true. */
     pan?: boolean;
@@ -415,20 +419,20 @@ type AnnotationView = {
 
 /**
  * A point of interest at the origin of `node`, a node of its own, so the node's transform places it
- * and turns its view; annotations sharing a camera are siblings under a node with it. It has an
- * optional camera that frames it. Selecting it makes that camera live, as `setCamera` does, and
- * runs `on.select`.
+ * and turns its view. Its camera, its own else the scene's `annotationCamera`, frames it: selecting
+ * it makes that camera live, as `setCamera` does, and runs `on.select`; with no camera it shows in
+ * place.
  */
 type Annotation = Named & {
     node: number;
     title: string;
     text: string;
-    /** An index into `elements.camera`. */
+    /** An index into `elements.camera`, in place of the scene's `annotationCamera`. */
     camera?: number;
     /**
-     * Where `camera` (then required, and not locked) arrives instead of its home, so annotations
-     * can share one camera and its settings, each seen from its own view. Its orbit limits apply
-     * about the view; Reset still returns to the camera's home. Absent: the camera's home.
+     * Where its camera (not locked) arrives instead of its home, so annotations share one camera
+     * and its settings, each seen from its own view. Its orbit limits apply about the view; Reset
+     * still returns to the camera's home. Absent: the camera's home. With no camera it's unused.
      */
     view?: AnnotationView;
     on?: Events<'select' | 'deselect'>;
@@ -653,7 +657,16 @@ type ExperienceSettingsV3 = {
     elements?: Elements;
     animations?: Animation[];
     start?: Start;
+    /**
+     * An index into `elements.camera`: the camera annotations frame themselves with, its look,
+     * transition, modes and limits theirs, unless one names its own `camera`.
+     */
+    annotationCamera?: number;
 };
+
+/** The camera an annotation frames itself with: its own, else the scene's; undefined for none. */
+const annotationCamera = (settings: ExperienceSettingsV3, annotation: Annotation) =>
+    annotation.camera ?? settings.annotationCamera;
 
 const TONEMAPPING = ['linear', 'filmic', 'hejl', 'aces', 'aces2', 'neutral'] as const;
 const LOOP_MODES = ['none', 'repeat', 'pingpong'] as const;
@@ -1159,7 +1172,6 @@ const validateAnnotation = (data: unknown, path: string): Annotation => {
     assertString(obj.text, `${path}.text`);
     if (obj.camera !== undefined) assertIndex(obj.camera, `${path}.camera`);
     if (obj.view !== undefined) {
-        if (obj.camera === undefined) throw new Error(`${path}.view needs a camera`);
         const view = assertObject(obj.view, `${path}.view`);
         assertTuple3(view.position, `${path}.view.position`);
         assertTuple3(view.target, `${path}.view.target`);
@@ -1583,13 +1595,17 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
             checkIndex(s, splats.length, 'elements.splat', `settings.elements.effect[${i}].splats[${j}]`)
         );
     });
+    if (settings.annotationCamera !== undefined) {
+        checkIndex(settings.annotationCamera, cameras.length, 'elements.camera', 'settings.annotationCamera');
+    }
     annotations.forEach((a, i) => {
         checkNode(a.node, `settings.elements.annotation[${i}].node`);
         if (a.camera !== undefined) {
             checkIndex(a.camera, cameras.length, 'elements.camera', `settings.elements.annotation[${i}].camera`);
-            if (a.view && isLocked(cameras[a.camera])) {
-                throw new Error(`settings.elements.annotation[${i}].view needs a camera that isn't locked`);
-            }
+        }
+        const camera = annotationCamera(settings, a);
+        if (a.view && camera !== undefined && isLocked(cameras[camera])) {
+            throw new Error(`settings.elements.annotation[${i}].view needs a camera that isn't locked`);
         }
     });
 
@@ -1811,6 +1827,7 @@ const validateV3 = (data: unknown, options: { strict?: boolean } = {}): Experien
     validateList(obj.animations, 'settings.animations', validateAnimation);
 
     if (obj.start !== undefined) validateStart(obj.start, 'settings.start');
+    if (obj.annotationCamera !== undefined) assertIndex(obj.annotationCamera, 'settings.annotationCamera');
 
     const settings = data as ExperienceSettingsV3;
     validateReferences(settings);
@@ -1819,7 +1836,7 @@ const validateV3 = (data: unknown, options: { strict?: boolean } = {}): Experien
     return settings;
 };
 
-export { MAX_VOLUME_SHAPES, aimOrder, elementName, isKeyed, isLocked, validateV3 };
+export { MAX_VOLUME_SHAPES, aimOrder, annotationCamera, elementName, isKeyed, isLocked, validateV3 };
 export type {
     Vec3,
     Named,

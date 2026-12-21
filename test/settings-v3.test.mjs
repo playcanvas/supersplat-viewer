@@ -945,16 +945,36 @@ describe('validateV3', () => {
             delete el(s).annotation[0].view.fov;
         })
     );
-    expectErr(
-        'annotation view without camera',
+    expectOk(
+        'annotation view with no camera, unused',
         mod((s) => {
             delete el(s).annotation[0].camera;
+        })
+    );
+    expectOk(
+        'annotation framed by the scene\'s annotation camera',
+        mod((s) => {
+            delete el(s).annotation[0].camera;
+            s.annotationCamera = 0;
         })
     );
     expectErr(
         'annotation view on a locked camera',
         mod((s) => {
             el(s).annotation[0].camera = 1;
+        })
+    );
+    expectErr(
+        'annotation view on a locked scene annotation camera',
+        mod((s) => {
+            delete el(s).annotation[0].camera;
+            s.annotationCamera = 1;
+        })
+    );
+    expectErr(
+        'scene annotation camera out of range',
+        mod((s) => {
+            s.annotationCamera = 99;
         })
     );
     expectErr(
@@ -1672,7 +1692,7 @@ describe('migration from v2', () => {
         near(placeOf(v3, 0).lookAt, [0, 0, 0]);
     });
 
-    it('turns annotations into nodes of their own under a group with the camera they share, each viewed at its depth, minus extras', () => {
+    it('turns annotations into nodes of their own under a group with the scene\'s annotation camera, each viewed at its depth, minus extras', () => {
         const annotation = {
             position: [0, 0, 0],
             title: 'T',
@@ -1690,8 +1710,9 @@ describe('migration from v2', () => {
         // each viewed from v2's eye, orbiting the annotation's depth along the view, in its node's
         // space, with its own fov where it isn't the camera's
         const [t, u] = v3.elements.annotation;
-        assert.deepStrictEqual({ ...t, view: null }, { node: 6, title: 'T', text: 'X', camera: 2, view: null });
-        assert.deepStrictEqual({ ...u, view: null }, { node: 7, title: 'U', text: 'X', camera: 2, view: null });
+        assert.deepStrictEqual({ ...t, view: null }, { node: 6, title: 'T', text: 'X', view: null });
+        assert.deepStrictEqual({ ...u, view: null }, { node: 7, title: 'U', text: 'X', view: null });
+        assert.strictEqual(v3.annotationCamera, 2);
         near(t.view.position, [2, 2, 2]);
         near(t.view.target, [0, 0, 0]);
         assert.strictEqual(t.view.fov, 50);
