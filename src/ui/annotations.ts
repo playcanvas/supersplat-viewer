@@ -38,6 +38,13 @@ class Annotations {
 
     private removeOcclusion: () => void;
 
+    // by annotation, none for one whose node a tool hides while editing
+    private scripts: (Annotation | undefined)[] = [];
+
+    /**
+     * @param occluded - Which hotspots were covered, by annotation, when these replace the
+     * hotspots of an edit before: each starts as it was rather than dimmed until tested.
+     */
     constructor(
         viewer: Pick<ViewerHandle, 'app' | 'state' | 'events' | 'annotations' | 'selectAnnotation'>,
         root: HTMLElement,
@@ -45,7 +52,8 @@ class Annotations {
         getPicker: () => ScenePicker | undefined,
         getCameraProgress: () => number,
         nodeEntity?: (index: number) => Entity,
-        content?: (index: number) => string | Node | null | undefined
+        content?: (index: number) => string | Node | null | undefined,
+        occluded: readonly (boolean | undefined)[] = []
     ) {
         const { app, state, events, annotations } = viewer;
         const parentDom = document.createElement('div');
@@ -60,8 +68,7 @@ class Annotations {
         const parent = new Entity('annotations', app);
         app.root.addChild(parent);
         this.parent = parent;
-        // by annotation, none for one whose node a tool hides while editing
-        const scripts: (Annotation | undefined)[] = [];
+        const { scripts } = this;
 
         for (let i = 0; i < annotations.length; i++) {
             const ann = annotations[i];
@@ -75,6 +82,7 @@ class Annotations {
             script.title = ann.title;
             script.text = ann.text;
             script.index = i;
+            script.occluded = occluded[i] ?? true;
             // at its node's origin, so the node's transform places it
             const node = nodeEntity?.(ann.node) ?? parent;
             node.addChild(entity);
@@ -256,6 +264,15 @@ class Annotations {
             root.removeEventListener('pointermove', onPointerMove);
             root.removeEventListener('click', onClick);
         };
+    }
+
+    /**
+     * Which hotspots are covered, by annotation, for the hotspots that replace these.
+     *
+     * @returns Whether each is covered; undefined for one not shown.
+     */
+    occluded(): (boolean | undefined)[] {
+        return this.scripts.map((script) => script?.occluded);
     }
 
     destroy() {

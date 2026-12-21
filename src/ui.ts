@@ -548,6 +548,8 @@ const initUI = (
     // the hotspots, made anew when the document's annotations change
     let annotations: Annotations | null = null;
     const showAnnotations = () => {
+        // each covered or not as it was, until tested again
+        const occluded = annotations?.occluded();
         annotations?.destroy();
         annotations =
             viewer.annotations.length > 0
@@ -558,7 +560,8 @@ const initUI = (
                       getPicker,
                       getCameraProgress,
                       nodeEntity,
-                      global.config.annotationContent
+                      global.config.annotationContent,
+                      occluded
                   )
                 : null;
     };

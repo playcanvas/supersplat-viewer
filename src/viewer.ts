@@ -2479,8 +2479,9 @@ class Viewer {
         if (prevElements?.camera !== elements?.camera) this.listCameras();
 
         // the annotations edited: the hotspots show them anew. Added, removed or reordered, the
-        // selection clears, as the entries' runtime state does
-        if (prev && (prevElements?.annotation !== elements?.annotation || nodesChanged)) {
+        // selection clears, as the entries' runtime state does. A node edit leaves them: each
+        // hotspot rides its node's entity, which the node keeps, unless nodes come or go
+        if (prev && (prevElements?.annotation !== elements?.annotation || prev.nodes.length !== next.nodes.length)) {
             if ((prevElements?.annotation?.length ?? 0) !== (elements?.annotation?.length ?? 0)) {
                 this.global.state.selectedAnnotation = null;
             }

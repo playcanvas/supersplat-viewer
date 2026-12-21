@@ -64,13 +64,20 @@ export class Annotation extends Script {
      */
     destroyed = false;
 
+    /**
+     * Whether scene content covers it, as the occlusion test last found. Dimmed until the test
+     * first shows it in view, rather than every hotspot showing at full strength on the reveal and
+     * the hidden ones fading afterwards; made anew for an edit, it starts as it was.
+     * @private
+     */
+    occluded = true;
+
     initialize() {
         const ctx = this.context;
 
         this.hotspotDom = document.createElement('div');
-        // dimmed until the occlusion test first shows it in view, rather than every hotspot
-        // showing at full strength on the reveal and the hidden ones fading afterwards
-        this.hotspotDom.className = 'sse-annotation-hotspot sse-occluded';
+        this.hotspotDom.className = 'sse-annotation-hotspot';
+        this.hotspotDom.classList.toggle('sse-occluded', this.occluded);
         this.hotspotDom.textContent = this.label;
 
         const onClick = (e: MouseEvent) => {
@@ -83,6 +90,8 @@ export class Annotation extends Script {
 
         const onPrerender = () => this._update();
         this.app.on('prerender', onPrerender);
+        // placed now: an editor renders on demand, so the next frame may be a while coming
+        this._update();
 
         // Clean up on entity destruction
         this.on('destroy', () => {
@@ -128,6 +137,7 @@ export class Annotation extends Script {
      * @private
      */
     setOccluded(occluded: boolean) {
+        this.occluded = occluded;
         this.hotspotDom.classList.toggle('sse-occluded', occluded);
     }
 
