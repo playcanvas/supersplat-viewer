@@ -3,8 +3,6 @@
 // when the document is applied, so a change here reaches every document asking for one; the
 // player only ever sees keyed tracks.
 
-import { Quat, Vec3 } from 'playcanvas';
-
 import { isKeyed } from '../schemas/v3';
 import type { Animation, ExperienceSettingsV3, GeneratedTrack, Track } from '../schemas/v3';
 
@@ -14,47 +12,65 @@ import { createRotateTrack } from './create-rotate-track';
 /** An animation as the player plays it: every track keyed. */
 type PlayedAnimation = Omit<Animation, 'tracks'> & { tracks: Track[] };
 
-const rotation = new Quat();
-const ahead = new Vec3();
+/**
+ * Carries a point from the space one node is placed in (its parent's) into another's, as the nodes
+ * rest. The same point for two nodes with one parent.
+ */
+type Carry = (point: number[], from: number, to: number) => number[];
+
+const same: Carry = (point) => point;
 
 /**
- * The keyed track a generated one plays: the node going round the path once per the track's
- * duration, looking at its camera's focus point, in the node's parent's space as the node rests.
- * `auto` orbits a camera resting outside the splats' bounds, and traces the figure 8 for one
- * inside.
+ * The keyed tracks a generated one plays: the camera's node and the node it looks at going round
+ * the path once per the track's duration, from where they rest, each in the space it's placed in.
+ * `auto` orbits a camera resting outside the splats' bounds, and traces the figure 8 for one inside.
  *
  * @param doc - The document.
  * @param track - The generated track.
  * @param inside - Whether its camera rests inside the splats' bounds, world space; `auto` asks.
- * @returns The keyed track, or null when its node places no camera.
+ * @param carry - Carries a point between the spaces two nodes are placed in, as they rest; needed
+ * when the node looked at isn't the camera node's sibling.
+ * @returns The camera node's position track and the looked-at node's, or null when the node
+ * places no camera or looks at no node.
  */
-const generatedTrack = (doc: ExperienceSettingsV3, track: GeneratedTrack, inside: () => boolean): Track | null => {
+const generatedTrack = (
+    doc: ExperienceSettingsV3,
+    track: GeneratedTrack,
+    inside: () => boolean,
+    carry: Carry = same
+): [Track, Track] | null => {
     const { node } = track.target;
     const camera = doc.elements?.camera?.find((c) => c.node === node);
-    if (!camera) return null;
-    const { position = [0, 0, 0], rotation: euler = [0, 0, 0], scale = 1 } = doc.nodes[node]?.transform ?? {};
-    rotation
-        .setFromEulerAngles(euler[0], euler[1], euler[2])
-        .transformVector(ahead.set(0, 0, -camera.focus * scale), ahead);
-    const from = { x: position[0], y: position[1], z: position[2] };
-    const to = { x: from.x + ahead.x, y: from.y + ahead.y, z: from.z + ahead.z };
+    const looked = doc.nodes[node]?.lookAt?.node;
+    if (!camera || looked === undefined) return null;
+    const rest = (index: number) => {
+        const [x, y, z] = doc.nodes[index]?.transform?.position ?? [0, 0, 0];
+        return { x, y, z };
+    };
     const path = track.generate === 'auto' ? (inside() ? 'figure8' : 'rotate') : track.generate;
-    const made = (path === 'rotate' ? createRotateTrack : createFigure8Track)(from, to, camera.fov);
+    const { x, y, z } = rest(looked);
+    const [tx, ty, tz] = carry([x, y, z], looked, node);
+    const made = (path === 'rotate' ? createRotateTrack : createFigure8Track)(
+        rest(node),
+        { x: tx, y: ty, z: tz },
+        camera.fov
+    );
     const stretch = track.duration / made.duration;
-    return {
-        target: { node },
+    const curve = (target: number, position: number[]): Track => ({
+        target: { node: target },
         duration: track.duration,
         loopMode: track.loopMode,
         interpolation: 'spline',
         smoothness: made.smoothness,
         keyframes: {
             times: made.keyframes.times.map((t) => (t / made.frameRate) * stretch),
-            values: {
-                position: made.keyframes.values.position.slice(),
-                lookAt: made.keyframes.values.target.slice()
-            }
+            values: { position: position.slice() }
         }
-    };
+    });
+    const targets = made.keyframes.values.target;
+    const back: number[] = [];
+    for (let k = 0; k < targets.length; k += 3) back.push(...carry(targets.slice(k, k + 3), node, looked));
+    return [curve(node, made.keyframes.values.position), curve(looked, back)];
 };
 
 /**
@@ -63,18 +79,19 @@ const generatedTrack = (doc: ExperienceSettingsV3, track: GeneratedTrack, inside
  * @param doc - The document.
  * @param animation - The animation.
  * @param inside - Whether a node rests inside the splats' bounds, world space; `auto` asks.
+ * @param carry - Carries a point between the spaces two nodes are placed in, as they rest.
  * @returns The animation, every track keyed; the animation itself when none is generated.
  */
 const playedAnimation = (
     doc: ExperienceSettingsV3,
     animation: Animation,
-    inside: (node: number) => boolean
+    inside: (node: number) => boolean,
+    carry: Carry = same
 ): PlayedAnimation => {
     if (animation.tracks.every(isKeyed)) return animation as PlayedAnimation;
     const tracks = animation.tracks.flatMap((track) => {
         if (isKeyed(track)) return [track];
-        const made = generatedTrack(doc, track, () => inside(track.target.node));
-        return made ? [made] : [];
+        return generatedTrack(doc, track, () => inside(track.target.node), carry) ?? [];
     });
     return { ...animation, tracks };
 };
@@ -84,10 +101,14 @@ const playedAnimation = (
  *
  * @param doc - The document.
  * @param inside - Whether a node rests inside the splats' bounds, world space; `auto` asks.
+ * @param carry - Carries a point between the spaces two nodes are placed in, as they rest.
  * @returns The animations.
  */
-const playedAnimations = (doc: ExperienceSettingsV3, inside: (node: number) => boolean): PlayedAnimation[] =>
-    (doc.animations ?? []).map((animation) => playedAnimation(doc, animation, inside));
+const playedAnimations = (
+    doc: ExperienceSettingsV3,
+    inside: (node: number) => boolean,
+    carry: Carry = same
+): PlayedAnimation[] => (doc.animations ?? []).map((animation) => playedAnimation(doc, animation, inside, carry));
 
-export type { PlayedAnimation };
+export type { Carry, PlayedAnimation };
 export { generatedTrack, playedAnimation, playedAnimations };

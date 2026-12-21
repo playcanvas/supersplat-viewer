@@ -363,6 +363,11 @@ class WalkController implements CameraController {
         this.bound?.(this._position, true);
     }
 
+    face(angles: Vec3) {
+        this._angles.set(angles.x, angles.y, 0);
+        this._targetAngles.copy(this._angles);
+    }
+
     onExit(_camera: Camera): void {
         // nothing to clean up
     }

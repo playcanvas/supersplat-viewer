@@ -151,6 +151,11 @@ class FlyController implements CameraController {
         camera.fov = this.fov;
     }
 
+    face(angles: Vec3) {
+        this._angles.set(angles.x, angles.y, 0);
+        this._targetAngles.copy(this._angles);
+    }
+
     onExit(_camera: Camera) {
         // no cleanup needed
     }

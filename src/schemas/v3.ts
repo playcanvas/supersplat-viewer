@@ -81,11 +81,23 @@ type Assets = {
 // --- scene hierarchy ---
 
 /**
+ * What a node looks at: `node`, any node but itself and those below it (which turning it would
+ * move), whose origin the node's -Z turns to, the parent's +Y up; `roll` (degrees, default 0,
+ * animatable) then turns it about its own Z. It takes the place of the node's rotation, so the node
+ * has none of its own. Nodes looking at others turn in order, so their turning mustn't loop.
+ */
+type LookAt = {
+    node: number;
+    roll?: number;
+};
+
+/**
  * A node: spatial layout and grouping only. `children` are indices into `nodes`. Elements name
  * the node that places them.
  */
 type SceneNode = Named & {
     transform?: Transform;
+    lookAt?: LookAt;
     children?: number[];
 };
 
@@ -240,14 +252,20 @@ type Transition = {
 
 /**
  * A camera at its node's transform, looking down the node's -Z with +Y up; each camera has a node
- * of its own. Animating the node moves the camera.
+ * of its own. Animating the node moves the camera. A node that looks at another (`lookAt`) aims the
+ * camera at it, that node being the focus point, whoever moves the camera: an animation, or the
+ * user's modes within their limits, bounds and collision, the view then turned to it (and by its
+ * roll) each frame.
  */
 type Camera = Named & {
     node: number;
     /** Vertical field of view, degrees. Animatable. */
     fov: number;
-    /** Distance ahead to the focus point, orbit's centre, in the node's units. Greater than 0. */
-    focus: number;
+    /**
+     * Distance ahead to the focus point, orbit's centre, in the node's units. Greater than 0.
+     * Required unless the node looks at another, which is then the focus point (and `focus` absent).
+     */
+    focus?: number;
     /** Absent: every mode, unlimited. */
     controls?: CameraControls;
     /** How the view through it looks: an index into `looks`. Default 0. */
@@ -423,9 +441,10 @@ type Annotation = Named & {
  * camera; `visible` (0 or 1) and `time` on a splat; `gain` on a sound; `enabled` on an effect;
  * `position`, `rotation` (Euler degrees, as its `transform`'s, interpolated each angle on its own,
  * so a key 360 on turns once round) and `scale` (uniform) on a node, in its parent's space, in
- * place of its `transform`, or `lookAt` in place of `rotation`: a point in the parent's
- * space the node's -Z turns to, the parent's +Y up; `timeOfDay` on `background.skybox`). A camera
- * moves with its node. The viewer ignores targets and values it doesn't know. All
+ * place of its `transform`, and `roll` (degrees) on a node that looks at another, in place of its
+ * `lookAt.roll`, a node looking at another having no `rotation`; `timeOfDay` on
+ * `background.skybox`). A camera moves with its node, and turns with the node its node looks at.
+ * The viewer ignores targets and values it doesn't know. All
  * times are in seconds, as in glTF. Keyframe times are non-decreasing and within `duration`; two
  * keys at the same time are a cut, an instant jump. A track is self-contained: its `duration`,
  * `loopMode` and `interpolation` define its whole curve, so it means the same in any animation.
@@ -454,12 +473,12 @@ type Marker = {
 
 /**
  * A camera path the viewer makes, in place of keys, for the camera on the target node (a locked
- * one): from where the camera rests and, for `auto`, the splats' bounds, so the viewer can change
- * how it's made and every document asking for it follows. `rotate` orbits the camera's focus
- * point, `figure8` traces a small figure 8 about where it is, and `auto` chooses as the viewer
- * does for a scene with no animation (rotate from outside the splats' bounds, else the figure 8).
- * It writes the node's `position` and `lookAt`, going round once per `duration`, which `loopMode`
- * maps the animation's clock onto as a keyed track's does.
+ * one, its node looking at another): from where the two rest and, for `auto`, the splats'
+ * bounds, so the viewer can change how it's made and every document asking for it follows.
+ * `rotate` orbits the node looked at, `figure8` traces a small figure 8 about where the camera is,
+ * and `auto` chooses as the viewer does for a scene with no animation (rotate from outside the
+ * splats' bounds, else the figure 8). It writes the `position` of both nodes, going round once
+ * per `duration`, which `loopMode` maps the animation's clock onto as a keyed track's does.
  */
 type GeneratedTrack = {
     target: { node: number };
@@ -643,9 +662,10 @@ const GENERATED_PATHS = ['auto', 'rotate', 'figure8'] as const;
 /** Whether a track is keyed, not generated. */
 const isKeyed = (track: Track | GeneratedTrack): track is Track => !('generate' in track);
 
-// The values a track writes on its target: its keys', or a generated path's
+// The values a track writes on its target: its keys', or a generated path's (which also writes the
+// position of the node its node looks at)
 const trackValues = (track: Track | GeneratedTrack) =>
-    isKeyed(track) ? Object.keys(track.keyframes.values) : ['position', 'lookAt'];
+    isKeyed(track) ? Object.keys(track.keyframes.values) : ['position'];
 const INTERPOLATIONS = ['step', 'linear', 'spline'] as const;
 const CAMERA_MODES = ['orbit', 'fly', 'walk'] as const;
 const TRANSITION_TYPES = ['blend', 'fade'] as const;
@@ -671,12 +691,12 @@ const TARGET_VALUES: Record<string, Map<string, number>> = {
         ['pitch', 1]
     ]),
     effect: new Map([['enabled', 1]]),
-    // a node's transform in its parent's space: rotation as Euler degrees, as its transform's, or a
-    // point to look at in its place; scale uniform
+    // a node's transform in its parent's space: rotation as Euler degrees, as its transform's, or
+    // the roll of one looking at another; scale uniform
     node: new Map([
         ['position', 3],
         ['rotation', 3],
-        ['lookAt', 3],
+        ['roll', 1],
         ['scale', 1]
     ])
 };
@@ -721,12 +741,8 @@ const VOLUME_EVENTS = ['enter', 'exit', 'click'];
 const ANNOTATION_EVENTS = ['select', 'deselect'];
 const ANIMATION_EVENTS = ['end', 'interrupt'];
 // Node values that move what the node places: an animation writing them on a camera's node moves
-// the camera
-const NODE_PLACE_VALUES = ['position', 'rotation', 'lookAt'];
-
-// The name a value is written under: `lookAt` turns a node as `rotation` does, so the two are one
-// value for ownership and conflicts
-const writtenName = (target: TrackTarget, name: string) => ('node' in target && name === 'lookAt' ? 'rotation' : name);
+// the camera, as `position` on the node it looks at does
+const NODE_PLACE_VALUES = ['position', 'rotation', 'roll'];
 
 type AssetType = (typeof ASSET_TYPES)[number];
 
@@ -918,6 +934,14 @@ const validateNode = (data: unknown, path: string): SceneNode => {
     const obj = assertObject(data, path);
     validateName(obj, path);
     if (obj.transform !== undefined) validateTransform(obj.transform, `${path}.transform`);
+    if (obj.lookAt !== undefined) {
+        const lookAt = assertObject(obj.lookAt, `${path}.lookAt`);
+        assertIndex(lookAt.node, `${path}.lookAt.node`);
+        if (lookAt.roll !== undefined) assertNumber(lookAt.roll, `${path}.lookAt.roll`);
+        if ((obj.transform as Transform | undefined)?.rotation !== undefined) {
+            throw new Error(`${path}.transform.rotation must be absent: the node it looks at turns it`);
+        }
+    }
     validateList(obj.children, `${path}.children`, assertIndex);
     return data as SceneNode;
 };
@@ -1020,7 +1044,7 @@ const validateCamera = (data: unknown, path: string): Camera => {
     validateName(obj, path);
     assertIndex(obj.node, `${path}.node`);
     assertNumber(obj.fov, `${path}.fov`);
-    assertPositive(obj.focus, `${path}.focus`);
+    if (obj.focus !== undefined) assertPositive(obj.focus, `${path}.focus`);
     if (obj.controls !== undefined) validateCameraControls(obj.controls, `${path}.controls`);
     if (obj.look !== undefined) assertIndex(obj.look, `${path}.look`);
     if (obj.fade !== undefined) assertUnit(obj.fade, `${path}.fade`);
@@ -1185,9 +1209,6 @@ const validateTrack = (data: unknown, path: string): Track | GeneratedTrack => {
         }
         checkUnitValue(name, numbers, vp);
     });
-    if ('node' in target && vals.rotation !== undefined && vals.lookAt !== undefined) {
-        throw new Error(`${path}.keyframes.values must have rotation or lookAt, not both`);
-    }
 
     // Times are within the track and non-decreasing; a repeated time is a cut, with at least one
     // key either side
@@ -1229,7 +1250,7 @@ const validateAnimation = (data: unknown, path: string): Animation => {
     const written = new Map<string, number>();
     (obj.tracks as (Track | GeneratedTrack)[]).forEach((track, j) => {
         trackValues(track).forEach((name) => {
-            const key = `${JSON.stringify(track.target)} ${writtenName(track.target, name)}`;
+            const key = `${JSON.stringify(track.target)} ${name}`;
             if (written.has(key)) {
                 throw new Error(
                     `${path}.tracks[${j}] writes ${name} on the same target as tracks[${written.get(key)}]`
@@ -1366,6 +1387,47 @@ const elementName = (settings: ExperienceSettingsV3, element: { name?: string; n
     element.name ?? (element.node === undefined ? undefined : settings.nodes[element.node]?.name);
 
 /**
+ * The nodes looking at others, in the order to turn them: each after those turning a node above it
+ * or above the node it looks at, which move where it is and what it looks at. The nodes are trees.
+ *
+ * @param nodes - The document's nodes.
+ * @returns Their indices, in order.
+ * @throws When a node looks at itself or a node below it (turning it would move what it looks at),
+ * or turning them loops.
+ */
+const aimOrder = (nodes: readonly SceneNode[]): number[] => {
+    const parent = new Array<number>(nodes.length).fill(-1);
+    nodes.forEach((n, i) => (n.children ?? []).forEach((c) => (parent[c] = i)));
+    const above = (i: number) => {
+        const out: number[] = [];
+        for (let p = parent[i]; p >= 0 && out.length < nodes.length; p = parent[p]) out.push(p);
+        return out;
+    };
+    nodes.forEach((n, i) => {
+        if (!n.lookAt) return;
+        const lp = `settings.nodes[${i}].lookAt.node`;
+        if (n.lookAt.node === i) throw new Error(`${lp} must be another node, not node ${i} itself`);
+        if (above(n.lookAt.node).includes(i)) {
+            throw new Error(`${lp} must not be below node ${i}, which turning would move it, got ${n.lookAt.node}`);
+        }
+    });
+    const order: number[] = [];
+    const state = new Map<number, 'visiting' | 'done'>();
+    const visit = (i: number) => {
+        if (state.get(i) === 'done') return;
+        if (state.get(i) === 'visiting') {
+            throw new Error(`settings.nodes[${i}].lookAt loops: turning it depends on turning it`);
+        }
+        state.set(i, 'visiting');
+        for (const n of [...above(i), ...above(nodes[i].lookAt!.node)]) if (nodes[n]?.lookAt) visit(n);
+        state.set(i, 'done');
+        order.push(i);
+    };
+    nodes.forEach((n, i) => n.lookAt && visit(i));
+    return order;
+};
+
+/**
  * Checks the rules that span the document: every index in range of the array it names, the nodes
  * forming trees (each node with at most one parent, no cycles), at most one collision and only under rotations about the vertical
  * axis, action targets, and the animation rules. Runs after shape validation, so the input is
@@ -1414,7 +1476,7 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
     const visit = (index: number, parentUpright: boolean) => {
         reached[index] = true;
         const r = nodes[index].transform?.rotation;
-        upright[index] = parentUpright && (!r || (r[0] === 0 && r[2] === 0));
+        upright[index] = parentUpright && !nodes[index].lookAt && (!r || (r[0] === 0 && r[2] === 0));
         (nodes[index].children ?? []).forEach((child) => visit(child, upright[index]));
     };
     nodes.forEach((_, i) => {
@@ -1427,6 +1489,12 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
         );
     }
 
+    // a node looks at any node but itself and those below it, and turning them doesn't loop
+    nodes.forEach((node, i) => {
+        if (node.lookAt) checkNode(node.lookAt.node, `settings.nodes[${i}].lookAt.node`);
+    });
+    aimOrder(nodes);
+
     // elements: their node and assets
     splats.forEach((s, i) => {
         checkNode(s.node, `settings.elements.splat[${i}].node`);
@@ -1435,6 +1503,8 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
     });
     // each camera at a node of its own, as the node's transform is the camera's
     const nodeCamera = new Map<number, number>();
+    // the locked cameras whose node looks at a node, by that node: moving it turns their view
+    const lookedAtBy = new Map<number, number[]>();
     cameras.forEach((c, i) => {
         const cp = `settings.elements.camera[${i}].node`;
         checkNode(c.node, cp);
@@ -1442,6 +1512,18 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
             throw new Error(`${cp}: node ${c.node} already places camera ${nodeCamera.get(c.node)}`);
         }
         nodeCamera.set(c.node, i);
+        const looksAt = nodes[c.node].lookAt?.node;
+        if (looksAt !== undefined) {
+            if (c.focus !== undefined) {
+                throw new Error(
+                    `settings.elements.camera[${i}].focus must be absent: its node looks at node ${looksAt}, the focus point`
+                );
+            }
+            // moving it turns a locked camera's view; a camera the user moves only rests facing it
+            if (isLocked(c)) lookedAtBy.set(looksAt, [...(lookedAtBy.get(looksAt) ?? []), i]);
+        } else if (c.focus === undefined) {
+            throw new Error(`settings.elements.camera[${i}].focus is required unless its node looks at another`);
+        }
         if (c.look !== undefined) {
             checkIndex(c.look, settings.looks.length, 'looks', `settings.elements.camera[${i}].look`);
         }
@@ -1524,6 +1606,17 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
         else if ('effect' in t) checkIndex(t.effect, effects.length, 'elements.effect', `${path}.effect`);
         else if ('node' in t) checkNode(t.node, `${path}.node`);
     };
+    // a node looking at another has a roll and no rotation; any other node, the reverse
+    const checkNodeValues = (t: TrackTarget, names: string[], path: string) => {
+        if (!('node' in t)) return;
+        const aimed = nodes[t.node].lookAt !== undefined;
+        if (aimed && names.includes('rotation')) {
+            throw new Error(`${path} writes rotation on node ${t.node}, which the node it looks at turns: write roll`);
+        }
+        if (!aimed && names.includes('roll')) {
+            throw new Error(`${path} writes roll on node ${t.node}, which looks at no node`);
+        }
+    };
 
     // action targets
     const checkActions = (list: Action[] | undefined, path: string) => {
@@ -1540,6 +1633,7 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
                     break;
                 case 'set':
                     checkTarget(a.target, `${ap}.target`);
+                    checkNodeValues(a.target, Object.keys(a.values), ap);
                     break;
                 case 'setCamera':
                     checkIndex(a.camera, cameras.length, 'elements.camera', `${ap}.camera`);
@@ -1556,31 +1650,47 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
     volumes.forEach((v, i) => checkEvents(v.on, `settings.elements.volume[${i}].on`));
     annotations.forEach((a, i) => checkEvents(a.on, `settings.elements.annotation[${i}].on`));
 
-    // animations: targets resolve, and one camera moved per animation, because the viewer looks
-    // through one camera at a time
+    // animations: targets resolve, and the cameras they move are locked
     animations.forEach((animation, i) => {
         const ap = `settings.animations[${i}]`;
-        let movedCamera: number | null = null;
+        // the nodes whose position a track writes: a generated path writes the node its camera's
+        // node looks at too, which no other track may
+        const positioned = new Map<number, number>();
+        const position = (node: number, j: number) => {
+            if (positioned.has(node)) {
+                throw new Error(
+                    `${ap}.tracks[${j}] writes position on node ${node}, as tracks[${positioned.get(node)}] does`
+                );
+            }
+            positioned.set(node, j);
+        };
         animation.tracks.forEach((track, j) => {
             const t = track.target;
-            checkTarget(t, `${ap}.tracks[${j}].target`);
-            const camera = 'node' in t ? nodeCamera.get(t.node) : undefined;
-            if (!isKeyed(track) && camera === undefined) {
-                throw new Error(`${ap}.tracks[${j}] generates a camera path on a node that places no camera`);
+            const tp = `${ap}.tracks[${j}]`;
+            checkTarget(t, `${tp}.target`);
+            const names = trackValues(track);
+            checkNodeValues(t, names, tp);
+            if (!('node' in t)) return;
+            const own = nodeCamera.get(t.node);
+            const moves = own !== undefined && names.some((name) => NODE_PLACE_VALUES.includes(name)) ? [own] : [];
+            if (names.includes('position')) {
+                position(t.node, j);
+                moves.push(...(lookedAtBy.get(t.node) ?? []));
             }
-            if (camera !== undefined && trackValues(track).some((name) => NODE_PLACE_VALUES.includes(name))) {
+            if (!isKeyed(track)) {
+                const looksAt = nodes[t.node].lookAt?.node;
+                if (own === undefined) throw new Error(`${tp} generates a camera path on a node that places no camera`);
+                if (looksAt === undefined) {
+                    throw new Error(`${tp} generates a camera path for camera ${own}, whose node looks at no node`);
+                }
+                position(looksAt, j);
+                moves.push(...(lookedAtBy.get(looksAt) ?? []));
+            }
+            moves.forEach((camera) => {
                 if (!isLocked(cameras[camera])) {
-                    throw new Error(
-                        `${ap}.tracks[${j}] moves camera ${camera}, which the user moves: lock it (controls.modes: [])`
-                    );
+                    throw new Error(`${tp} moves camera ${camera}, which the user moves: lock it (controls.modes: [])`);
                 }
-                if (movedCamera !== null && movedCamera !== camera) {
-                    throw new Error(
-                        `${ap}.tracks[${j}] moves camera ${camera}, but this animation already moves camera ${movedCamera}`
-                    );
-                }
-                movedCamera = camera;
-            }
+            });
         });
         (animation.markers ?? []).forEach((m, j) => checkActions(m.actions, `${ap}.markers[${j}].actions`));
         checkEvents(animation.on, `${ap}.on`);
@@ -1709,7 +1819,7 @@ const validateV3 = (data: unknown, options: { strict?: boolean } = {}): Experien
     return settings;
 };
 
-export { MAX_VOLUME_SHAPES, elementName, isKeyed, isLocked, validateV3 };
+export { MAX_VOLUME_SHAPES, aimOrder, elementName, isKeyed, isLocked, validateV3 };
 export type {
     Vec3,
     Named,
@@ -1720,6 +1830,7 @@ export type {
     Asset,
     Assets,
     SceneNode,
+    LookAt,
     Action,
     Events,
     Elements,

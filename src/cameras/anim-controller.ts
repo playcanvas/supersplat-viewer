@@ -8,6 +8,8 @@ type ViewPose = {
     position: Vec3;
     target: Vec3;
     fov: number;
+    /** Degrees about the view direction. */
+    roll: number;
 };
 
 /**
@@ -39,6 +41,7 @@ class AnimController implements CameraController {
         if (!pose) return;
         camera.look(pose.position, pose.target);
         camera.fov = pose.fov;
+        camera.roll = pose.roll;
     }
 }
 

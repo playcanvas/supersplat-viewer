@@ -11,7 +11,7 @@ import { gsplatFormatOf, importSettings, validateSettings, validateV3 } from '..
 describe('validateV3', () => {
     const T = { duration: 10, loopMode: 'none', interpolation: 'linear' };
     const pose = { position: [0, 1, 0], lookAt: [0, 1, -1], fov: 60 };
-    // the tour moves camera 1's node 3, aiming it at a point
+    // the tour moves camera 1's node 3, which looks at node 2, and rolls it
     const track = {
         ...T,
         target: { node: 3 },
@@ -19,7 +19,7 @@ describe('validateV3', () => {
         smoothness: 1,
         keyframes: {
             times: [0, 10],
-            values: { position: [0, 1, 0, 1, 1, 0], lookAt: [0, 1, -1, 1, 1, -1] }
+            values: { position: [0, 1, 0, 1, 1, 0], roll: [0, 15] }
         }
     };
     const pe = {
@@ -52,7 +52,7 @@ describe('validateV3', () => {
             { name: 'Scene', transform: { rotation: [0, 45, 0] }, children: [1, 2, 3] },
             { name: 'Garden' },
             { name: 'Entrance' },
-            { name: 'Tour' }
+            { name: 'Tour', lookAt: { node: 2 } }
         ],
         elements: {
             splat: [
@@ -69,7 +69,7 @@ describe('validateV3', () => {
                     transition: { type: 'blend' },
                     listed: true
                 },
-                { node: 3, fov: 60, focus: 1, controls: { modes: [], takeover: 0 }, transition: { type: 'fade', duration: 1 } }
+                { node: 3, fov: 60, controls: { modes: [], takeover: 0 }, transition: { type: 'fade', duration: 1 } }
             ],
             sound: [
                 { audio: 0, gain: 0.4, loop: true, autoplay: true },
@@ -154,6 +154,53 @@ describe('validateV3', () => {
 
     // --- structure ---
     expectOk('full example', base());
+    expectErr(
+        'a node looking at itself',
+        mod((s) => {
+            s.nodes[3].lookAt = { node: 3 };
+        })
+    );
+    expectOk(
+        'a node looking at one elsewhere in the tree, above it',
+        mod((s) => {
+            s.nodes[3].lookAt = { node: 0 };
+        }),
+        true
+    );
+    expectErr(
+        'a node looking at one below it, which turning it would move',
+        mod((s) => {
+            s.nodes.push({ name: 'Lens' });
+            s.nodes[3].children = [4];
+            s.nodes[3].lookAt = { node: 4 };
+        })
+    );
+    expectErr(
+        'nodes whose turning loops: each looks at a node under the other',
+        mod((s) => {
+            // 4 P looks at 7 (under 5 Q), and Q at 6 (under P)
+            s.nodes.push({ name: 'P', children: [6], lookAt: { node: 7 } }, { name: 'Q', children: [7], lookAt: { node: 6 } }, {}, {});
+            s.nodes[0].children.push(4, 5);
+        })
+    );
+    expectErr(
+        'a node looking at another with a rotation of its own',
+        mod((s) => {
+            s.nodes[3].transform = { rotation: [0, 10, 0] };
+        })
+    );
+    expectErr(
+        "a camera with a focus whose node looks at another",
+        mod((s) => {
+            el(s).camera[1].focus = 1;
+        })
+    );
+    expectErr(
+        'a camera with no focus whose node looks at nothing',
+        mod((s) => {
+            delete el(s).camera[0].focus;
+        })
+    );
     expectOk('full example, strict', base(), true);
     expectOk('minimal: one node', minimal([{}]));
     expectOk('no nodes', minimal([]));
@@ -1080,9 +1127,14 @@ describe('validateV3', () => {
         setOn({ action: 'set', target: { camera: 0 }, values: { position: [1, 2, 3] } })
     );
     expectOk(
-        'set node position (array) and look-at point',
-        setOn({ action: 'set', target: { node: 2 }, values: { position: [1, 2, 3], lookAt: [0, 0, 0] } }),
+        'set node position (array)',
+        setOn({ action: 'set', target: { node: 1 }, values: { position: [1, 2, 3] } }),
         true
+    );
+    expectOk('set the roll of a node looking at another', setOn({ action: 'set', target: { node: 3 }, values: { roll: 30 } }), true);
+    expectErr(
+        'set the rotation of a node looking at another',
+        setOn({ action: 'set', target: { node: 3 }, values: { rotation: [0, 30, 0] } })
     );
     expectErr(
         'set node position with 2 numbers',
@@ -1254,16 +1306,34 @@ describe('validateV3', () => {
     };
     expectOk('a node transform track, strict', withTracks([nodeTrack]), true);
     expectErr(
-        'a node track with rotation and lookAt',
-        withTracks([
-            {
-                ...nodeTrack,
-                keyframes: { times: [0], values: { rotation: [0, 0, 0], lookAt: [0, 0, -1] } }
-            }
-        ])
+        'rotation on a node looking at another',
+        withTracks([{ ...nodeTrack, target: { node: 3 }, keyframes: { times: [0], values: { rotation: [0, 0, 0] } } }])
     );
     expectErr(
-        'rotation and lookAt on one node from two tracks',
+        'roll on a node looking at nothing',
+        withTracks([{ ...nodeTrack, keyframes: { times: [0], values: { roll: [10] } } }])
+    );
+    expectOk(
+        'moving the node a camera the user moves looks at, which only rests facing it',
+        mod((s) => {
+            s.nodes[2].lookAt = { node: 1 };
+            delete el(s).camera[0].focus;
+            s.animations[0].tracks = [track, { ...nodeTrack, keyframes: { times: [0], values: { position: [0, 0, 0] } } }];
+        })
+    );
+    expectOk(
+        'an animation moving two locked cameras, a tour cutting between shots',
+        mod((s) => {
+            s.nodes.push({ name: 'Crane' });
+            s.nodes[0].children.push(4);
+            el(s).camera.push({ node: 4, fov: 60, focus: 1, controls: { modes: [], takeover: 0 } });
+            s.animations[0].tracks = [track, { ...nodeTrack, target: { node: 4 }, keyframes: { times: [0], values: { position: [0, 0, 0] } } }];
+            s.animations[0].markers.push({ time: 5, actions: [{ action: 'setCamera', camera: 2 }] });
+        }),
+        true
+    );
+    expectErr(
+        'rotation on a camera the user moves',
         withTracks([{ ...nodeTrack, target: { node: 2 }, keyframes: { times: [0], values: { rotation: [0, 0, 0] } } }])
     );
     expectErr(
@@ -1479,8 +1549,8 @@ describe('validateV3', () => {
     const block = md.slice(open, md.indexOf('```', open));
     // six camera keys: fill the elided arrays, then strip comments and trailing commas
     const src = block
-        .replace(/"position": \[ \/\* … \*\/ \]/, `"position": ${JSON.stringify(new Array(18).fill(0))}`)
-        .replace(/"lookAt": \[ \/\* … \*\/ \]/, `"lookAt": ${JSON.stringify(new Array(18).fill(0))}`)
+        .replace(/"position": \[ \/\* … \*\/ \]/g, `"position": ${JSON.stringify(new Array(18).fill(0))}`)
+        .replace(/"roll": \[ \/\* … \*\/ \]/, `"roll": ${JSON.stringify(new Array(6).fill(0))}`)
         .replace(/"fov": \[ \/\* … \*\/ \]/, `"fov": ${JSON.stringify(new Array(6).fill(60))}`)
         .replace(/(^|\s)\/\/.*$/gm, '$1')
         .replace(/,(\s*[}\]])/g, '$1');
@@ -1527,12 +1597,14 @@ describe('migration from v2', () => {
         ...overrides
     });
 
-    // where a migrated camera's node puts it, and the point `focus` ahead of it: the node's
-    // rotation is Euler angles as the engine reads them (`Quat.setFromEulerAngles`), turning -Z
-    // to look ahead (`Quat.transformVector`)
+    // where a migrated camera's node puts it, and the point it looks at: the node its node looks
+    // at, else `focus` ahead of it, the node's rotation being Euler angles as the engine reads
+    // them (`Quat.setFromEulerAngles`), turning -Z to look ahead (`Quat.transformVector`)
     const placeOf = (v3, index) => {
         const camera = v3.elements.camera[index];
         const { position, rotation } = v3.nodes[camera.node].transform;
+        const looked = v3.nodes[camera.node].lookAt?.node;
+        if (looked !== undefined) return { position, lookAt: v3.nodes[looked].transform.position };
         const [sx, sy, sz] = rotation.map((d) => Math.sin((d * Math.PI) / 360));
         const [cx, cy, cz] = rotation.map((d) => Math.cos((d * Math.PI) / 360));
         const qx = sx * cy * cz - cx * sy * sz;
@@ -1570,9 +1642,9 @@ describe('migration from v2', () => {
 
     it('puts everything under one top-level node with no transform, each camera on a child', () => {
         const v3 = importSettings(v2(), { contentUrl: 'scene/lod-meta.json' });
-        // camera 0's, and the tour's that its idle animation moves
-        assert.deepStrictEqual(v3.nodes[0], { children: [1, 2] });
-        assert.strictEqual(v3.nodes.length, 3);
+        // camera 0's, and the tour's that its idle animation moves, beside what it looks at
+        assert.deepStrictEqual(v3.nodes[0], { children: [1, 2, 3] });
+        assert.strictEqual(v3.nodes.length, 4);
         assert.deepStrictEqual(v3.elements.splat, [{ node: 0, gsplat: 0 }]);
         assert.deepStrictEqual(v3.assets.gsplat, [{ url: 'scene/lod-meta.json', format: 'streamed-sog' }]);
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
@@ -1609,17 +1681,17 @@ describe('migration from v2', () => {
             camera: { initial: { position: [2, 2, 2], target: [1, 1, 1], fov: 50 } }
         };
         const v3 = importSettings(v2({ annotations: [annotation, { ...annotation, position: [1, 0, 0], title: 'U' }] }));
-        // nodes: 0 the scene, 1 camera 0's, 2 the idle tour's, 3 the group, 4 the shared camera's,
-        // 5 and 6 the annotations
-        assert.deepStrictEqual(v3.nodes[0].children, [1, 2, 3]);
-        assert.deepStrictEqual(v3.nodes[3], { name: 'Annotations', children: [4, 5, 6] });
-        assert.deepStrictEqual(v3.nodes[5], { transform: { position: [0, 0, 0] } });
-        assert.deepStrictEqual(v3.nodes[6], { transform: { position: [1, 0, 0] } });
+        // nodes: 0 the scene, 1 camera 0's, 2 the idle tour's, 3 what it looks at, 4 the group,
+        // 5 the shared camera's, 6 and 7 the annotations
+        assert.deepStrictEqual(v3.nodes[0].children, [1, 2, 3, 4]);
+        assert.deepStrictEqual(v3.nodes[4], { name: 'Annotations', children: [5, 6, 7] });
+        assert.deepStrictEqual(v3.nodes[6], { transform: { position: [0, 0, 0] } });
+        assert.deepStrictEqual(v3.nodes[7], { transform: { position: [1, 0, 0] } });
         // each viewed from v2's eye, orbiting the annotation's depth along the view, in its node's
         // space, with its own fov where it isn't the camera's
         const [t, u] = v3.elements.annotation;
-        assert.deepStrictEqual({ ...t, view: null }, { node: 5, title: 'T', text: 'X', camera: 2, view: null });
-        assert.deepStrictEqual({ ...u, view: null }, { node: 6, title: 'U', text: 'X', camera: 2, view: null });
+        assert.deepStrictEqual({ ...t, view: null }, { node: 6, title: 'T', text: 'X', camera: 2, view: null });
+        assert.deepStrictEqual({ ...u, view: null }, { node: 7, title: 'U', text: 'X', camera: 2, view: null });
         near(t.view.position, [2, 2, 2]);
         near(t.view.target, [0, 0, 0]);
         assert.strictEqual(t.view.fov, 50);
@@ -1627,9 +1699,9 @@ describe('migration from v2', () => {
         near(u.view.target, [-2 / 3, 1 / 3, 1 / 3]);
         // one camera under the group, at camera 0's pose, where v2's Reset went; arriving as v2's move did
         const { focus, ...camera } = v3.elements.camera[2];
-        assert.deepStrictEqual(camera, { node: 4, fov: 70, controls: { mode: 'orbit' }, transition: { type: 'blend' } });
+        assert.deepStrictEqual(camera, { node: 5, fov: 70, controls: { mode: 'orbit' }, transition: { type: 'blend' } });
         assert.strictEqual(v3.elements.camera.length, 3);
-        assert.strictEqual(v3.nodes[4].name, 'Camera');
+        assert.strictEqual(v3.nodes[5].name, 'Camera');
         assert.strictEqual(focus, v3.elements.camera[0].focus);
         near(placeOf(v3, 2).lookAt, placeOf(v3, 0).lookAt);
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
@@ -1703,21 +1775,12 @@ describe('migration from v2', () => {
         assert.strictEqual(animation.duration, 2);
         assert.strictEqual(animation.loopMode, 'none');
         assert.strictEqual(animation.frameRate, 30);
-        // the camera's node moves, looking at the target, and the camera's fov follows, each
-        // splined as v2 splined them
+        // the camera's node moves, and the node it looks at moves to the target, and the camera's
+        // fov follows, each splined as v2 splined them
         const curve = { duration: 2, loopMode: 'none', interpolation: 'spline', smoothness: 0.5 };
         assert.deepStrictEqual(animation.tracks, [
-            {
-                target: { node: 2 },
-                ...curve,
-                keyframes: {
-                    times: [0, 1, 2],
-                    values: {
-                        position: [0, 1, 2, 3, 4, 5, 6, 7, 8],
-                        lookAt: [0, 0, 0, 1, 1, 1, 2, 2, 2]
-                    }
-                }
-            },
+            { target: { node: 2 }, ...curve, keyframes: { times: [0, 1, 2], values: { position: [0, 1, 2, 3, 4, 5, 6, 7, 8] } } },
+            { target: { node: 3 }, ...curve, keyframes: { times: [0, 1, 2], values: { position: [0, 0, 0, 1, 1, 1, 2, 2, 2] } } },
             { target: { camera: 1 }, ...curve, keyframes: { times: [0, 1, 2], values: { fov: [60, 65, 70] } } }
         ]);
         // the Tour rests at the track's first key
@@ -1727,10 +1790,9 @@ describe('migration from v2', () => {
         assert.strictEqual(home.name, undefined);
         assert.strictEqual(home.controls, undefined);
         assert.strictEqual(v3.nodes[tour.node].name, 'Tour');
-        assert.deepStrictEqual(
-            { ...tour, focus: undefined },
-            { node: 2, fov: 60, focus: undefined, controls: { modes: [], takeover: 0 } }
-        );
+        assert.deepStrictEqual(tour, { node: 2, fov: 60, controls: { modes: [], takeover: 0 } });
+        assert.deepStrictEqual(v3.nodes[2].lookAt, { node: 3 });
+        assert.strictEqual(v3.nodes[3].name, 'Tour target');
         assert.deepStrictEqual(placeOf(v3, 1).position, [0, 1, 2]);
         near(placeOf(v3, 1).lookAt, [0, 0, 0]);
         assert.deepStrictEqual(v3.start, { camera: 1, animations: [0] });
@@ -1779,16 +1841,18 @@ describe('migration from v2', () => {
             loopMode: 'repeat',
             tracks: [{ target: { node: 2 }, generate: 'auto', duration: 20, loopMode: 'repeat' }]
         });
-        // from outside the bounds, the orbit: 12 keys on a 20 s loop, moving the tour's node
-        const t = generatedTrack(v3, idle.tracks[0], () => false);
+        // from outside the bounds, the orbit: 12 keys on a 20 s loop, moving the tour's node and
+        // the node it looks at
+        const [t, looked] = generatedTrack(v3, idle.tracks[0], () => false);
         assert.deepStrictEqual(t.target, { node: 2 });
+        assert.deepStrictEqual(looked.target, { node: 3 });
         assert.strictEqual(t.duration, 20);
         assert.strictEqual(t.loopMode, 'repeat');
         assert.strictEqual(t.smoothness, 1);
         assert.strictEqual(t.keyframes.times.length, 12);
         // the first key is the camera, the target stays
         near(t.keyframes.values.position.slice(0, 3), [1, 2, 3]);
-        for (let k = 0; k < 12; k++) near(t.keyframes.values.lookAt.slice(k * 3, k * 3 + 3), [0, 1, 0]);
+        for (let k = 0; k < 12; k++) near(looked.keyframes.values.position.slice(k * 3, k * 3 + 3), [0, 1, 0]);
         // the tour rests where the orbit starts, at camera 0, and looks where it looks
         assert.deepStrictEqual(placeOf(v3, 1).position, [1, 2, 3]);
         near(placeOf(v3, 1).lookAt, [0, 1, 0]);
@@ -1801,15 +1865,16 @@ describe('migration from v2', () => {
     it('makes a chosen path whatever the bounds, going round once per the track’s duration', () => {
         const v3 = importSettings(v2(), { contentUrl: 'a.sog', bounds });
         const generated = v3.animations[0].tracks[0];
-        const figure8 = generatedTrack(v3, { ...generated, generate: 'figure8' }, () => false);
+        const [figure8] = generatedTrack(v3, { ...generated, generate: 'figure8' }, () => false);
         assert.strictEqual(figure8.keyframes.times.length, 24);
-        const rotate = generatedTrack(v3, { ...generated, duration: 40, loopMode: 'pingpong', generate: 'rotate' }, () => true);
+        const [rotate] = generatedTrack(v3, { ...generated, duration: 40, loopMode: 'pingpong', generate: 'rotate' }, () => true);
         assert.strictEqual(rotate.keyframes.times.length, 12);
         assert.strictEqual(rotate.duration, 40);
         assert.strictEqual(rotate.loopMode, 'pingpong');
         near([rotate.keyframes.times[1]], [40 / 12]);
-        // none for a node that places no camera
+        // none for a node that places no camera, or one looking at nothing
         assert.strictEqual(generatedTrack(v3, { ...generated, target: { node: 0 } }, () => true), null);
+        assert.strictEqual(generatedTrack(v3, { ...generated, target: { node: 1 } }, () => true), null);
     });
 
     it('plays a generated path beside keyed tracks on other values, and refuses one that clashes', () => {
@@ -1834,9 +1899,16 @@ describe('migration from v2', () => {
             keyframes: { times: [0], values: { position: [0, 0, 0] } }
         });
         assert.throws(() => validateSettings(clash), /writes position on the same target/);
-        // a path on a camera the user moves, or on a node with no camera
+        // or on the node it looks at
+        const aimed = structuredClone(v3);
+        aimed.animations[0].tracks.push({ ...clash.animations[0].tracks[1], target: { node: 3 } });
+        assert.throws(() => validateSettings(aimed), /writes position on node 3/);
+        // a path on a camera looking at nothing, one the user moves, or on a node with no camera
         const free = structuredClone(v3);
         free.animations[0].tracks[0].target = { node: 1 };
+        assert.throws(() => validateSettings(free), /looks at no node/);
+        free.nodes[1] = { ...free.nodes[1], transform: { position: [1, 2, 3] }, lookAt: { node: 3 } };
+        delete free.elements.camera[0].focus;
         assert.throws(() => validateSettings(free), /which the user moves/);
         const none = structuredClone(v3);
         none.animations[0].tracks[0].target = { node: 0 };
@@ -1861,7 +1933,7 @@ describe('migration from v2', () => {
         const inside = [{ initial: { position: [0.5, 1, 0.5], target: [0, 1, -3], fov: 70 } }];
         const v3 = importSettings(v2({ cameras: inside }), { contentUrl: 'a.sog', bounds });
         assert.strictEqual(v3.animations[0].tracks[0].generate, 'auto');
-        assert.strictEqual(generatedTrack(v3, v3.animations[0].tracks[0], () => true).keyframes.times.length, 24);
+        assert.strictEqual(generatedTrack(v3, v3.animations[0].tracks[0], () => true)[0].keyframes.times.length, 24);
         assert.deepStrictEqual(v3.start, { camera: 1, animations: [0] });
     });
 
@@ -1948,7 +2020,7 @@ describe('migration from v2', () => {
         assert.deepStrictEqual(a, b);
         // and shares no arrays with it
         a.nodes[1].transform.position[0] = 99;
-        a.animations[0].tracks[0].keyframes.values.lookAt[0] = 99;
+        a.animations[0].tracks[1].keyframes.values.position[0] = 99;
         a.looks[0].postEffects.grading.tint[0] = 99;
         assert.deepStrictEqual(doc, before);
     });

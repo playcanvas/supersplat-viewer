@@ -12,13 +12,23 @@ import type { TargetSource } from './cameras/target-navigation';
 import { WalkController } from './cameras/walk-controller';
 import { WalkSource } from './cameras/walk-source';
 import type { Collision } from './collision';
-import { easeOut } from './core/math';
+import { easeOut, vecToAngles } from './core/math';
 import { DEFAULT_CAMERA_FOV } from './schemas/defaults';
 import type { CameraControls, Transition } from './settings';
 import type { CameraMode, Global } from './types';
 
 // the modes a user can choose; the animation camera is not one
 type UserMode = Exclude<CameraMode, 'anim'>;
+
+const aimed = new Vec3();
+const toward = new Vec3();
+
+// The view angles looking from one point to another, into `result`; unchanged where they meet
+const facing = (from: Vec3, to: Vec3, result: Vec3) => {
+    toward.sub2(to, from);
+    const length = toward.length();
+    return length > 1e-9 ? vecToAngles(result, toward.mulScalar(1 / length)) : result;
+};
 
 const tmpCamera = new Camera();
 const tmpv = new Vec3();
@@ -147,6 +157,12 @@ class CameraManager {
      * camera manager already applies the takeover's controls.
      */
     onTakeover: () => void = () => undefined;
+
+    /**
+     * What the live camera's node looks at, in world space, and its roll; null for none. The
+     * user's modes move the camera, and the view turns to it each frame, as a locked camera's does.
+     */
+    aim: () => { target: Vec3; roll: number } | null = () => null;
 
     /**
      * Called when the user goes back to the animation from a camera they move (Play, Space, or a
@@ -368,7 +384,15 @@ class CameraManager {
 
             sourcesByMode[state.cameraMode]?.update(dt, this.camera, frame);
 
+            // a camera looking at a node faces it whoever moves it: fly and walk head the way it
+            // faces, and the view turns to it after the mode moves the camera
+            const aim = state.cameraMode === 'anim' ? null : this.aim();
+            if (aim) controller.face?.(facing(target.position, aim.target, aimed));
             controller.update(dt, frame, target);
+            if (state.cameraMode !== 'anim') {
+                if (aim) target.angles.copy(facing(target.position, aim.target, aimed));
+                target.roll = aim?.roll ?? 0;
+            }
 
             if (transitionTimer < 1) {
                 // lerp away from previous camera during transition

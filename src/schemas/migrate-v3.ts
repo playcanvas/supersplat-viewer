@@ -109,14 +109,14 @@ const gsplatFormatOf = (url: string, filename?: string): GsplatFormat => {
     return (name.split('.').pop() ?? '') as GsplatFormat;
 };
 
-// One v2 camera track as a v3 animation moving the tour camera: its node's position and the point it
-// looks at, and its field of view, each splined as v2 splined them (each value is its own curve,
-// so two tracks play as v2's one). Times move from frames to seconds, and the animation keeps the
-// frame rate as the grid editors snap to. A repeating track whose last key lands exactly on its
-// duration loops in v2 over one extra second (`anim-state.ts` in v1.44.0), which only shapes the
-// spline's end tangents, so the track's period (its duration) gains that second, while the
-// animation's clock keeps v2's duration, where v2 wraps
-const migrateAnimTrack = (track: AnimTrackV2, tour: { node: number; camera: number }): Animation => {
+// One v2 camera track as a v3 animation moving the tour camera: its node's position, the position
+// of the node it looks at (v2's target), and its field of view, each splined as v2 splined them
+// (each value is its own curve, so three tracks play as v2's one). Times move from frames to
+// seconds, and the animation keeps the frame rate as the grid editors snap to. A repeating track
+// whose last key lands exactly on its duration loops in v2 over one extra second (`anim-state.ts`
+// in v1.44.0), which only shapes the spline's end tangents, so the track's period (its duration)
+// gains that second, while the animation's clock keeps v2's duration, where v2 wraps
+const migrateAnimTrack = (track: AnimTrackV2, tour: { node: number; target: number; camera: number }): Animation => {
     const { duration, frameRate, loopMode, smoothness, keyframes } = track;
     const times = keyframes.times.map((t) => t / frameRate);
     const extra = loopMode === 'repeat' && keyframes.times[keyframes.times.length - 1] / frameRate === duration ? 1 : 0;
@@ -137,13 +137,12 @@ const migrateAnimTrack = (track: AnimTrackV2, tour: { node: number; camera: numb
             {
                 target: { node: tour.node },
                 ...curve,
-                keyframes: {
-                    times,
-                    values: {
-                        position: keyframes.values.position.slice(),
-                        lookAt: keyframes.values.target.slice()
-                    }
-                }
+                keyframes: { times, values: { position: keyframes.values.position.slice() } }
+            },
+            {
+                target: { node: tour.target },
+                ...curve,
+                keyframes: { times: times.slice(), values: { position: keyframes.values.target.slice() } }
             },
             {
                 target: { camera: tour.camera },
@@ -215,14 +214,15 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
     // 0 when the user takes over, as the v2 viewer's one camera did. Every other v2 scene animated
     // from its first frame: a camera outside the bounds orbited its target, one inside traced a
     // small figure-8 (v1.44.0 `camera-manager.ts`). That's an `auto` generated animation, which the
-    // viewer makes as it loads, after the authored ones so their indices hold. The tour rests at
-    // camera 0's pose for it, else at the first pose of the animation the scene starts with, else
-    // of the first track
+    // viewer makes as it loads, after the authored ones so their indices hold. The tour looks at a
+    // node of its own beside it, "Tour target", which stands for v2's target. The two rest at
+    // camera 0's pose for the made-up animation, else at the first pose of the animation the scene
+    // starts with, else of the first track
     const madeUp = !gsaf && !(v2.startMode === 'animTrack' && v2.animTracks.length > 0) && poses.length > 0;
     const tracks: AnimTrackV2[] = v2.animTracks.slice();
     const startTrack = !gsaf && v2.startMode === 'animTrack' ? tracks[0] : undefined;
     const restTrack = madeUp ? undefined : [startTrack, ...tracks].find((t) => t && t.keyframes.times.length > 0);
-    let tour: { node: number; camera: number } | null = null;
+    let tour: { node: number; target: number; camera: number } | null = null;
     if (cameras.length > 0 && (tracks.length > 0 || madeUp)) {
         const keyed = restTrack?.keyframes.values;
         const pose: CameraPose = keyed
@@ -232,9 +232,16 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
                   fov: keyed.fov[0]
               }
             : poses[0];
-        const camera = addCamera(pose, { controls: { modes: [], takeover: 0 } }, 'Tour');
+        const node = nodes.length;
+        const target = node + 1;
+        nodes[0].children = [...(nodes[0].children ?? []), node, target];
+        nodes.push(
+            { name: 'Tour', transform: { position: [...pose.position] }, lookAt: { node: target } },
+            { name: 'Tour target', transform: { position: [...pose.lookAt] } }
+        );
+        cameras.push({ node, fov: pose.fov, controls: { modes: [], takeover: 0 } });
         nodes[cameras[0].node] = { name: 'Camera', ...nodes[cameras[0].node] };
-        tour = { node: cameras[camera].node, camera };
+        tour = { node, target, camera: cameras.length - 1 };
     }
 
     // each annotation on a node of its own at its position, siblings under a node "Annotations"

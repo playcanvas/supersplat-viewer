@@ -21,6 +21,9 @@ class Camera {
 
     fov = 65;
 
+    /** Degrees about the view direction, which a locked camera's node may turn it by; 0 is level. */
+    roll = 0;
+
     constructor(other?: Camera) {
         if (other) {
             this.copy(other);
@@ -32,6 +35,7 @@ class Camera {
         this.angles.copy(source.angles);
         this.distance = source.distance;
         this.fov = source.fov;
+        this.roll = source.roll;
     }
 
     lerp(a: Camera, b: Camera, t: number) {
@@ -46,6 +50,7 @@ class Camera {
         vecToAngles(this.angles, avec.mulScalar(1.0 / this.distance));
 
         this.fov = math.lerp(a.fov, b.fov, t);
+        this.roll = math.lerp(a.roll, b.roll, t);
     }
 
     // Blend position, view angles and distance directly, rather than through the look-at
@@ -59,6 +64,7 @@ class Camera {
         this.angles.z = math.lerp(a.angles.z, b.angles.z, turn);
         this.distance = math.lerp(a.distance, b.distance, t);
         this.fov = math.lerp(a.fov, b.fov, t);
+        this.roll = math.lerp(a.roll, b.roll, turn);
     }
 
     look(from: Vec3, to: Vec3) {
@@ -79,6 +85,8 @@ class Camera {
 
 type CameraController = {
     onEnter(camera: Camera): void;
+    /** Turns the mode to face the given view angles, as a camera looking at a node does; its turning input then doesn't. */
+    face?(angles: Vec3): void;
     update(deltaTime: number, inputFrame: CameraFrame, camera: Camera): void;
     onExit(camera: Camera): void;
 };

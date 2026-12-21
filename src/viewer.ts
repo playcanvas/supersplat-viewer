@@ -65,6 +65,7 @@ import { SceneGraph } from './scene/scene-graph';
 import { shapeContains, shapeDistance } from './scene/volume-shape';
 import type {
     Action,
+    Camera as SceneCamera,
     CameraPose,
     DynamicSkybox,
     ExperienceSettings,
@@ -847,6 +848,7 @@ class Viewer {
 
             cameraEntity.setPosition(camera.position);
             cameraEntity.setEulerAngles(camera.angles);
+            if (camera.roll !== 0) cameraEntity.rotateLocal(0, 0, camera.roll);
             cameraEntity.camera.fov = camera.fov;
 
             cameraEntity.camera.horizontalFov = graphicsDevice.width > graphicsDevice.height;
@@ -1104,7 +1106,7 @@ class Viewer {
 
             // a generated animation's `auto` path chooses now the splats' bounds are known
             if (this.settings.animations?.some((a) => !a.tracks.every(isKeyed))) {
-                this.player.setAnimations(this.played(this.settings), false, this.cameraNodes());
+                this.player.setAnimations(this.played(this.settings), false, this.cameraNodes(), this.lookedAt());
             }
             // the start animations take their first pose now, paused until the first frame
             for (const index of this.editing ? [] : this.startAnimations()) {
@@ -1115,19 +1117,18 @@ class Viewer {
             this.cameraManager = new CameraManager(global, sceneBound, this.liveOf(this.liveCamera), () =>
                 this.livePose()
             );
+            // a camera the user moves faces the node its node looks at, as a locked one does
+            this.cameraManager.aim = () => this.liveAim();
             // the user's input on a locked camera hands the view to its takeover camera
             this.cameraManager.onTakeover = () => {
                 const camera = this.liveCamera === null ? undefined : this.settings.elements?.camera?.[this.liveCamera];
                 this.setLive(camera?.controls?.takeover ?? null, HANDOVER_DURATION);
             };
-            // Play from a camera the user moves goes back to the timeline's animation when it moves
-            // a camera, else the last one that did
+            // Play from a camera the user moves goes back to the locked camera the view left
             this.cameraManager.onResume = () => {
                 // the editing view is no animation's
                 if (this.editing) return null;
-                const timeline = state.timelineAnimation;
-                const index = timeline !== null && this.player.drivesView(timeline) ? timeline : this.player.view;
-                const camera = index === null ? null : this.player.camera(index);
+                const camera = this.resumeCamera();
                 if (camera === null) return null;
                 this.setLive(camera, HANDOVER_DURATION);
                 return this.liveOf(camera);
@@ -1139,24 +1140,26 @@ class Viewer {
             const modeChanged = events.on('cameraMode:changed', (value: string, prev: string) => {
                 // a refused change is undone by the camera manager before this runs
                 if (state.cameraMode !== value) return;
-                const { view } = this.player;
                 if (prev === 'anim' && value !== 'anim') {
                     // the user took the camera from it, or another camera became live
                     this.interruptView();
                 } else if (value === 'anim') {
-                    // the timeline's animation when it drives the view, else the last one that did,
-                    // when it moves the camera now live
+                    // the timeline's animation when it moves the camera now live, else the last
+                    // started that does
                     const timeline = state.timelineAnimation;
-                    const index = timeline !== null && this.player.drivesView(timeline) ? timeline : view;
-                    const moves = index !== null && this.player.camera(index) === this.liveCamera;
-                    if (moves && !(index === timeline && state.animationPaused)) this.player.play(index);
+                    const live = this.liveCamera;
+                    const index =
+                        timeline !== null && live !== null && this.player.cameras(timeline).includes(live)
+                            ? timeline
+                            : this.player.viewOf(live);
+                    if (index !== null && !(index === timeline && state.animationPaused)) this.player.play(index);
                 }
             });
             this.onDestroy(() => modeChanged.off());
             // v2 left the camera alone during an XR session, so its animation stood still until
             // the session ended
             const xrFreeze = events.on('xrMode:changed', (mode: unknown) => {
-                const { view } = this.player;
+                const view = this.player.viewOf(this.liveCamera);
                 if (view === null || state.cameraMode !== 'anim') return;
                 if (mode !== null) {
                     this.player.pause(view);
@@ -1726,15 +1729,27 @@ class Viewer {
         return (this.settings.elements?.camera ?? []).map((camera) => camera.node);
     }
 
+    // The node each locked camera's node looks at, by camera index, which moving moves its view
+    private lookedAt(settings: ExperienceSettings = this.settings) {
+        return (settings.elements?.camera ?? []).map((camera) =>
+            isLocked(camera) ? settings.nodes[camera.node]?.lookAt?.node : undefined
+        );
+    }
+
     // The animations as the player plays them: a generated one's tracks made, `auto` choosing by
-    // whether its camera rests inside the splats' bounds
+    // whether its camera rests inside the splats' bounds, a node looked at carried into the
+    // camera's space
     private played(settings: ExperienceSettings) {
-        return playedAnimations(settings, (node) => this.sceneBound.containsPoint(this.graph.worldPosition(node)));
+        return playedAnimations(
+            settings,
+            (node) => this.sceneBound.containsPoint(this.graph.worldPosition(node)),
+            (point, from, to) => this.graph.carry(point, from, to)
+        );
     }
 
     // Every animation stops, and the values they wrote go back to the document's
     private resetAnimations() {
-        this.player.setAnimations(this.played(this.settings), true, this.cameraNodes());
+        this.player.setAnimations(this.played(this.settings), true, this.cameraNodes(), this.lookedAt());
         this.restoreValues();
         this.syncTimeline(this.firstTimeline(this.settings));
     }
@@ -1814,6 +1829,8 @@ class Viewer {
         const host = this.hostStart();
         this.viewedAnnotation = host.annotation !== null && host.camera !== null ? host.annotation : null;
         this.setLive(host.camera ?? this.settings.start?.camera ?? null);
+        // a fresh start has left no camera yet
+        this.lastLocked = null;
     }
 
     // The host's annotation, selected as the experience starts; the view is already at it
@@ -1935,12 +1952,34 @@ class Viewer {
 
     // The animation driving the view stops driving it: paused, and `interrupt` fired, unless it
     // had finished
+    // The animation driving the view the user or another camera took: the one moving the locked
+    // camera left, or still live
     private interruptView() {
-        const { view } = this.player;
+        const live = this.liveCamera;
+        const camera = live !== null && isLocked(this.settings.elements!.camera![live]) ? live : this.lastLocked;
+        const view = this.player.viewOf(camera);
         if (view !== null && !this.player.finished(view) && !this.player.isPaused(view)) {
             this.player.pause(view);
             this.fireEvent({ animation: view }, 'interrupt', this.settings.animations?.[view]?.on?.interrupt);
         }
+    }
+
+    // The locked camera the view last left, for Play and scrubbing to go back to; null before any
+    private lastLocked: number | null = null;
+
+    /**
+     * The camera Play and scrubbing go back to: the locked camera the view last left, when the
+     * timeline's animation moves it or moves no camera; else the first camera the timeline's
+     * animation moves. Null for none.
+     *
+     * @returns The camera's index, or null.
+     */
+    private resumeCamera(): number | null {
+        const timeline = this.global.state.timelineAnimation;
+        const moved = timeline === null ? [] : this.player.cameras(timeline);
+        const left = this.lastLocked;
+        if (left !== null && (moved.length === 0 || moved.includes(left))) return left;
+        return moved[0] ?? null;
     }
 
     // A fade transition under way: the camera it cuts to at its middle, seconds in and in all
@@ -2153,8 +2192,8 @@ class Viewer {
         const index = state.timelineAnimation;
         this.player.seek(index, time);
         state.animationTime = this.player.time(index);
-        // scrubbing goes back to the camera it moves, as Play does
-        const camera = this.player.camera(index);
+        // scrubbing an animation moving cameras goes back to one, as Play does
+        const camera = this.player.drivesView(index) ? this.resumeCamera() : null;
         if (camera !== null && camera !== this.liveCamera) this.goLive(camera, 'handover');
         // a sequence's frame lands once decoded
         return this.sequence ? this.sequence.seek(this.sequence.time) : Promise.resolve();
@@ -2469,11 +2508,12 @@ class Viewer {
             !prev ||
             prev.animations !== next.animations ||
             prevElements?.camera !== elements?.camera ||
-            (generated && nodesChanged)
+            (generated && nodesChanged) ||
+            (nodesChanged && this.lookedAt(prev).join() !== this.lookedAt(next).join())
         ) {
             const animations = next.animations ?? [];
             const reset = !prev || remap.animations || (prev.animations?.length ?? 0) !== animations.length;
-            this.player.setAnimations(this.played(next), reset, this.cameraNodes());
+            this.player.setAnimations(this.played(next), reset, this.cameraNodes(), this.lookedAt());
             this.syncTimeline(reset ? this.firstTimeline(next) : undefined);
             // a previewed animation's values go back to the document's, for the tool to preview again
             if (this.previewing !== null) this.restoreValues();
@@ -2554,6 +2594,9 @@ class Viewer {
     // Changes the live camera, the frame easing from its fade and look over `duration` seconds
     private setLive(index: number | null, duration = 0) {
         if (index === this.liveCamera) return;
+        // the locked camera the view leaves, which Play goes back to
+        const left = this.liveCamera === null ? undefined : this.settings.elements?.camera?.[this.liveCamera];
+        if (left && isLocked(left)) this.lastLocked = this.liveCamera;
         const ease = !!this.cameraManager && this.global.state.loaded && duration > 0;
         this.blendFrom = ease ? { camera: this.liveCamera, fade: this.fadeShown(), elapsed: 0, duration } : null;
         this.liveCamera = index;
@@ -2596,7 +2639,7 @@ class Viewer {
     private resolveCamera(index: number): HomeCamera | null {
         const camera = this.settings.elements?.camera?.[index];
         if (!camera) return null;
-        const { position, target } = this.cameraPlace(camera.node, camera.focus);
+        const { position, target } = this.cameraPlace(camera);
         const bounds = camera.controls?.bounds;
         const volume = bounds === undefined ? undefined : this.settings.elements?.volume?.[bounds];
         return {
@@ -2645,15 +2688,29 @@ class Viewer {
         }
     }
 
-    // Where a camera's node puts it in world space, and the point it looks at: the one an
-    // animation aims the node at, else `focus` ahead along the node's -Z
-    private cameraPlace(node: number, focus: number) {
-        const entity = this.graph.entity(node);
+    // Where a camera's node puts it in world space, the point it looks at (the node its node looks
+    // at, else `focus` ahead along the node's -Z), and its roll about the view
+    private cameraPlace(camera: SceneCamera) {
+        const { node } = camera;
         const position = this.graph.worldPosition(node);
+        const looked = this.settings.nodes[node]?.lookAt?.node;
         const target =
-            this.graph.aimPoint(node) ??
-            new Vec3().copy(entity.forward).mulScalar(focus * this.graph.worldScale(node)).add(position);
-        return { position, target };
+            looked !== undefined
+                ? this.graph.worldPosition(looked)
+                : new Vec3()
+                      .copy(this.graph.entity(node).forward)
+                      .mulScalar((camera.focus ?? 1) * this.graph.worldScale(node))
+                      .add(position);
+        return { position, target, roll: this.graph.roll(node) };
+    }
+
+    // What the live camera's node looks at, in world space, and its roll; null for none, or while
+    // a tool edits, its view free of the experience's cameras
+    private liveAim() {
+        const camera = this.liveCamera === null ? undefined : this.settings.elements?.camera?.[this.liveCamera];
+        const looked = camera && this.settings.nodes[camera.node]?.lookAt?.node;
+        if (this.editing || !camera || looked === undefined) return null;
+        return { target: this.graph.worldPosition(looked), roll: this.graph.roll(camera.node) };
     }
 
     // The live camera's pose in world space, which the view follows while it's locked
@@ -2661,7 +2718,7 @@ class Viewer {
         const index = this.liveCamera;
         const camera = index === null ? undefined : this.settings.elements?.camera?.[index];
         if (index === null || !camera) return null;
-        return { ...this.cameraPlace(camera.node, camera.focus), fov: this.cameraFov(index) };
+        return { ...this.cameraPlace(camera), fov: this.cameraFov(index) };
     }
 
     // Values an animation writes

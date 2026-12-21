@@ -323,7 +323,7 @@ describe('importSettings', () => {
         const migrated = importSettings(doc);
 
         assert.strictEqual(migrated.elements.camera[0].fov, DEFAULT_CAMERA_FOV);
-        assert.deepStrictEqual(migrated.animations[0].tracks[1].keyframes.values.fov, [
+        assert.deepStrictEqual(migrated.animations[0].tracks[2].keyframes.values.fov, [
             DEFAULT_CAMERA_FOV,
             DEFAULT_CAMERA_FOV
         ]);

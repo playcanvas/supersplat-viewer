@@ -168,22 +168,40 @@ describe('AnimationPlayer', () => {
             duration: 2,
             loopMode: 'none',
             interpolation: 'linear',
-            keyframes: { times: [0, 2], values: { position: [0, 0, 0, 1, 0, 0], lookAt: [0, 0, -1, 1, 0, -1] } }
+            keyframes: { times: [0, 2], values: { position: [0, 0, 0, 1, 0, 0] } }
         });
 
-        it('follows the camera whose node the newest animation moves', () => {
+        it('gives each camera’s view to the newest animation moving it', () => {
             const { player, last } = recorder();
             // camera 0 on node 3, camera 1 on node 4; node 5 places no camera
             player.setAnimations([animation({ tracks: [move(3)] }), animation({ tracks: [move(5)] })], true, [3, 4]);
-            assert.equal(player.viewCamera, null);
+            assert.equal(player.viewOf(0), null);
             player.play(1);
-            assert.equal(player.viewCamera, null, 'moving a node with no camera doesn’t take the view');
+            assert.deepEqual(player.cameras(1), [], 'moving a node with no camera moves no camera');
+            assert.equal(player.viewOf(0), null);
             player.play(0);
-            assert.equal(player.viewCamera, 0);
+            assert.equal(player.viewOf(0), 0);
             player.update(1);
             assert.deepEqual(last('position'), [0.5, 0, 0], 'the node moves as any node does');
             player.stop(0);
-            assert.equal(player.viewCamera, null);
+            assert.equal(player.viewOf(0), null);
+        });
+
+        it('moves several cameras in one animation, each view going to it', () => {
+            const { player } = recorder();
+            player.setAnimations([animation({ tracks: [move(3), move(4)] })], true, [3, 4]);
+            assert.deepEqual(player.cameras(0), [0, 1]);
+            player.play(0);
+            assert.equal(player.viewOf(0), 0);
+            assert.equal(player.viewOf(1), 0);
+        });
+
+        it('takes the view moving the node a camera’s node looks at', () => {
+            const { player } = recorder();
+            // camera 0 on node 3, looking at node 6
+            player.setAnimations([animation({ tracks: [move(6)] })], true, [3], [6]);
+            player.play(0);
+            assert.equal(player.viewOf(0), 0);
         });
     });
 
@@ -367,23 +385,6 @@ describe('AnimationPlayer', () => {
                 written.map((w) => w.name),
                 ['fov', 'fade', 'lookAt']
             );
-        });
-
-        it('owns a node’s rotation and look-at point as one value', () => {
-            const { player, written } = recorder();
-            const turn = {
-                target: { node: 1 },
-                duration: 1,
-                loopMode: 'none',
-                interpolation: 'linear',
-                keyframes: { times: [0, 1], values: { rotation: [0, 0, 0, 0, 0, 0] } }
-            };
-            player.setAnimations([animation({ tracks: [turn] })], true);
-            player.play(0);
-            player.set({ node: 1 }, { lookAt: [0, 0, 0] });
-            const count = written.length;
-            player.update(0.5);
-            assert.equal(written.length, count, 'the set took the node’s turn from the animation');
         });
 
         it('a reset forgets every set', () => {

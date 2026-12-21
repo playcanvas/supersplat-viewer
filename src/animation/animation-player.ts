@@ -4,8 +4,8 @@ import type { PlayedAnimation as Animation } from './generate-tracks';
 import { loopTime, TrackCurve } from './track-curve';
 
 // Node values that move what the node places: an animation writing them on a camera's node drives
-// the view while it plays
-const PLACE_VALUES = ['position', 'rotation', 'lookAt'];
+// the view while it plays, as one moving the node a camera's node looks at does
+const PLACE_VALUES = ['position', 'rotation', 'roll'];
 
 /** Receives the values a track writes, for the targets the viewer applies itself. */
 type ValueWriter = (target: TrackTarget, name: string, value: number[]) => void;
@@ -25,8 +25,11 @@ type TrackRuntime = {
 type AnimationRuntime = {
     animation: Animation;
     tracks: TrackRuntime[];
-    // the camera whose node it moves, or null
-    poseCamera: number | null;
+    // the cameras it moves: their nodes, or the nodes locked ones look at
+    cameras: number[];
+    // when it last started playing, by the player's count, 0 never: the newest moving a camera
+    // drives that camera's view
+    started: number;
     // started and not stopped; a paused animation is still playing
     playing: boolean;
     paused: boolean;
@@ -50,9 +53,8 @@ type Tween = {
 
 const targetKey = (target: TrackTarget) => JSON.stringify(target);
 
-// The key a value is owned under: `lookAt` turns a node as `rotation` does, so they are one value
-const valueKey = (target: TrackTarget, name: string) =>
-    `${targetKey(target)} ${'node' in target && name === 'lookAt' ? 'rotation' : name}`;
+// The key a value is owned under
+const valueKey = (target: TrackTarget, name: string) => `${targetKey(target)} ${name}`;
 
 // The elapsed times in (from, to] (or [from, to] when `inclusive`) at which a clock is at `base`
 // on a cycle of `period` seconds (Infinity for a clock that doesn't repeat)
@@ -75,13 +77,14 @@ const blend = (from: number[], to: number[], f: number) => from.map((v, i) => v 
  * Plays a document's animations, as `docs/experience-settings-v3.md` §2.5 describes. Each
  * animation's clock maps elapsed time into its duration; each track maps the clock onto its own
  * curve. Each value has one writer at a time, the last animation to start writing it: a newer one
- * silences the older on that value only, until the older restarts. An animation moving a camera's
- * node drives the view while it plays, and only the last one started does. A `set` action is
+ * silences the older on that value only, until the older restarts. An animation moving cameras
+ * drives each one's view while it plays, the last started that moves a camera driving its view
+ * ({@link viewOf}). A `set` action is
  * a writer too ({@link set}): the newest writer of the values it names, moving them there.
  * Markers fire as playback passes them, never on seek.
  *
  * Holds no engine state: values go to the writer, the view's camera moving with its node; which
- * camera that is, is {@link viewCamera}.
+ * camera that is, is the viewer's: {@link viewOf} gives the animation driving a camera.
  */
 class AnimationPlayer {
     /** Called with every value a playing animation owns, each update and on seek. */
@@ -107,7 +110,8 @@ class AnimationPlayer {
     // the owner the next `set` writes under
     private nextSet = -1;
 
-    private _view: number | null = null;
+    // how many times an animation has started playing
+    private starts = 0;
 
     constructor(write: ValueWriter, read: ValueReader = () => null) {
         this.write = write;
@@ -122,22 +126,29 @@ class AnimationPlayer {
      * @param animations - The document's animations.
      * @param reset - Whether entries' runtime state resets.
      * @param cameraNodes - Each camera's node, by camera index, for which animations move a camera.
+     * @param lookedAt - The node each camera's node looks at, by camera index (undefined for none):
+     * moving it moves the camera.
      */
-    setAnimations(animations: readonly Animation[], reset: boolean, cameraNodes: readonly number[] = []) {
+    setAnimations(
+        animations: readonly Animation[],
+        reset: boolean,
+        cameraNodes: readonly number[] = [],
+        lookedAt: readonly (number | undefined)[] = []
+    ) {
         const previous = this.runtimes;
         if (reset) {
             this.owners.clear();
             this.tweens = [];
-            this._view = null;
         }
         this.runtimes = animations.map((animation, i) => {
-            let poseCamera: number | null = null;
+            const cameras = new Set<number>();
             const tracks = animation.tracks.map((track) => {
                 const curve = new TrackCurve(track);
                 const { target } = track;
                 const camera = 'node' in target ? cameraNodes.indexOf(target.node) : -1;
-                if (camera !== -1 && curve.names.some((n) => PLACE_VALUES.includes(n))) {
-                    poseCamera = camera;
+                if (camera !== -1 && curve.names.some((n) => PLACE_VALUES.includes(n))) cameras.add(camera);
+                if ('node' in target && curve.names.includes('position')) {
+                    lookedAt.forEach((node, c) => node === target.node && cameras.add(c));
                 }
                 return {
                     target,
@@ -150,16 +161,14 @@ class AnimationPlayer {
             return {
                 animation,
                 tracks,
-                poseCamera,
+                cameras: [...cameras].sort((a, b) => a - b),
+                started: old?.started ?? 0,
                 playing: old?.playing ?? false,
                 paused: old?.paused ?? false,
                 elapsed: old?.elapsed ?? 0,
                 fresh: old?.fresh ?? false
             };
         });
-        if (this._view !== null && this.runtimes[this._view]?.poseCamera === null) {
-            this._view = null;
-        }
         // a property edit applies at once, at the current times
         this.runtimes.forEach((r, i) => {
             if (r.playing) this.apply(i);
@@ -171,14 +180,24 @@ class AnimationPlayer {
         return this.runtimes.length;
     }
 
-    /** The animation driving the view, or null. */
-    get view() {
-        return this._view;
-    }
-
-    /** The camera the view animation moves, or null when none drives the view. */
-    get viewCamera(): number | null {
-        return this._view === null ? null : this.runtimes[this._view].poseCamera;
+    /**
+     * The animation driving a camera's view: the newest started that moves it, playing or paused,
+     * or null.
+     *
+     * @param camera - The camera, or null.
+     * @returns The animation's index, or null.
+     */
+    viewOf(camera: number | null): number | null {
+        if (camera === null) return null;
+        let found: number | null = null;
+        let newest = 0;
+        this.runtimes.forEach((r, i) => {
+            if (r.playing && r.cameras.includes(camera) && r.started > newest) {
+                found = i;
+                newest = r.started;
+            }
+        });
+        return found;
     }
 
     animation(index: number): Animation | undefined {
@@ -200,15 +219,14 @@ class AnimationPlayer {
         return !!r && r.animation.loopMode === 'none' && r.elapsed >= r.animation.duration;
     }
 
-    /** The camera whose node an animation moves, or null. */
-    camera(index: number): number | null {
-        return this.runtimes[index]?.poseCamera ?? null;
+    /** The cameras an animation moves, by index, none for one moving no camera. */
+    cameras(index: number): readonly number[] {
+        return this.runtimes[index]?.cameras ?? [];
     }
 
-    /** Whether an animation moves a camera's node, and so drives the view while it plays. */
+    /** Whether an animation moves a camera, and so drives that camera's view while it plays. */
     drivesView(index: number) {
-        const r = this.runtimes[index];
-        return !!r && r.poseCamera !== null;
+        return this.cameras(index).length > 0;
     }
 
     /** The animation's time on its clock, in seconds. */
@@ -236,7 +254,7 @@ class AnimationPlayer {
         }
         r.playing = true;
         r.paused = false;
-        if (r.poseCamera !== null) this._view = index;
+        r.started = ++this.starts;
         this.apply(index);
     }
 
@@ -252,7 +270,6 @@ class AnimationPlayer {
         if (!r) return;
         r.playing = false;
         r.paused = false;
-        if (this._view === index) this._view = null;
     }
 
     /**
