@@ -247,7 +247,7 @@ describe('importSettings', () => {
         assert.strictEqual(migrated.version, 3);
         // startAnim 'animTrack' starts the first track's animation through the Tour camera, and
         // shows it in the timeline
-        assert.deepStrictEqual(migrated.start, { camera: 1, animations: [0], timeline: 0 });
+        assert.deepStrictEqual(migrated.start, { camera: 1, animations: [0] });
         assert.deepStrictEqual(migrated.background.color, [0.2, 0.2, 0.2]);
         assert.strictEqual(migrated.elements.camera[0].fov, 60);
 

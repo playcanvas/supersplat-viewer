@@ -117,7 +117,7 @@ describe('validateV3', () => {
                 on: { end: [{ action: 'setCamera', camera: 0 }], interrupt: [] }
             }
         ],
-        start: { camera: 1, animations: [0], timeline: 0 }
+        start: { camera: 1, animations: [0] }
     });
 
     const expectOk = (name, s, strict = false) => {
@@ -1407,7 +1407,6 @@ describe('validateV3', () => {
         'background animation without name',
         mod((s) => {
             s.animations[0] = { controllable: false, duration: 20, loopMode: 'repeat', tracks: [loop20] };
-            delete s.start.timeline;
         })
     );
 
@@ -1465,30 +1464,6 @@ describe('validateV3', () => {
                 ]
             });
             s.start.animations = [1, 0];
-        })
-    );
-    expectErr(
-        'start.timeline out of range',
-        mod((s) => {
-            s.start.timeline = 1;
-        })
-    );
-    expectErr(
-        'start.timeline not controllable',
-        mod((s) => {
-            s.animations[0].controllable = false;
-        })
-    );
-    expectOk(
-        'timeline on an animation not started',
-        mod((s) => {
-            s.start.animations = [];
-        })
-    );
-    expectOk(
-        'no timeline',
-        mod((s) => {
-            delete s.start.timeline;
         })
     );
     expectOk(
@@ -1758,7 +1733,7 @@ describe('migration from v2', () => {
         );
         assert.deepStrictEqual(placeOf(v3, 1).position, [0, 1, 2]);
         near(placeOf(v3, 1).lookAt, [0, 0, 0]);
-        assert.deepStrictEqual(v3.start, { camera: 1, animations: [0], timeline: 0 });
+        assert.deepStrictEqual(v3.start, { camera: 1, animations: [0] });
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
     });
 
@@ -1785,7 +1760,7 @@ describe('migration from v2', () => {
 
     it('starts the idle animation for startMode default, the bounds not needed', () => {
         const v3 = importSettings(v2({ animTracks: [track()] }));
-        assert.deepStrictEqual(v3.start, { camera: 1, animations: [1], timeline: 1 });
+        assert.deepStrictEqual(v3.start, { camera: 1, animations: [1] });
     });
 
     // a 2 m cube about (0, 1, 0)
@@ -1817,7 +1792,7 @@ describe('migration from v2', () => {
         // the tour rests where the orbit starts, at camera 0, and looks where it looks
         assert.deepStrictEqual(placeOf(v3, 1).position, [1, 2, 3]);
         near(placeOf(v3, 1).lookAt, [0, 1, 0]);
-        assert.deepStrictEqual(v3.start, { camera: 1, animations: [1], timeline: 1 });
+        assert.deepStrictEqual(v3.start, { camera: 1, animations: [1] });
         // v2 never offered the authored track it didn't play
         assert.strictEqual(v3.animations[0].controllable, false);
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
@@ -1887,7 +1862,7 @@ describe('migration from v2', () => {
         const v3 = importSettings(v2({ cameras: inside }), { contentUrl: 'a.sog', bounds });
         assert.strictEqual(v3.animations[0].tracks[0].generate, 'auto');
         assert.strictEqual(generatedTrack(v3, v3.animations[0].tracks[0], () => true).keyframes.times.length, 24);
-        assert.deepStrictEqual(v3.start, { camera: 1, animations: [0], timeline: 0 });
+        assert.deepStrictEqual(v3.start, { camera: 1, animations: [0] });
     });
 
     it('falls back to the made-up animation for startMode animTrack with no tracks', () => {
@@ -1954,7 +1929,7 @@ describe('migration from v2', () => {
                 }
             ]
         });
-        assert.deepStrictEqual(v3.start, { camera: 0, animations: [1], timeline: 1 });
+        assert.deepStrictEqual(v3.start, { camera: 0, animations: [1] });
         assert.doesNotThrow(() => validateSettings(v3, { strict: true }));
     });
 

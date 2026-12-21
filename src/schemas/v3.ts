@@ -594,13 +594,12 @@ type Start = {
      * splat, so the opening view never depends on bounds.
      */
     camera?: number;
-    /** Indices into `animations`, started together on load; order doesn't matter. */
-    animations?: number[];
     /**
-     * The controllable animation the timeline shows first. Absent: the first controllable animation
-     * that starts, else the first controllable one; the timeline is hidden only when none is.
+     * Indices into `animations`, started together on load; order doesn't matter. The timeline shows
+     * the first controllable one that starts, else the first controllable one, so the animations'
+     * order chooses it; the timeline is hidden only when none is controllable.
      */
-    timeline?: number;
+    animations?: number[];
 };
 
 /**
@@ -1595,12 +1594,6 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
     );
     if (start?.animations && new Set(start.animations).size !== start.animations.length) {
         throw new Error('settings.start.animations must not repeat an animation');
-    }
-    if (start?.timeline !== undefined) {
-        checkIndex(start.timeline, animations.length, 'animations', 'settings.start.timeline');
-        if (!animations[start.timeline].controllable) {
-            throw new Error(`settings.start.timeline: animation ${start.timeline} is not controllable`);
-        }
     }
     if (splats.length > 0 && start?.camera === undefined) {
         throw new Error('settings.start.camera is required when the scene has a splat');

@@ -316,22 +316,22 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
             ]
         });
         start.animations = [animations.length - 1];
-        start.timeline = animations.length - 1;
     } else if (gsaf) {
         // a still sequence: nothing starts
     } else if (tour && (v2.startMode === 'animTrack' || madeUp)) {
         // the scene starts on its first track, or the made-up one, through the tour camera
         const index = madeUp ? animations.length - 1 : 0;
         start.animations = [index];
-        start.timeline = index;
         start.camera = tour.camera;
     }
 
     // the v2 viewer offered only the animation it played: the others stay in the document, not
-    // controllable, so the timeline lists just that one. With none started, each stays controllable
-    if (start.timeline !== undefined || gsaf) {
+    // controllable, so the timeline lists just that one, and shows it first as the first listed
+    // that starts. With none started, each stays controllable
+    const played = start.animations?.[0];
+    if (played !== undefined || gsaf) {
         animations.forEach((animation, i) => {
-            animation.controllable = i === start.timeline;
+            animation.controllable = i === played;
         });
     }
 

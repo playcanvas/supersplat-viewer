@@ -2987,12 +2987,11 @@ class Viewer {
 
     // The timeline's selection and what the playback controls show for it. `select` picks the
     // selection; undefined keeps it if it is still a controllable animation
-    // The animation the timeline shows first: `start.timeline`, else the first controllable
-    // animation that plays on start, else the first controllable one; null with none
+    // The animation the timeline shows first: the first controllable animation that plays on
+    // start, else the first controllable one, so the animations' order chooses; null with none
     private firstTimeline(settings: ExperienceSettings) {
         const animations = settings.animations ?? [];
         const { start } = settings;
-        if (start?.timeline !== undefined) return start.timeline;
         const playing = (start?.animations ?? []).filter((i) => animations[i]?.controllable);
         if (playing.length) return Math.min(...playing);
         const first = animations.findIndex((a) => a.controllable);
