@@ -420,8 +420,9 @@ type AnnotationView = {
 /**
  * A point of interest at the origin of `node`, a node of its own, so the node's transform places it
  * and turns its view. Its camera, its own else the scene's `annotationCamera`, frames it: selecting
- * it makes that camera live, as `setCamera` does, and runs `on.select`; with no camera it shows in
- * place.
+ * it makes that camera live, as `setCamera` does, and runs `on.select`. With neither, the live
+ * camera frames it, flying to its view where the visitor moves that camera; otherwise (no view, or
+ * a locked live camera) it shows in place.
  */
 type Annotation = Named & {
     node: number;
@@ -432,7 +433,7 @@ type Annotation = Named & {
     /**
      * Where its camera (not locked) arrives instead of its home, so annotations share one camera
      * and its settings, each seen from its own view. Its orbit limits apply about the view; Reset
-     * still returns to the camera's home. Absent: the camera's home. With no camera it's unused.
+     * still returns to the camera's home. Absent: the camera's home, or in place for the live camera.
      */
     view?: AnnotationView;
     on?: Events<'select' | 'deselect'>;
@@ -659,12 +660,15 @@ type ExperienceSettingsV3 = {
     start?: Start;
     /**
      * An index into `elements.camera`: the camera annotations frame themselves with, its look,
-     * transition, modes and limits theirs, unless one names its own `camera`.
+     * transition, modes and limits theirs, unless one names its own `camera`. Absent: the live camera.
      */
     annotationCamera?: number;
 };
 
-/** The camera an annotation frames itself with: its own, else the scene's; undefined for none. */
+/**
+ * The camera an annotation names to frame it: its own, else the scene's; undefined for the live
+ * camera.
+ */
 const annotationCamera = (settings: ExperienceSettingsV3, annotation: Annotation) =>
     annotation.camera ?? settings.annotationCamera;
 

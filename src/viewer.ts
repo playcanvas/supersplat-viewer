@@ -65,6 +65,7 @@ import { SceneGraph } from './scene/scene-graph';
 import { shapeContains, shapeDistance } from './scene/volume-shape';
 import type {
     Action,
+    Annotation,
     Camera as SceneCamera,
     CameraPose,
     DynamicSkybox,
@@ -1612,10 +1613,12 @@ class Viewer {
         return Math.min(1, Math.max(0, fade));
     }
 
-    // The look the frame shows: the camera the view is through's, else the start camera's.
-    // Arriving at a camera, it blends from the look before, as the fade does
+    // The look the frame shows: while editing, the tool's if it gives one; the camera the view is
+    // through's, else the start camera's. Arriving at a camera, it blends from the look before, as
+    // the fade does
     private lookShown() {
         const { looks, elements, start } = this.settings;
+        if (this.editing && this.editLook !== null && looks[this.editLook]) return looks[this.editLook];
         const lookOf = (index: number | null) => looks[elements?.camera?.[index ?? start?.camera ?? 0]?.look ?? 0] ?? looks[0];
         const look = lookOf(this.shownCamera());
         const blend = this.editing ? null : this.blendFrom;
@@ -1714,6 +1717,21 @@ class Viewer {
     // The camera an authoring tool's view looks through while editing, or null
     private viewThrough: number | null = null;
 
+    /**
+     * Says which look the frame shows while editing, in place of the camera's, so a tool editing a
+     * look sees it; null for the camera's. Ignored while playing. For authoring tools.
+     *
+     * @param look - An index into `looks`, or null.
+     */
+    setEditLook(look: number | null): void {
+        this.requireAlive('setEditLook');
+        this.editLook = look;
+        this.global.app.renderNextFrame = true;
+    }
+
+    // The look an authoring tool shows while editing, or null for the camera's
+    private editLook: number | null = null;
+
     // A camera's fade as shown: as an animation or a `set` wrote it, else its own
     private cameraFade(camera: number) {
         return this.animatedFade.get(camera) ?? this.settings.elements?.camera?.[camera]?.fade ?? 0;
@@ -1808,7 +1826,11 @@ class Viewer {
             start?.camera === undefined
                 ? -1
                 : (elements?.camera ?? []).findIndex((c) => elementName(this.settings, c) === start.camera);
-        const camera = annotation >= 0 ? (annotationCamera(this.settings, elements!.annotation![annotation]) ?? -1) : named;
+        // an annotation named no camera is framed by the one the experience starts on
+        const camera =
+            annotation >= 0
+                ? (this.framing(elements!.annotation![annotation], this.settings.start?.camera ?? null) ?? -1)
+                : named;
         return {
             camera: camera >= 0 ? camera : null,
             annotation: annotation >= 0 ? annotation : null,
@@ -1864,11 +1886,13 @@ class Viewer {
                 throw new RangeError('selectAnnotation: index must be an integer in range or null');
             }
             // its camera becomes live, arriving by its transition at the annotation's view, else its
-            // home; without one it shows in place. While editing, the tool places the view
+            // home; the live camera framing it flies to its view, and stays put without one. With
+            // no camera it shows in place. While editing, the tool places the view
             const { view } = annotations[index];
-            const camera = annotationCamera(this.settings, annotations[index]);
+            const camera = this.framing(annotations[index]);
+            const named = annotationCamera(this.settings, annotations[index]) !== undefined;
             const cameras = this.settings.elements?.camera ?? [];
-            if (camera !== undefined && camera < cameras.length && !this.editing) {
+            if (camera !== undefined && camera < cameras.length && (named || view) && !this.editing) {
                 this.viewedAnnotation = view ? index : null;
                 this.arrive(camera, cameras[camera].transition ?? null);
             }
@@ -1916,7 +1940,7 @@ class Viewer {
         const prevMode = state.cameraMode;
         // another camera going live leaves the annotation's view behind
         const viewed = this.viewedAnnotation === null ? undefined : this.settings.elements?.annotation?.[this.viewedAnnotation];
-        if (viewed && annotationCamera(this.settings, viewed) !== index) {
+        if (viewed && this.framing(viewed, prev) !== index) {
             this.viewedAnnotation = null;
         }
         // the blend of fade and look lasts as long as the view's transition, known once it starts
@@ -2623,11 +2647,20 @@ class Viewer {
         return { home: takeover === undefined ? null : this.resolveCamera(takeover), locked: true };
     }
 
+    // The camera that frames an annotation: the one it names (its own, else the scene's), else
+    // `live`, the live camera, where the visitor moves it; undefined for none, when it shows in place
+    private framing(annotation: Annotation, live: number | null = this.fading?.camera ?? this.liveCamera) {
+        const named = annotationCamera(this.settings, annotation);
+        if (named !== undefined) return named;
+        const camera = live === null ? undefined : this.settings.elements?.camera?.[live];
+        return camera && !isLocked(camera) ? live : undefined;
+    }
+
     // The view the annotation lent camera `index`, in world space: undefined for its home
     private annotationView(index: number): LiveCamera['view'] {
         const annotation =
             this.viewedAnnotation === null ? undefined : this.settings.elements?.annotation?.[this.viewedAnnotation];
-        if (!annotation?.view || annotationCamera(this.settings, annotation) !== index) return undefined;
+        if (!annotation?.view || this.framing(annotation, index) !== index) return undefined;
         const transform = this.graph.entity(annotation.node).getWorldTransform();
         const { position, target, fov } = annotation.view;
         return {

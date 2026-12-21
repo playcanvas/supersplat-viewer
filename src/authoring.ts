@@ -21,6 +21,7 @@ type AuthoringMethods = {
     releaseEditInput(): void;
     previewAnimation(index: number | null, time: number, through?: number | null): void;
     setViewThrough(camera: number | null): void;
+    setEditLook(look: number | null): void;
     setPlayingEffects(effects: readonly number[] | null): void;
     setEditHidden(hidden: EditHidden): void;
     camera: Entity;
@@ -169,6 +170,16 @@ const previewAnimation = (viewer: ViewerHandle, animation: number | null, time: 
 const setViewThrough = (viewer: ViewerHandle, camera: number | null) => methods(viewer).setViewThrough(camera);
 
 /**
+ * Says which look (tone mapping and post effects) the frame shows while editing, in place of the
+ * camera's ({@link setViewThrough}), so a tool editing a look sees it as it goes; null for the
+ * camera's. Ignored while playing.
+ *
+ * @param viewer - A viewer.
+ * @param look - An index into `looks`, or null.
+ */
+const setEditLook = (viewer: ViewerHandle, look: number | null) => methods(viewer).setEditLook(look);
+
+/**
  * Says which effects play while editing: those that move over time (a wind) and aren't listed rest,
  * their gaussians in their own places, so the view isn't redrawn every frame for them. Null lets
  * every effect play. Effects that don't move over time (a hide) always show. Play mode plays them
@@ -264,6 +275,7 @@ export {
     setEditView,
     setMode,
     setEditHidden,
+    setEditLook,
     setPlayingEffects,
     setViewPose,
     setViewThrough
