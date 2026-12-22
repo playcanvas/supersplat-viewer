@@ -85,6 +85,8 @@
             supplies a short camera track for endpoint checks. Destroy also checks a pending
             legacy scrub settles and its frame listener is removed.
 
+            Lock mode tests camera restrictions with host commands and number keys. Run with
+            and without &noui. Without collision the walk lock should fall back to orbit.
             Add &collision=<url> with a scene at least 5m across to exercise walk mode.
             Add &overlay in loaded mode with voxel collision to check lazy allocation and
             release of the overlay's compute resources on every teardown iteration.
@@ -97,7 +99,7 @@
             MiniStats mode toggles the panel through the debug panel, checks the toggles add no
             engine listeners and that destroy removes it, then destroys during a refused copy.
 
-            Params: ?iterations=20  ?mode=loaded|immediate|playback|camera|annotations|browser|input|ministats  ?instances=2  ?webgl  ?stochastic[=mobile]  ?pump (frames without the display, for a hidden tab)  ?content=  ?settings=
+            Params: ?iterations=20  ?mode=loaded|immediate|playback|camera|lock|annotations|browser|input|ministats  ?instances=2  ?webgl  ?stochastic[=mobile]  ?pump (frames without the display, for a hidden tab)  ?content=  ?settings=
         -->
         <div id="hosts"></div>
         <pre id="harness"></pre>
@@ -867,6 +869,50 @@
                     document.getElementById('annotation-controls').hidden = true;
                     await reportUnhandled();
                 };
+            } else if (mode === 'lock') {
+                const options = createOptions();
+                for (const lockCameraMode of ['orbit', 'fly', 'walk']) {
+                    const host = addHost();
+                    const viewer = await createViewer({ container: host, settings, ...options, lockCameraMode });
+                    const { state, events } = viewer;
+                    const check = (name, ok) => log(`${ok ? 'ok  ' : 'FAIL'} ${lockCameraMode}: ${name}`, !ok);
+                    try {
+                        if (!(await until(() => state.loaded, 120000))) {
+                            check('loaded', false);
+                            continue;
+                        }
+                        if (lockCameraMode === 'walk' && options.collisionUrl) {
+                            check('walk becomes available', await until(() => state.walkAllowed, 10000));
+                        }
+                        const expected = lockCameraMode === 'walk' && !options.collisionUrl ? 'orbit' : lockCameraMode;
+                        check(`starts in ${expected}`, state.cameraMode === expected);
+                        if (options.ui) {
+                            const buttons = ['.sse-orbitCamera', '.sse-flyCamera', '.sse-fpsCamera'];
+                            check(
+                                'mode buttons hidden',
+                                buttons.every((s) => host.querySelector(s)?.classList.contains('sse-hidden'))
+                            );
+                        }
+
+                        // A rejected write must not momentarily switch controllers and then switch back.
+                        const changes = [];
+                        events.on('cameraMode:changed', (value) => changes.push(value));
+                        for (const next of ['orbit', 'fly', 'walk', 'anim']) state.cameraMode = next;
+                        viewer.frameScene();
+                        viewer.toggleWalk();
+                        check('host commands respect lock', state.cameraMode === expected && changes.length === 0);
+                        for (const key of ['1', '2', '3']) {
+                            window.dispatchEvent(
+                                new KeyboardEvent('keydown', { key, code: `Digit${key}`, bubbles: true })
+                            );
+                        }
+                        check('shortcuts respect lock', state.cameraMode === expected && changes.length === 0);
+                    } finally {
+                        viewer.destroy();
+                        host.remove();
+                    }
+                }
+                log('camera lock checks complete');
             } else if (mode === 'playback' || mode === 'camera') {
                 const host = addHost();
                 const viewer = await createViewer({
