@@ -1,4 +1,5 @@
 import type { Localize } from '../localization';
+import type { ViewerFlags } from '../options';
 import type { ViewerHandle } from '../types';
 
 // Whether the panel is open. New users see it open; once they close it, it stays closed.
@@ -211,12 +212,12 @@ const describe = (state: ViewerHandle['state'], localize: Localize): Hint => {
 
 // the global keyboard shortcuts, that work in every camera mode, listing only what this scene
 // offers, as the toolbar does: walk needs collision, play needs an animation
-const describeGlobal = (state: ViewerHandle['state'], localize: Localize): Row[] => {
-    const rows: Row[] = [
-        ['orbit-mode', key('1')],
-        ['fly-mode', key('2')]
-    ];
-    if (state.walkAllowed) rows.push(['toggle-walk', key('3')]);
+const describeGlobal = (state: ViewerHandle['state'], localize: Localize, locked: boolean): Row[] => {
+    const rows: Row[] = [];
+    if (!locked) {
+        rows.push(['orbit-mode', key('1')], ['fly-mode', key('2')]);
+        if (state.walkAllowed) rows.push(['toggle-walk', key('3')]);
+    }
     rows.push(['toggle-gaming', key('G')]);
     if (state.hasCollisionOverlay) rows.push(['show-collision', key('V')]);
     if (state.hasAnimation) rows.push(['play-pause', key(localize('help.key.space'))]);
@@ -268,7 +269,12 @@ const renderToken = (token: Token): HTMLElement => {
  * the two; touch has only the camera page, under a plain title. Opening and closing belong to
  * ui.ts, which toggles it from the toolbar like the settings and info panels.
  */
-const initControlsHint = (viewer: Pick<ViewerHandle, 'state' | 'events'>, root: HTMLElement, localize: Localize) => {
+const initControlsHint = (
+    viewer: Pick<ViewerHandle, 'state' | 'events'>,
+    root: HTMLElement,
+    localize: Localize,
+    lock: ViewerFlags['lockCameraMode']
+) => {
     const { state, events } = viewer;
     const iconElement = root.querySelector<SVGElement>('.sse-controlsHintIcon');
     const icon = iconElement.querySelector<SVGUseElement>('use');
@@ -340,7 +346,11 @@ const initControlsHint = (viewer: Pick<ViewerHandle, 'state' | 'events'>, root: 
         if (signature !== rendered) {
             rendered = signature;
             const camera = describe(state, localize);
-            render(camera, shown === 'global' ? describeGlobal(state, localize) : camera.rows, shown);
+            const cameraRows =
+                lock === 'walk'
+                    ? camera.rows.filter((row) => row?.[0] !== 'exit-walk' && row?.[0] !== 'frame-scene')
+                    : camera.rows;
+            render(camera, shown === 'global' ? describeGlobal(state, localize, !!lock) : cameraRows, shown);
         }
     };
 

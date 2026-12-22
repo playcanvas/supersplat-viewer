@@ -1,7 +1,11 @@
 import type { EventHandler } from 'playcanvas';
 
 // creates an observer proxy object to wrap some target object. fires events when properties change.
-const observe = <T extends object>(events: EventHandler, target: T) => {
+const observe = <T extends object>(
+    events: EventHandler,
+    target: T,
+    accepts?: (target: T, property: string, value: unknown) => boolean
+) => {
     const members = new Set(Object.keys(target));
 
     return new Proxy(target, {
@@ -17,6 +21,8 @@ const observe = <T extends object>(events: EventHandler, target: T) => {
                 console.error('Cannot set new property on target');
                 return false;
             }
+
+            if (accepts && !accepts(target, property, value)) return true;
 
             // set and fire event if value changed
             if ((target as unknown as Record<string, unknown>)[property] !== value) {

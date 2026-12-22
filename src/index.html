@@ -110,6 +110,7 @@
                 ministats: flag('ministats'),
                 colorize: flag('colorize'),
                 renderer,
+                lockCameraMode: flags.lockCameraMode,
                 aa: has('aa') ? enabled('aa') : flags.aa,
                 stochastic: has('stochastic')
                     ? param('stochastic') === 'mobile'

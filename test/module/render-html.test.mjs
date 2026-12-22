@@ -40,6 +40,14 @@ const resolveOptions = (document, search = '') => {
 };
 
 describe('renderViewerHtml', () => {
+    it('passes a published camera lock through to the viewer', () => {
+        for (const lockCameraMode of ['orbit', 'fly', 'walk']) {
+            const result = renderViewerHtml({ bootstrap: { flags: { lockCameraMode } } });
+            assert.equal(resolveOptions(result, '?lockCameraMode=anim').lockCameraMode, lockCameraMode);
+        }
+        assert.equal(resolveOptions(renderViewerHtml()).lockCameraMode, undefined);
+    });
+
     it('returns the shipped document unmodified when given no options', () => {
         assert.strictEqual(renderViewerHtml(), html);
         assert.strictEqual(renderViewerHtml({}), html);

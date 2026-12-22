@@ -309,6 +309,7 @@ const resolveConfig = (options: CreateViewerOptions): Config => ({
         options.contents ??
         (isPrefetchable(options.contentUrl, options.contentFilename) ? fetch(options.contentUrl) : undefined),
     renderer: options.renderer ?? 'webgpu',
+    lockCameraMode: ['orbit', 'fly', 'walk'].includes(options.lockCameraMode) ? options.lockCameraMode : undefined,
     ui: options.ui ?? true,
     reticle: options.reticle ?? false,
     noanim: options.noanim ?? false,
@@ -386,7 +387,7 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
     // translate the markup and get this instance's string lookup, before the ui reads any
     const localize = initLocalization(config.lang, root);
 
-    const state = observe<State>(events, {
+    const initialState: State = {
         loaded: false,
         ...preferences,
         qualityAvailable: [],
@@ -411,7 +412,16 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
         controlsHidden: false,
         selectedAnnotation: null,
         inputEnabled: true
-    });
+    };
+    const lock = config.lockCameraMode;
+    const state = observe(
+        events,
+        initialState,
+        lock
+            ? (current, property, value) =>
+                  property !== 'cameraMode' || value === (lock === 'walk' && !current.walkAllowed ? 'orbit' : lock)
+            : undefined
+    );
 
     // the budget, renderer and resolution decisions, from the Quality slider and the Performance
     // Mode setting and the device class
