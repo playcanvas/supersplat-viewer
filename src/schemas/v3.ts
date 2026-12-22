@@ -482,8 +482,10 @@ type Marker = {
  * bounds, so the viewer can change how it's made and every document asking for it follows.
  * `rotate` orbits the node looked at, `figure8` traces a small figure 8 about where the camera is,
  * and `auto` chooses as the viewer does for a scene with no animation (rotate from outside the
- * splats' bounds, else the figure 8). It writes the `position` of both nodes, going round once
- * per `duration`, which `loopMode` maps the animation's clock onto as a keyed track's does.
+ * splats' bounds, else the figure 8). It writes the `position` of the camera's node alone, going
+ * round once per `duration`, which `loopMode` maps the animation's clock onto as a keyed track's
+ * does; the node looked at is free to rest or be keyed. A tour's camera is the child of the node it
+ * looks at, so its path is about its parent and moves, turns and scales with it.
  */
 type GeneratedTrack = {
     target: { node: number };
@@ -679,8 +681,7 @@ const GENERATED_PATHS = ['auto', 'rotate', 'figure8'] as const;
 /** Whether a track is keyed, not generated. */
 const isKeyed = (track: Track | GeneratedTrack): track is Track => !('generate' in track);
 
-// The values a track writes on its target: its keys', or a generated path's (which also writes the
-// position of the node its node looks at)
+// The values a track writes on its target: its keys', or a generated path's position
 const trackValues = (track: Track | GeneratedTrack) =>
     isKeyed(track) ? Object.keys(track.keyframes.values) : ['position'];
 const INTERPOLATIONS = ['step', 'linear', 'spline'] as const;
@@ -1673,8 +1674,7 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
     // animations: targets resolve, and the cameras they move are locked
     animations.forEach((animation, i) => {
         const ap = `settings.animations[${i}]`;
-        // the nodes whose position a track writes: a generated path writes the node its camera's
-        // node looks at too, which no other track may
+        // the nodes whose position a track writes, which no other track may
         const positioned = new Map<number, number>();
         const position = (node: number, j: number) => {
             if (positioned.has(node)) {
@@ -1703,8 +1703,6 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
                 if (looksAt === undefined) {
                     throw new Error(`${tp} generates a camera path for camera ${own}, whose node looks at no node`);
                 }
-                position(looksAt, j);
-                moves.push(...(lookedAtBy.get(looksAt) ?? []));
             }
             moves.forEach((camera) => {
                 if (!isLocked(cameras[camera])) {

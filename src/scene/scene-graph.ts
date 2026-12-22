@@ -143,8 +143,8 @@ class SceneGraph {
         for (const index of this.aims) this.aim(index);
     }
 
-    // turns a node to the node it looks at, in its parent's space (a sibling's own position there),
-    // then by its roll
+    // turns a node to the node it looks at, in its parent's space (a sibling's own position there,
+    // its parent's the origin, both exact), then by its roll
     private aim(index: number) {
         const entity = this.entities[index];
         const looked = this.nodes[index]?.lookAt?.node;
@@ -152,7 +152,9 @@ class SceneGraph {
         if (!entity || !target) return;
         const p = entity.getLocalPosition();
         const t =
-            target.parent === entity.parent
+            target === entity.parent
+                ? tmp2.set(0, 0, 0)
+                : target.parent === entity.parent
                 ? target.getLocalPosition()
                 : inverse
                       .copy(entity.parent!.getWorldTransform())
@@ -175,10 +177,16 @@ class SceneGraph {
      * @returns The result.
      */
     worldPosition(index: number, result = new Vec3()): Vec3 {
+        // through each parent's own position, rotation and scale, in double precision: a tour's
+        // camera is the child of the node it looks at, which may be far from the origin
         const entity = this.entity(index);
-        const parent = entity.parent;
-        tmp.copy(entity.getLocalPosition());
-        return parent ? parent.getWorldTransform().transformPoint(tmp, result) : result.copy(tmp);
+        result.copy(entity.getLocalPosition());
+        for (let parent = entity.parent; parent; parent = parent.parent) {
+            result.mul(parent.getLocalScale());
+            parent.getLocalRotation().transformVector(result, result);
+            result.add(parent.getLocalPosition());
+        }
+        return result;
     }
 
     /**

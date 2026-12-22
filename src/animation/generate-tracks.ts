@@ -21,24 +21,26 @@ type Carry = (point: number[], from: number, to: number) => number[];
 const same: Carry = (point) => point;
 
 /**
- * The keyed tracks a generated one plays: the camera's node and the node it looks at going round
- * the path once per the track's duration, from where they rest, each in the space it's placed in.
- * `auto` orbits a camera resting outside the splats' bounds, and traces the figure 8 for one inside.
+ * The keyed track a generated one plays: the camera's node going round the path once per the
+ * track's duration, from where it rests, in the space it's placed in, about where the node it looks
+ * at rests. The node looked at is left alone, free to rest or be keyed; a tour's camera is its
+ * child, so the path is about its parent's origin and moves with it. `auto` orbits a camera resting
+ * outside the splats' bounds, and traces the figure 8 for one inside.
  *
  * @param doc - The document.
  * @param track - The generated track.
  * @param inside - Whether its camera rests inside the splats' bounds, world space; `auto` asks.
  * @param carry - Carries a point between the spaces two nodes are placed in, as they rest; needed
- * when the node looked at isn't the camera node's sibling.
- * @returns The camera node's position track and the looked-at node's, or null when the node
- * places no camera or looks at no node.
+ * when the node looked at isn't the camera node's sibling (its parent, say).
+ * @returns The camera node's position track, or null when the node places no camera or looks at
+ * no node.
  */
 const generatedTrack = (
     doc: ExperienceSettingsV3,
     track: GeneratedTrack,
     inside: () => boolean,
     carry: Carry = same
-): [Track, Track] | null => {
+): Track | null => {
     const { node } = track.target;
     const camera = doc.elements?.camera?.find((c) => c.node === node);
     const looked = doc.nodes[node]?.lookAt?.node;
@@ -49,28 +51,26 @@ const generatedTrack = (
     };
     const path = track.generate === 'auto' ? (inside() ? 'figure8' : 'rotate') : track.generate;
     const { x, y, z } = rest(looked);
-    const [tx, ty, tz] = carry([x, y, z], looked, node);
+    // the node looked at, in the camera node's space: its parent's origin, exactly, for a tour
+    const parentLooked = doc.nodes[looked]?.children?.includes(node);
+    const [tx, ty, tz] = parentLooked ? [0, 0, 0] : carry([x, y, z], looked, node);
     const made = (path === 'rotate' ? createRotateTrack : createFigure8Track)(
         rest(node),
         { x: tx, y: ty, z: tz },
         camera.fov
     );
     const stretch = track.duration / made.duration;
-    const curve = (target: number, position: number[]): Track => ({
-        target: { node: target },
+    return {
+        target: { node },
         duration: track.duration,
         loopMode: track.loopMode,
         interpolation: 'spline',
         smoothness: made.smoothness,
         keyframes: {
             times: made.keyframes.times.map((t) => (t / made.frameRate) * stretch),
-            values: { position: position.slice() }
+            values: { position: made.keyframes.values.position.slice() }
         }
-    });
-    const targets = made.keyframes.values.target;
-    const back: number[] = [];
-    for (let k = 0; k < targets.length; k += 3) back.push(...carry(targets.slice(k, k + 3), node, looked));
-    return [curve(node, made.keyframes.values.position), curve(looked, back)];
+    };
 };
 
 /**

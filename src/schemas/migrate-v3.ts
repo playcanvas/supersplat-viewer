@@ -11,7 +11,8 @@ import type {
     ExperienceSettingsV3,
     GsplatFormat,
     SceneNode,
-    Start
+    Start,
+    Vec3
 } from './v3';
 
 /** An axis-aligned box in world space, as the v2 viewer measured the splat. */
@@ -109,9 +110,11 @@ const gsplatFormatOf = (url: string, filename?: string): GsplatFormat => {
     return (name.split('.').pop() ?? '') as GsplatFormat;
 };
 
-// One v2 camera track as a v3 animation moving the tour camera: its node's position, the position
-// of the node it looks at (v2's target), and its field of view, each splined as v2 splined them
-// (each value is its own curve, so three tracks play as v2's one). Times move from frames to
+// One v2 camera track as a v3 animation moving the tour camera: the position of the node it looks
+// at (v2's target), its own node's position relative to that (its child), and its field of view,
+// each splined as v2 splined them (each value is its own curve, so three tracks play as v2's one;
+// a spline is linear in its keys, so the camera's keys less the target's play v2's camera less
+// v2's target, exactly). Times move from frames to
 // seconds, and the animation keeps the frame rate as the grid editors snap to. A repeating track
 // whose last key lands exactly on its duration loops in v2 over one extra second (`anim-state.ts`
 // in v1.44.0), which only shapes the spline's end tangents, so the track's period (its duration)
@@ -135,14 +138,17 @@ const migrateAnimTrack = (track: AnimTrackV2, tour: { node: number; target: numb
         frameRate,
         tracks: [
             {
-                target: { node: tour.node },
-                ...curve,
-                keyframes: { times, values: { position: keyframes.values.position.slice() } }
-            },
-            {
                 target: { node: tour.target },
                 ...curve,
-                keyframes: { times: times.slice(), values: { position: keyframes.values.target.slice() } }
+                keyframes: { times, values: { position: keyframes.values.target.slice() } }
+            },
+            {
+                target: { node: tour.node },
+                ...curve,
+                keyframes: {
+                    times: times.slice(),
+                    values: { position: keyframes.values.position.map((v, k) => v - keyframes.values.target[k]) }
+                }
             },
             {
                 target: { camera: tour.camera },
@@ -215,9 +221,9 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
     // from its first frame: a camera outside the bounds orbited its target, one inside traced a
     // small figure-8 (v1.44.0 `camera-manager.ts`). That's an `auto` generated animation, which the
     // viewer makes as it loads, after the authored ones so their indices hold. The tour looks at a
-    // node of its own beside it, "Tour target", which stands for v2's target. The two rest at
-    // camera 0's pose for the made-up animation, else at the first pose of the animation the scene
-    // starts with, else of the first track
+    // node of its own, "Tour target", which stands for v2's target and is its parent, so its path
+    // and keys are relative to it. The two rest at camera 0's pose for the made-up animation, else
+    // at the first pose of the animation the scene starts with, else of the first track
     const madeUp = !gsaf && !(v2.startMode === 'animTrack' && v2.animTracks.length > 0) && poses.length > 0;
     const tracks: AnimTrackV2[] = v2.animTracks.slice();
     const startTrack = !gsaf && v2.startMode === 'animTrack' ? tracks[0] : undefined;
@@ -234,10 +240,13 @@ const migrateV2toV3 = (v2: V2, inputs: MigrationInputs = {}): ExperienceSettings
             : poses[0];
         const node = nodes.length;
         const target = node + 1;
-        nodes[0].children = [...(nodes[0].children ?? []), node, target];
+        nodes[0].children = [...(nodes[0].children ?? []), target];
+        const [px, py, pz] = pose.position;
+        const [lx, ly, lz] = pose.lookAt;
+        const relative: Vec3 = [px - lx, py - ly, pz - lz];
         nodes.push(
-            { name: 'Tour', transform: { position: [...pose.position] }, lookAt: { node: target } },
-            { name: 'Tour target', transform: { position: [...pose.lookAt] } }
+            { name: 'Tour', transform: { position: relative }, lookAt: { node: target } },
+            { name: 'Tour target', transform: { position: [...pose.lookAt] }, children: [node] }
         );
         cameras.push({ node, fov: pose.fov, controls: { modes: [], takeover: 0 } });
         nodes[cameras[0].node] = { name: 'Camera', ...nodes[cameras[0].node] };

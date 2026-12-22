@@ -1624,7 +1624,12 @@ describe('migration from v2', () => {
         const camera = v3.elements.camera[index];
         const { position, rotation } = v3.nodes[camera.node].transform;
         const looked = v3.nodes[camera.node].lookAt?.node;
-        if (looked !== undefined) return { position, lookAt: v3.nodes[looked].transform.position };
+        if (looked !== undefined) {
+            // a tour's camera is the child of the node it looks at: placed relative to it
+            const target = v3.nodes[looked].transform.position;
+            const child = v3.nodes[looked].children?.includes(camera.node);
+            return { position: child ? position.map((v, i) => v + target[i]) : position, lookAt: target };
+        }
         const [sx, sy, sz] = rotation.map((d) => Math.sin((d * Math.PI) / 360));
         const [cx, cy, cz] = rotation.map((d) => Math.cos((d * Math.PI) / 360));
         const qx = sx * cy * cz - cx * sy * sz;
@@ -1662,8 +1667,9 @@ describe('migration from v2', () => {
 
     it('puts everything under one top-level node with no transform, each camera on a child', () => {
         const v3 = importSettings(v2(), { contentUrl: 'scene/lod-meta.json' });
-        // camera 0's, and the tour's that its idle animation moves, beside what it looks at
-        assert.deepStrictEqual(v3.nodes[0], { children: [1, 2, 3] });
+        // camera 0's, and what the tour that its idle animation moves looks at, the tour under it
+        assert.deepStrictEqual(v3.nodes[0], { children: [1, 3] });
+        assert.deepStrictEqual(v3.nodes[3].children, [2]);
         assert.strictEqual(v3.nodes.length, 4);
         assert.deepStrictEqual(v3.elements.splat, [{ node: 0, gsplat: 0 }]);
         assert.deepStrictEqual(v3.assets.gsplat, [{ url: 'scene/lod-meta.json', format: 'streamed-sog' }]);
@@ -1701,9 +1707,9 @@ describe('migration from v2', () => {
             camera: { initial: { position: [2, 2, 2], target: [1, 1, 1], fov: 50 } }
         };
         const v3 = importSettings(v2({ annotations: [annotation, { ...annotation, position: [1, 0, 0], title: 'U' }] }));
-        // nodes: 0 the scene, 1 camera 0's, 2 the idle tour's, 3 what it looks at, 4 the group,
-        // 5 the shared camera's, 6 and 7 the annotations
-        assert.deepStrictEqual(v3.nodes[0].children, [1, 2, 3, 4]);
+        // nodes: 0 the scene, 1 camera 0's, 2 the idle tour's, under 3, what it looks at, 4 the
+        // group, 5 the shared camera's, 6 and 7 the annotations
+        assert.deepStrictEqual(v3.nodes[0].children, [1, 3, 4]);
         assert.deepStrictEqual(v3.nodes[4], { name: 'Annotations', children: [5, 6, 7] });
         assert.deepStrictEqual(v3.nodes[6], { transform: { position: [0, 0, 0] } });
         assert.deepStrictEqual(v3.nodes[7], { transform: { position: [1, 0, 0] } });
@@ -1796,12 +1802,13 @@ describe('migration from v2', () => {
         assert.strictEqual(animation.duration, 2);
         assert.strictEqual(animation.loopMode, 'none');
         assert.strictEqual(animation.frameRate, 30);
-        // the camera's node moves, and the node it looks at moves to the target, and the camera's
-        // fov follows, each splined as v2 splined them
+        // the node the camera looks at moves to the target, the camera's node (its child) moves
+        // relative to it, v2's position less the target, and the camera's fov follows, each
+        // splined as v2 splined them
         const curve = { duration: 2, loopMode: 'none', interpolation: 'spline', smoothness: 0.5 };
         assert.deepStrictEqual(animation.tracks, [
-            { target: { node: 2 }, ...curve, keyframes: { times: [0, 1, 2], values: { position: [0, 1, 2, 3, 4, 5, 6, 7, 8] } } },
             { target: { node: 3 }, ...curve, keyframes: { times: [0, 1, 2], values: { position: [0, 0, 0, 1, 1, 1, 2, 2, 2] } } },
+            { target: { node: 2 }, ...curve, keyframes: { times: [0, 1, 2], values: { position: [0, 1, 2, 2, 3, 4, 4, 5, 6] } } },
             { target: { camera: 1 }, ...curve, keyframes: { times: [0, 1, 2], values: { fov: [60, 65, 70] } } }
         ]);
         // the Tour rests at the track's first key
@@ -1814,6 +1821,7 @@ describe('migration from v2', () => {
         assert.deepStrictEqual(tour, { node: 2, fov: 60, controls: { modes: [], takeover: 0 } });
         assert.deepStrictEqual(v3.nodes[2].lookAt, { node: 3 });
         assert.strictEqual(v3.nodes[3].name, 'Tour target');
+        assert.deepStrictEqual(v3.nodes[3].children, [2]);
         assert.deepStrictEqual(placeOf(v3, 1).position, [0, 1, 2]);
         near(placeOf(v3, 1).lookAt, [0, 0, 0]);
         assert.deepStrictEqual(v3.start, { camera: 1, animations: [0] });
@@ -1862,18 +1870,20 @@ describe('migration from v2', () => {
             loopMode: 'repeat',
             tracks: [{ target: { node: 2 }, generate: 'auto', duration: 20, loopMode: 'repeat' }]
         });
-        // from outside the bounds, the orbit: 12 keys on a 20 s loop, moving the tour's node and
-        // the node it looks at
-        const [t, looked] = generatedTrack(v3, idle.tracks[0], () => false);
+        // from outside the bounds, the orbit: 12 keys on a 20 s loop, moving the tour's node alone
+        const t = generatedTrack(v3, idle.tracks[0], () => false);
         assert.deepStrictEqual(t.target, { node: 2 });
-        assert.deepStrictEqual(looked.target, { node: 3 });
         assert.strictEqual(t.duration, 20);
         assert.strictEqual(t.loopMode, 'repeat');
         assert.strictEqual(t.smoothness, 1);
         assert.strictEqual(t.keyframes.times.length, 12);
-        // the first key is the camera, the target stays
-        near(t.keyframes.values.position.slice(0, 3), [1, 2, 3]);
-        for (let k = 0; k < 12; k++) near(looked.keyframes.values.position.slice(k * 3, k * 3 + 3), [0, 1, 0]);
+        // relative to its parent, the target: the first key is where the camera rests, the rest
+        // round its parent's origin at that height and distance
+        near(t.keyframes.values.position.slice(0, 3), [1, 1, 3]);
+        for (let k = 0; k < 12; k++) {
+            const [x, y, z] = t.keyframes.values.position.slice(k * 3, k * 3 + 3);
+            near([y, Math.hypot(x, z)], [1, Math.hypot(1, 3)]);
+        }
         // the tour rests where the orbit starts, at camera 0, and looks where it looks
         assert.deepStrictEqual(placeOf(v3, 1).position, [1, 2, 3]);
         near(placeOf(v3, 1).lookAt, [0, 1, 0]);
@@ -1886,9 +1896,9 @@ describe('migration from v2', () => {
     it('makes a chosen path whatever the bounds, going round once per the track’s duration', () => {
         const v3 = importSettings(v2(), { contentUrl: 'a.sog', bounds });
         const generated = v3.animations[0].tracks[0];
-        const [figure8] = generatedTrack(v3, { ...generated, generate: 'figure8' }, () => false);
+        const figure8 = generatedTrack(v3, { ...generated, generate: 'figure8' }, () => false);
         assert.strictEqual(figure8.keyframes.times.length, 24);
-        const [rotate] = generatedTrack(v3, { ...generated, duration: 40, loopMode: 'pingpong', generate: 'rotate' }, () => true);
+        const rotate = generatedTrack(v3, { ...generated, duration: 40, loopMode: 'pingpong', generate: 'rotate' }, () => true);
         assert.strictEqual(rotate.keyframes.times.length, 12);
         assert.strictEqual(rotate.duration, 40);
         assert.strictEqual(rotate.loopMode, 'pingpong');
@@ -1920,10 +1930,10 @@ describe('migration from v2', () => {
             keyframes: { times: [0], values: { position: [0, 0, 0] } }
         });
         assert.throws(() => validateSettings(clash), /writes position on the same target/);
-        // or on the node it looks at
+        // but the node it looks at is free to be keyed: the path, its child, moves with it
         const aimed = structuredClone(v3);
         aimed.animations[0].tracks.push({ ...clash.animations[0].tracks[1], target: { node: 3 } });
-        assert.throws(() => validateSettings(aimed), /writes position on node 3/);
+        assert.doesNotThrow(() => validateSettings(aimed, { strict: true }));
         // a path on a camera looking at nothing, one the user moves, or on a node with no camera
         const free = structuredClone(v3);
         free.animations[0].tracks[0].target = { node: 1 };
@@ -1954,7 +1964,7 @@ describe('migration from v2', () => {
         const inside = [{ initial: { position: [0.5, 1, 0.5], target: [0, 1, -3], fov: 70 } }];
         const v3 = importSettings(v2({ cameras: inside }), { contentUrl: 'a.sog', bounds });
         assert.strictEqual(v3.animations[0].tracks[0].generate, 'auto');
-        assert.strictEqual(generatedTrack(v3, v3.animations[0].tracks[0], () => true)[0].keyframes.times.length, 24);
+        assert.strictEqual(generatedTrack(v3, v3.animations[0].tracks[0], () => true).keyframes.times.length, 24);
         assert.deepStrictEqual(v3.start, { camera: 1, animations: [0] });
     });
 
