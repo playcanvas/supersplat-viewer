@@ -632,6 +632,7 @@ const createViewer = async (options: CreateViewerOptions): Promise<ViewerHandle>
             nodeEntity: (node: number | undefined) => viewer.graph.entity(node),
             toWorld: (node: number | undefined, point: ArrayLike<number>) => viewer.graph.toWorld(node, point),
             splatEntity: (index: number) => viewer.splatEntity(index),
+            meshEntity: (index: number) => viewer.meshes.entity(index),
             splatSequence: (index: number) => viewer.splatSequence(index),
             // the picker is made on load
             pick: (x: number, y: number) => (viewer.picker ? viewer.picker.pick(x, y) : Promise.resolve(null)),

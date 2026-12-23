@@ -219,6 +219,7 @@ export type {
     Transition,
     Camera,
     Sound,
+    Mesh,
     Collision,
     VolumeShape,
     Volume,

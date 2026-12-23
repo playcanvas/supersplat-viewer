@@ -629,6 +629,31 @@ describe('validateV3', () => {
             el(s).sound[0].pitch = 0.1;
         })
     );
+    expectOk(
+        'a mesh, its asset also the collision',
+        mod((s) => {
+            el(s).mesh = [{ name: 'Bench', node: 2, mesh: 0 }];
+            el(s).collision[0] = { node: 1, mesh: 0 };
+        })
+    );
+    expectErr(
+        'mesh asset out of range',
+        mod((s) => {
+            el(s).mesh = [{ node: 2, mesh: 1 }];
+        })
+    );
+    expectErr(
+        'mesh node out of range',
+        mod((s) => {
+            el(s).mesh = [{ node: 9, mesh: 0 }];
+        })
+    );
+    expectErr(
+        'mesh without its asset',
+        mod((s) => {
+            el(s).mesh = [{ node: 2 }];
+        })
+    );
     expectErr(
         'two collisions',
         mod((s) => {

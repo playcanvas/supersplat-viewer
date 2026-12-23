@@ -28,6 +28,7 @@ type AuthoringMethods = {
     nodeEntity(node: number | undefined): Entity;
     toWorld(node: number | undefined, point: ArrayLike<number>): Vec3;
     splatEntity(index: number): Entity | null;
+    meshEntity(index: number): Entity | null;
     splatSequence(index: number): SplatSequence | null;
     pick(x: number, y: number): Promise<Vec3 | null>;
     // a sound's playback, for checks
@@ -59,6 +60,11 @@ type EditorScene = {
      * the entity's world transform.
      */
     splatEntity(index: number): Entity | null;
+    /**
+     * A mesh element's entity (index into `elements.mesh`), drawing its glb under its node, once
+     * the glb has loaded; null before then.
+     */
+    meshEntity(index: number): Entity | null;
 };
 
 const methods = (viewer: ViewerHandle): AuthoringMethods => {
@@ -204,11 +210,11 @@ const setEditHidden = (viewer: ViewerHandle, hidden: EditHidden) => methods(view
  * The viewer's engine objects an editor draws its widgets with.
  *
  * @param viewer - A viewer.
- * @returns The camera entity, node entities, a node-to-world transform and splat entities.
+ * @returns The camera entity, node entities, a node-to-world transform, and splat and mesh entities.
  */
 const getEditorScene = (viewer: ViewerHandle): EditorScene => {
-    const { camera, nodeEntity, toWorld, splatEntity } = methods(viewer);
-    return { camera, nodeEntity, toWorld, splatEntity };
+    const { camera, nodeEntity, toWorld, splatEntity, meshEntity } = methods(viewer);
+    return { camera, nodeEntity, toWorld, splatEntity, meshEntity };
 };
 
 /**

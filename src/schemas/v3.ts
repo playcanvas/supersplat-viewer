@@ -303,6 +303,15 @@ type Sound = Named & {
 };
 
 /**
+ * A mesh placed at `node`: `mesh` indexes `assets.mesh`, a `.glb` drawn with its own materials,
+ * moving, turning and scaling with its node. Its animations don't play.
+ */
+type Mesh = Named & {
+    node: number;
+    mesh: number;
+};
+
+/**
  * Collision for walk mode and navigation, from a mesh or voxel asset, naming the table it indexes.
  * At most one per document for now, and its node's world transform may only rotate about the
  * vertical axis.
@@ -636,6 +645,7 @@ type Elements = {
     splat?: Splat[];
     camera?: Camera[];
     sound?: Sound[];
+    mesh?: Mesh[];
     /** At most one for now. */
     collision?: Collision[];
     volume?: Volume[];
@@ -736,7 +746,7 @@ const PITCH_RANGE = [0.25, 4];
 
 // What this viewer supports, for the strict check. Shape validation accepts unknown names so new
 // features are additive; publishing checks against these so an older viewer can't silently drop one
-const ELEMENT_TYPES = ['splat', 'camera', 'sound', 'collision', 'volume', 'effect', 'annotation'];
+const ELEMENT_TYPES = ['splat', 'camera', 'sound', 'mesh', 'collision', 'volume', 'effect', 'annotation'];
 const EFFECT_TYPES = ['hide', 'wind', 'move'];
 const VOLUME_SHAPES = ['box', 'sphere', 'capsule', 'cylinder', 'cone'];
 
@@ -1088,6 +1098,14 @@ const validateSound = (data: unknown, path: string): Sound => {
     return data as Sound;
 };
 
+const validateMesh = (data: unknown, path: string): Mesh => {
+    const obj = assertObject(data, path);
+    validateName(obj, path);
+    assertIndex(obj.node, `${path}.node`);
+    assertIndex(obj.mesh, `${path}.mesh`);
+    return data as Mesh;
+};
+
 const validateCollision = (data: unknown, path: string): Collision => {
     const obj = assertObject(data, path);
     validateName(obj, path);
@@ -1295,6 +1313,7 @@ const validateElements = (data: unknown, path: string): Elements => {
     validateList(obj.splat, `${path}.splat`, validateSplat);
     validateList(obj.camera, `${path}.camera`, validateCamera);
     validateList(obj.sound, `${path}.sound`, validateSound);
+    validateList(obj.mesh, `${path}.mesh`, validateMesh);
     validateList(obj.collision, `${path}.collision`, validateCollision);
     validateList(obj.volume, `${path}.volume`, validateVolume);
     validateList(obj.effect, `${path}.effect`, validateEffect);
@@ -1456,6 +1475,7 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
         splat: splats = [],
         camera: cameras = [],
         sound: sounds = [],
+        mesh: meshes = [],
         collision: collisions = [],
         volume: volumes = [],
         effect: effects = [],
@@ -1564,6 +1584,10 @@ const validateReferences = (settings: ExperienceSettingsV3) => {
     sounds.forEach((s, i) => {
         if (s.node !== undefined) checkNode(s.node, `settings.elements.sound[${i}].node`);
         checkAsset(s.audio, 'audio', `settings.elements.sound[${i}].audio`);
+    });
+    meshes.forEach((m, i) => {
+        checkNode(m.node, `settings.elements.mesh[${i}].node`);
+        checkAsset(m.mesh, 'mesh', `settings.elements.mesh[${i}].mesh`);
     });
     if (collisions.length > 1) {
         throw new Error('settings.elements.collision: only one collision is supported');
@@ -1863,6 +1887,7 @@ export type {
     Transition,
     Camera,
     Sound,
+    Mesh,
     Collision,
     VolumeShape,
     Volume,

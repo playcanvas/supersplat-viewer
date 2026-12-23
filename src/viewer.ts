@@ -55,6 +55,7 @@ import { TAP_EPSILON } from './input/shared';
 import { InputController } from './input-controller';
 import { blendLooks } from './look-blend';
 import { MeshDebugOverlay } from './mesh-debug-overlay';
+import { Meshes } from './meshes';
 import { NavCursor } from './nav-cursor';
 import { Picker } from './picker';
 import type { ScenePicker } from './picker';
@@ -573,6 +574,9 @@ class Viewer {
     /** Plays the document's sounds. */
     sounds: Sounds;
 
+    /** Draws the document's meshes. */
+    meshes: Meshes;
+
     /** Resolves once the first image skybox has loaded or failed; the reveal waits for it. */
     private skyboxReady: Promise<void> = initialSkyboxReady;
 
@@ -726,6 +730,8 @@ class Viewer {
         this.modifiers.onChange = () => this.splatRenderer?.markChanged();
         this.sounds = new Sounds(resolveAsset, this.graph, global.camera);
         this.onDestroy(() => this.sounds.destroy());
+        this.meshes = new Meshes(app, resolveAsset, this.graph);
+        this.onDestroy(() => this.meshes.destroy());
         this.player = new AnimationPlayer(
             (target, name, value) => this.writeValue(target, name, value),
             (target, name) => this.readValue(target, name)
@@ -2527,6 +2533,11 @@ class Viewer {
         // the sounds, and the nodes that place and scale them
         if (!prev || prevElements?.sound !== elements?.sound || prev.assets !== next.assets || nodesChanged) {
             this.sounds.apply(next);
+        }
+
+        // the meshes, and the nodes that place them
+        if (!prev || prevElements?.mesh !== elements?.mesh || prev.assets !== next.assets || nodesChanged) {
+            this.meshes.apply(next);
         }
 
         // a generated animation follows its camera's node too
