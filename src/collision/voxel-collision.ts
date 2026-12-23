@@ -1,28 +1,14 @@
 import { PENETRATION_EPSILON, resolveIterative } from './collision';
 import type { Collision, PushOut, RayHit } from './collision';
+import { loadVoxel, SOLID_NODE } from './read-voxel';
+import type { VoxelGrid } from './read-voxel';
 
 /**
- * Metadata for a voxel octree file (matches the .voxel.json format from splat-transform).
- */
-type VoxelMetadata = {
-    version: string;
-    gridBounds: { min: number[]; max: number[] };
-    gaussianBounds: { min: number[]; max: number[] };
-    voxelResolution: number;
-    leafSize: number;
-    treeDepth: number;
-    numInteriorNodes: number;
-    numMixedLeaves: number;
-    nodeCount: number;
-    leafDataCount: number;
-};
-
-/**
- * Solid leaf node marker: childMask = 0xFF, baseOffset = 0.
+ * Solid node marker: childMask = 0xFF, baseOffset = 0.
  * Unambiguous because BFS layout guarantees children always come after their parent,
  * so baseOffset = 0 is never valid for an interior node.
  */
-const SOLID_LEAF_MARKER = 0xff000000 >>> 0;
+const SOLID_LEAF_MARKER = SOLID_NODE;
 
 /** Half-extent of the flatness sampling patch (5x5 when R=2). */
 const FLAT_R = 2;
@@ -121,8 +107,9 @@ function popcount(n: number): number {
 /**
  * Runtime sparse voxel octree collider.
  *
- * Loads the two-file format (.voxel.json + .voxel.bin) produced by
- * splat-transform's writeVoxel and provides point and sphere collision queries.
+ * Built from a voxel file produced by splat-transform's writeVoxel (see read-voxel.ts) and
+ * provides point and sphere collision queries. Outside the grid is free space, or solid for a
+ * v2 file that says so.
  */
 class VoxelCollision implements Collision {
     /** Grid-aligned bounds (min xyz) */
@@ -154,6 +141,9 @@ class VoxelCollision implements Collision {
     /** Leaf voxel masks: pairs of (lo, hi) Uint32 per mixed leaf */
     private _leafData: Uint32Array;
 
+    /** Whether everything outside the grid is solid */
+    private _outsideSolid: boolean;
+
     /** Pre-allocated scratch push-out vector to avoid per-frame allocations */
     private readonly _push: PushOut = { x: 0, y: 0, z: 0 };
 
@@ -167,19 +157,26 @@ class VoxelCollision implements Collision {
         { x: 0, y: 0, z: 0 }
     ];
 
-    constructor(metadata: VoxelMetadata, nodes: Uint32Array, leafData: Uint32Array) {
-        this._gridMinX = metadata.gridBounds.min[0];
-        this._gridMinY = metadata.gridBounds.min[1];
-        this._gridMinZ = metadata.gridBounds.min[2];
-        const res = metadata.voxelResolution;
-        this._numVoxelsX = Math.round((metadata.gridBounds.max[0] - metadata.gridBounds.min[0]) / res);
-        this._numVoxelsY = Math.round((metadata.gridBounds.max[1] - metadata.gridBounds.min[1]) / res);
-        this._numVoxelsZ = Math.round((metadata.gridBounds.max[2] - metadata.gridBounds.min[2]) / res);
-        this._voxelResolution = res;
-        this._leafSize = metadata.leafSize;
-        this._treeDepth = metadata.treeDepth;
-        this._nodes = nodes;
-        this._leafData = leafData;
+    constructor(grid: VoxelGrid) {
+        [this._gridMinX, this._gridMinY, this._gridMinZ] = grid.gridMin;
+        this._numVoxelsX = grid.blocks[0] * 4;
+        this._numVoxelsY = grid.blocks[1] * 4;
+        this._numVoxelsZ = grid.blocks[2] * 4;
+        this._voxelResolution = grid.voxelSize;
+        this._leafSize = 4;
+        this._treeDepth = grid.treeDepth;
+        this._nodes = grid.nodes;
+        this._leafData = grid.leafData;
+        this._outsideSolid = grid.outside === 'solid';
+    }
+
+    /**
+     * Whether everything outside the grid is solid (else free space).
+     *
+     * @returns {boolean} True if outside is solid.
+     */
+    get outsideSolid(): boolean {
+        return this._outsideSolid;
     }
 
     /**
@@ -366,7 +363,8 @@ class VoxelCollision implements Collision {
         maxDist: number,
         exitSolid = false
     ): RayHit | null {
-        if (this._nodes.length === 0) {
+        const outsideSolid = this._outsideSolid;
+        if (this._nodes.length === 0 && !outsideSolid) {
             return null;
         }
 
@@ -379,6 +377,13 @@ class VoxelCollision implements Collision {
         const gMaxZ = gMinZ + this._numVoxelsZ * res;
 
         const EPS = 1e-12;
+
+        // with solid outside the grid, a ray starting there hits where it starts, unless it's
+        // looking for where it leaves solid, which is only inside the grid
+        const originInside = ox >= gMinX && ox < gMaxX && oy >= gMinY && oy < gMaxY && oz >= gMinZ && oz < gMaxZ;
+        if (outsideSolid && !originInside && !exitSolid) {
+            return { x: ox, y: oy, z: oz, exit: false };
+        }
 
         // Ray-AABB slab intersection to find the range [tNear, tFar]
         let tNear = 0;
@@ -465,8 +470,9 @@ class VoxelCollision implements Collision {
         let currentT = tNear;
         const maxSteps = this._numVoxelsX + this._numVoxelsY + this._numVoxelsZ;
 
-        // a ray from inside solid looks for the first free voxel instead, where it leaves
-        const inside = exitSolid && tNear === 0 && this.isVoxelSolid(ix, iy, iz);
+        // a ray from inside solid looks for the first free voxel instead, where it leaves (a ray
+        // from solid outside the grid starts inside solid)
+        const inside = exitSolid && (originInside ? this.isVoxelSolid(ix, iy, iz) : outsideSolid);
 
         for (let step = 0; step < maxSteps; step++) {
             if (this.isVoxelSolid(ix, iy, iz) !== inside) {
@@ -507,13 +513,14 @@ class VoxelCollision implements Collision {
                 iy >= this._numVoxelsY ||
                 iz >= this._numVoxelsZ;
 
-            // past the grid is free, so a ray inside solid that reaches its edge leaves there
-            if (outside && inside && currentT <= maxDist) {
+            // past the grid is free, so a ray inside solid that reaches its edge leaves there, or
+            // solid, so a ray in free space hits it there
+            if (outside && inside !== outsideSolid && currentT <= maxDist) {
                 return {
                     x: ox + dx * currentT,
                     y: oy + dy * currentT,
                     z: oz + dz * currentT,
-                    exit: true
+                    exit: inside
                 };
             }
             if (outside || currentT > maxDist) {
@@ -525,7 +532,7 @@ class VoxelCollision implements Collision {
     }
 
     querySphere(cx: number, cy: number, cz: number, radius: number, out: PushOut): boolean {
-        if (this.nodes.length === 0) {
+        if (this.nodes.length === 0 && !this._outsideSolid) {
             return false;
         }
         return resolveIterative(
@@ -540,7 +547,7 @@ class VoxelCollision implements Collision {
     }
 
     queryCapsule(cx: number, cy: number, cz: number, halfHeight: number, radius: number, out: PushOut): boolean {
-        if (this.nodes.length === 0) {
+        if (this.nodes.length === 0 && !this._outsideSolid) {
             return false;
         }
         return resolveIterative(
@@ -840,15 +847,10 @@ class VoxelCollision implements Collision {
      * @returns True if the voxel is solid.
      */
     isVoxelSolid(ix: number, iy: number, iz: number): boolean {
-        if (
-            this.nodes.length === 0 ||
-            ix < 0 ||
-            iy < 0 ||
-            iz < 0 ||
-            ix >= this.numVoxelsX ||
-            iy >= this.numVoxelsY ||
-            iz >= this.numVoxelsZ
-        ) {
+        if (ix < 0 || iy < 0 || iz < 0 || ix >= this.numVoxelsX || iy >= this.numVoxelsY || iz >= this.numVoxelsZ) {
+            return this._outsideSolid;
+        }
+        if (this.nodes.length === 0) {
             return false;
         }
 
@@ -917,7 +919,6 @@ class VoxelCollision implements Collision {
         out[1] = 0;
         const { leafSize, treeDepth, nodes, leafData } = this;
         if (
-            nodes.length === 0 ||
             bx < 0 ||
             by < 0 ||
             bz < 0 ||
@@ -925,6 +926,13 @@ class VoxelCollision implements Collision {
             by * leafSize >= this.numVoxelsY ||
             bz * leafSize >= this.numVoxelsZ
         ) {
+            if (this._outsideSolid) {
+                out[0] = 0xffffffff;
+                out[1] = 0xffffffff;
+            }
+            return;
+        }
+        if (nodes.length === 0) {
             return;
         }
 
@@ -1044,36 +1052,21 @@ class FlippedVoxelCollision extends VoxelCollision {
 }
 
 /**
- * Load a VoxelCollision from a .voxel.json URL.
- * The corresponding .voxel.bin is inferred by replacing the extension.
- * Returns a FlippedVoxelCollision for legacy v1.0 data.
+ * A collider for a decoded voxel grid: a FlippedVoxelCollision for legacy v1.0 data.
  *
- * @param jsonUrl - URL to the .voxel.json metadata file.
+ * @param grid - The grid.
+ * @returns The collider.
+ */
+const voxelCollision = (grid: VoxelGrid): VoxelCollision =>
+    grid.flipXY ? new FlippedVoxelCollision(grid) : new VoxelCollision(grid);
+
+/**
+ * Load a VoxelCollision from a .voxel bundle or a .voxel.json URL (whose .voxel.bin is found by
+ * replacing the extension), of any version (see read-voxel.ts).
+ *
+ * @param url - URL to the bundle or the metadata file.
  * @returns A promise resolving to a VoxelCollision instance.
  */
-const loadVoxelCollision = async (jsonUrl: string): Promise<VoxelCollision> => {
-    const metaResponse = await fetch(jsonUrl);
-    if (!metaResponse.ok) {
-        throw new Error(`Failed to fetch voxel metadata: ${metaResponse.statusText}`);
-    }
-    const metadata: VoxelMetadata = await metaResponse.json();
+const loadVoxelCollision = async (url: string): Promise<VoxelCollision> => voxelCollision(await loadVoxel(url));
 
-    const binUrl = jsonUrl.replace('.voxel.json', '.voxel.bin');
-    const binResponse = await fetch(binUrl);
-    if (!binResponse.ok) {
-        throw new Error(`Failed to fetch voxel binary: ${binResponse.statusText}`);
-    }
-    const buffer = await binResponse.arrayBuffer();
-    const view = new Uint32Array(buffer);
-
-    const nodes = view.slice(0, metadata.nodeCount);
-    const leafData = view.slice(metadata.nodeCount, metadata.nodeCount + metadata.leafDataCount);
-
-    const isLegacy = !metadata.version || parseFloat(metadata.version) < 1.1;
-    if (isLegacy) {
-        return new FlippedVoxelCollision(metadata, nodes, leafData);
-    }
-    return new VoxelCollision(metadata, nodes, leafData);
-};
-
-export { VoxelCollision, loadVoxelCollision };
+export { VoxelCollision, loadVoxelCollision, voxelCollision };

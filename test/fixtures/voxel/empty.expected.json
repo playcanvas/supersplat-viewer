@@ -1,0 +1,1 @@
+{"description":"No solid voxels: the root is empty and the binary is zero bytes.","version":"2.0","files":["empty.voxel.json","empty.voxel.bin"],"voxelSize":0.25,"originBlock":[0,0,0],"blocks":[2,2,2],"outside":"empty","solidVoxels":[]}

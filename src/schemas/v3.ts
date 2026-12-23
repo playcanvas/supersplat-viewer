@@ -74,7 +74,7 @@ type Assets = {
     audio?: Asset[];
     /** Meshes (`.glb`). */
     mesh?: Asset[];
-    /** Voxel grids. `url` names the `.voxel.json`; the `.bin` sits beside it with the same stem. */
+    /** Voxel grids. `url` names the `.voxel.json` (the `.voxel.bin` beside it, same stem) or a `.voxel` bundle. */
     voxel?: Asset[];
 };
 

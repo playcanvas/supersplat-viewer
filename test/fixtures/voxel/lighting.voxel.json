@@ -1,0 +1,64 @@
+{
+  "version": "2.0",
+  "asset": {
+    "generator": "splat-transform v$_CURRENT_VERSION"
+  },
+  "frame": "playcanvas",
+  "outside": "solid",
+  "voxelSize": 0.25,
+  "originBlock": [
+    0,
+    0,
+    0
+  ],
+  "blocks": [
+    4,
+    4,
+    4
+  ],
+  "root": "interior",
+  "numInteriorNodes": 9,
+  "numMixedLeaves": 4,
+  "numNodes": 69,
+  "binByteLength": 50,
+  "lighting": {
+    "originBlock": [
+      -1,
+      0,
+      -1
+    ],
+    "blocks": [
+      4,
+      3,
+      4
+    ],
+    "root": "interior",
+    "numInteriorNodes": 5,
+    "numMixedLeaves": 14,
+    "numNodes": 20,
+    "color": {
+      "codec": "rgbp",
+      "count": 22
+    },
+    "distant": {
+      "codec": "rgbp",
+      "mapping": "octahedral",
+      "size": 4
+    },
+    "byteLength": 298
+  },
+  "source": {
+    "bounds": {
+      "min": [
+        0,
+        0,
+        0
+      ],
+      "max": [
+        4,
+        4,
+        4
+      ]
+    }
+  }
+}

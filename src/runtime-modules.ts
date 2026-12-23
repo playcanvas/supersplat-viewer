@@ -2,3 +2,5 @@
 // is ignored and never ships.
 export { AnimationPlayer } from './animation/animation-player';
 export { shapeContains, shapeDistance } from './scene/volume-shape';
+export { decodeVoxel, decodeVoxelLighting, readZip } from './collision/read-voxel';
+export { voxelCollision } from './collision/voxel-collision';

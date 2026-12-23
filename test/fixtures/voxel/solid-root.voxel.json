@@ -1,0 +1,38 @@
+{
+  "version": "2.0",
+  "asset": {
+    "generator": "splat-transform v$_CURRENT_VERSION"
+  },
+  "frame": "playcanvas",
+  "outside": "empty",
+  "voxelSize": 0.25,
+  "originBlock": [
+    -2,
+    0,
+    -2
+  ],
+  "blocks": [
+    4,
+    4,
+    4
+  ],
+  "root": "solid",
+  "numInteriorNodes": 0,
+  "numMixedLeaves": 0,
+  "numNodes": 1,
+  "binByteLength": 0,
+  "source": {
+    "bounds": {
+      "min": [
+        -2,
+        0,
+        -2
+      ],
+      "max": [
+        2,
+        4,
+        2
+      ]
+    }
+  }
+}
