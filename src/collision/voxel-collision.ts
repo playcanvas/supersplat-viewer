@@ -1,7 +1,7 @@
 import { PENETRATION_EPSILON, resolveIterative } from './collision';
 import type { Collision, PushOut, RayHit } from './collision';
 import { loadVoxel, SOLID_NODE } from './read-voxel';
-import type { VoxelGrid } from './read-voxel';
+import type { VoxelGrid, VoxelLighting } from './read-voxel';
 
 /**
  * Solid node marker: childMask = 0xFF, baseOffset = 0.
@@ -144,6 +144,9 @@ class VoxelCollision implements Collision {
     /** Whether everything outside the grid is solid */
     private _outsideSolid: boolean;
 
+    /** Fetches the file's lighting voxels, when it has them (see read-voxel.ts) */
+    readonly fetchLighting: (() => Promise<VoxelLighting>) | null;
+
     /** Pre-allocated scratch push-out vector to avoid per-frame allocations */
     private readonly _push: PushOut = { x: 0, y: 0, z: 0 };
 
@@ -168,6 +171,7 @@ class VoxelCollision implements Collision {
         this._nodes = grid.nodes;
         this._leafData = grid.leafData;
         this._outsideSolid = grid.outside === 'solid';
+        this.fetchLighting = grid.fetchLighting ?? null;
     }
 
     /**

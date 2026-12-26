@@ -316,7 +316,20 @@ type Mesh = Named & {
  * At most one per document for now, and its node's world transform may only rotate about the
  * vertical axis.
  */
-type Collision = Named & { node: number } & ({ mesh: number } | { voxel: number });
+type Collision = Named & { node: number } & ({ mesh: number } | { voxel: number; lighting?: CollisionLighting });
+
+/**
+ * How a voxel collision's lighting lights the scene's meshes. Most captures are low dynamic range,
+ * their brightest colours clipped at 1, so for lighting a colour's brightest channel from `cutoff`
+ * up is expanded, its hue kept, to `max` at 1: smoothly, the curve leaving the cutoff at the slope
+ * below it and rising exponentially. A `max` of 1 or less expands nothing.
+ */
+type CollisionLighting = {
+    /** Where the expansion starts, 0 to under 1. Default 0.8. */
+    cutoff?: number;
+    /** What a colour at 1 becomes. Default 64. */
+    max?: number;
+};
 
 /**
  * One of a volume's shapes, centred on its own node, in that node's space, so it moves, rotates and
@@ -1115,6 +1128,15 @@ const validateCollision = (data: unknown, path: string): Collision => {
     }
     if (obj.mesh !== undefined) assertIndex(obj.mesh, `${path}.mesh`);
     if (obj.voxel !== undefined) assertIndex(obj.voxel, `${path}.voxel`);
+    if (obj.lighting !== undefined) {
+        if (obj.voxel === undefined) throw new Error(`${path}.lighting is only for voxel collision`);
+        const lighting = assertObject(obj.lighting, `${path}.lighting`);
+        if (lighting.cutoff !== undefined) {
+            const cutoff = assertNonNegative(lighting.cutoff, `${path}.lighting.cutoff`);
+            if (cutoff >= 1) throw new Error(`${path}.lighting.cutoff must be under 1`);
+        }
+        if (lighting.max !== undefined) assertPositive(lighting.max, `${path}.lighting.max`);
+    }
     return data as Collision;
 };
 
@@ -1889,6 +1911,7 @@ export type {
     Sound,
     Mesh,
     Collision,
+    CollisionLighting,
     VolumeShape,
     Volume,
     Effect,

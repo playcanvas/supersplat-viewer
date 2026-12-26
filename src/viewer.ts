@@ -1,7 +1,6 @@
 import {
     Asset,
     BoundingBox,
-    CameraFrame,
     CLOUDTYPE_FLAT,
     CLOUDTYPE_NONE,
     CLOUDTYPE_VOLUMETRIC,
@@ -10,8 +9,6 @@ import {
     FOG_EXP,
     FOG_NONE,
     Quat,
-    RenderPassCompose,
-    RenderTarget,
     Mat4,
     MiniStats,
     ShaderChunks,
@@ -30,7 +27,7 @@ import {
     GSPLAT_RENDERER_RASTER_GPU_SORT,
     LAYERID_SKYBOX
 } from 'playcanvas';
-import type { CameraComponent, Entity, GraphicsDevice, GSplatComponent, Layer, Texture } from 'playcanvas';
+import type { CameraComponent, CameraFrame, Entity, GSplatComponent, Layer, Texture } from 'playcanvas';
 
 import { AnimationPlayer } from './animation/animation-player';
 import { playedAnimations } from './animation/generate-tracks';
@@ -53,6 +50,7 @@ import type { SplatTransitionState } from './gaussian-modifiers';
 import type { GsafPlayer } from './gsaf/gsaf-player';
 import { TAP_EPSILON } from './input/shared';
 import { InputController } from './input-controller';
+import { ProbeLighting } from './lighting/probe-lighting';
 import { blendLooks } from './look-blend';
 import { MeshDebugOverlay } from './mesh-debug-overlay';
 import { Meshes } from './meshes';
@@ -60,6 +58,7 @@ import { NavCursor } from './nav-cursor';
 import { Picker } from './picker';
 import type { ScenePicker } from './picker';
 import { FrameDepthPicker } from './picker-frame-depth';
+import { createCameraFrame } from './render/gamma-camera-frame';
 import { StochasticSplatRenderer } from './render/stochastic-splat-renderer';
 import type { AssetResolver } from './scene/assets';
 import { SceneGraph } from './scene/scene-graph';
@@ -134,35 +133,6 @@ const fogDeclWgsl = `
     uniform fog_color: vec3f;
     uniform fog_density: f32;
 #endif
-`;
-
-// Under CameraFrame splats write gamma-space colour, which the frame's compose expects: decode,
-// fog, re-encode
-const gammaChunkGlsl = `
-#include "decodePS"
-${fogDeclGlsl}
-vec3 prepareOutputFromGamma(vec3 gammaColor, float depth) {
-    #ifdef SSE_FOG
-        vec3 linear = mix(fog_color, decodeGamma(gammaColor), clamp(exp(-depth * fog_density), 0.0, 1.0));
-        return pow(linear + 0.0000001, vec3(1.0 / 2.2));
-    #else
-        return gammaColor;
-    #endif
-}
-`;
-
-const gammaChunkWgsl = `
-#include "decodePS"
-${fogDeclWgsl}
-fn prepareOutputFromGamma(gammaColor: vec3f, depth: f32) -> vec3f {
-    #ifdef SSE_FOG
-        let fogged = clamp(exp(-depth * uniform.fog_density), 0.0, 1.0);
-        let linear = mix(uniform.fog_color, decodeGamma3(gammaColor), fogged);
-        return pow(linear + vec3f(0.0000001), vec3f(1.0 / 2.2));
-    #else
-        return gammaColor;
-    #endif
-}
 `;
 
 // Without CameraFrame, with fog: the engine's own transform (decode, fog, tonemap, gamma), its fog
@@ -392,42 +362,6 @@ const disabledPostEffects: PostEffects = {
 // the skybox wait before any skybox has been asked for
 const initialSkyboxReady: Promise<void> = Promise.resolve();
 
-// When post effects are on, the final compose blit must not convert linear to gamma, which
-// the engine decides from `isColorBufferSrgb` on its target as the frame is built. The target
-// (the backbuffer, or a capture's) is not ours to flag, so while the compose sets up its target
-// reads as sRGB — only then: what draws after the compose (an authoring tool's widgets) sees
-// the target as it is, and gamma-corrects. Keyed by device rather than closed over one, so
-// several viewers on a page (with and without post effects) each get the right answer. Restored
-// when no device needs it.
-const origIsColorBufferSrgb = RenderTarget.prototype.isColorBufferSrgb;
-const origComposeFrameUpdate = RenderPassCompose.prototype.frameUpdate;
-const srgbBackBufferDevices = new Set<GraphicsDevice>();
-let composing: GraphicsDevice | null = null;
-
-const patchedIsColorBufferSrgb = function (this: RenderTarget, index: number) {
-    return composing === this.device || origIsColorBufferSrgb.call(this, index);
-};
-
-const patchedComposeFrameUpdate = function (this: RenderPassCompose) {
-    composing = srgbBackBufferDevices.has(this.device) ? this.device : null;
-    try {
-        origComposeFrameUpdate.call(this);
-    } finally {
-        composing = null;
-    }
-};
-
-const setBackBufferSrgb = (device: GraphicsDevice, enabled: boolean) => {
-    if (enabled) {
-        srgbBackBufferDevices.add(device);
-    } else {
-        srgbBackBufferDevices.delete(device);
-    }
-    const patched = srgbBackBufferDevices.size > 0;
-    RenderTarget.prototype.isColorBufferSrgb = patched ? patchedIsColorBufferSrgb : origIsColorBufferSrgb;
-    RenderPassCompose.prototype.frameUpdate = patched ? patchedComposeFrameUpdate : origComposeFrameUpdate;
-};
-
 class Viewer {
     global: Global;
 
@@ -577,6 +511,9 @@ class Viewer {
     /** Draws the document's meshes. */
     meshes: Meshes;
 
+    /** Lights the meshes from the voxel file's lighting (WebGPU only; null on WebGL). */
+    probeLighting: ProbeLighting | null;
+
     /** Resolves once the first image skybox has loaded or failed; the reveal waits for it. */
     private skyboxReady: Promise<void> = initialSkyboxReady;
 
@@ -618,11 +555,9 @@ class Viewer {
     origChunks: {
         glsl: {
             gsplatOutputVS: string;
-            skyboxPS: string;
         };
         wgsl: {
             gsplatOutputVS: string;
-            skyboxPS: string;
         };
     };
 
@@ -689,12 +624,10 @@ class Viewer {
 
         this.origChunks = {
             glsl: {
-                gsplatOutputVS: glsl.get('gsplatOutputVS'),
-                skyboxPS: glsl.get('skyboxPS')
+                gsplatOutputVS: glsl.get('gsplatOutputVS')
             },
             wgsl: {
-                gsplatOutputVS: wgsl.get('gsplatOutputVS'),
-                skyboxPS: wgsl.get('skyboxPS')
+                gsplatOutputVS: wgsl.get('gsplatOutputVS')
             }
         };
 
@@ -730,7 +663,9 @@ class Viewer {
         this.modifiers.onChange = () => this.splatRenderer?.markChanged();
         this.sounds = new Sounds(resolveAsset, this.graph, global.camera);
         this.onDestroy(() => this.sounds.destroy());
-        this.meshes = new Meshes(app, resolveAsset, this.graph);
+        this.probeLighting = global.renderer === 'webgpu' ? new ProbeLighting(app) : null;
+        this.onDestroy(() => this.probeLighting?.destroy());
+        this.meshes = new Meshes(app, resolveAsset, this.graph, this.probeLighting);
         this.onDestroy(() => this.meshes.destroy());
         this.player = new AnimationPlayer(
             (target, name, value) => this.writeValue(target, name, value),
@@ -919,6 +854,7 @@ class Viewer {
         // Render voxel debug overlay; the frame takes the look and fade of the camera the view is
         // through
         app.on('prerender', () => {
+            this.probeLighting?.update();
             this.voxelOverlay?.update();
             if (this.fade?.set(this.fadeShown())) app.renderNextFrame = true;
             const look = this.lookShown();
@@ -1230,6 +1166,18 @@ class Viewer {
 
                 state.hasCollision = true;
                 state.walkAllowed = isWalkAllowed(sceneBound, collision);
+
+                // the lighting voxels, when the file has them and the meshes can be lit by them
+                const { probeLighting } = this;
+                if (probeLighting && collision instanceof VoxelCollision && collision.fetchLighting) {
+                    collision.fetchLighting().then(
+                        (lighting) => {
+                            if (this.collision === collision)
+                                probeLighting.setScene(lighting, collision.voxelResolution);
+                        },
+                        (err: Error) => console.warn('Failed to load voxel lighting:', err)
+                    );
+                }
 
                 // Create collision debug overlay (voxel uses a compute shader, mesh
                 // uses standard line rendering). The voxel path requires WebGPU.
@@ -2387,9 +2335,6 @@ class Viewer {
         this.fade?.destroy();
         this.fade = null;
 
-        // configureCamera registers our device with the backbuffer srgb patch
-        setBackBufferSrgb(app.graphicsDevice, false);
-
         // caller cleanup, in reverse registration order
         for (const dispose of this.disposers.reverse()) {
             dispose();
@@ -2528,6 +2473,10 @@ class Viewer {
         // the collision: loaded again when the file it comes from changes
         if (!prev || prevElements?.collision !== elements?.collision || prev.assets !== next.assets) {
             this.syncCollision(next, !prev);
+            // and its lighting's highlights, which only trace the probes again
+            const collision = elements?.collision?.[0];
+            const lighting = collision && 'voxel' in collision ? collision.lighting : undefined;
+            this.probeLighting?.setHighlights(lighting?.cutoff, lighting?.max);
         }
 
         // the sounds, and the nodes that place and scale them
@@ -2608,6 +2557,7 @@ class Viewer {
         const { app, events, state } = this.global;
         if (state.cameraMode === 'walk') events.fire('inputEvent', 'exitWalk');
         this.collision = null;
+        this.probeLighting?.setScene(null, 0);
         if (this.inputController) this.inputController.collision = null;
         this.cameraManager?.setCollision(null);
         this.xr.setCollision(null);
@@ -3245,9 +3195,12 @@ class Viewer {
         const enableCameraFrame = state.xrMode === null && (postFxRequested || dynamicSky || this.fades);
 
         if (enableCameraFrame) {
-            // create instance
+            // create instance. Its scene renders gamma encoded, as it does without CameraFrame, so
+            // the splats blend in gamma space as they were trained, and it is decoded to linear for
+            // the post effects and the tone mapping (a workaround until the engine has
+            // `rendering.sceneGamma`, see render/gamma-camera-frame.ts)
             if (!this.cameraFrame) {
-                this.cameraFrame = new CameraFrame(app, camera.camera);
+                this.cameraFrame = createCameraFrame(app, camera.camera);
             }
 
             const { cameraFrame } = this;
@@ -3299,34 +3252,6 @@ class Viewer {
             }
             cameraFrame.update();
 
-            // force gsplat shader to write gamma-space colors (fogged in linear space)
-            ShaderChunks.get(app.graphicsDevice, 'glsl').set('gsplatOutputVS', gammaChunkGlsl);
-            ShaderChunks.get(app.graphicsDevice, 'wgsl').set('gsplatOutputVS', gammaChunkWgsl);
-
-            // force skybox shader to write gamma-space colors (inline pow replaces the
-            // gammaCorrectOutput call which is a no-op under CameraFrame's GAMMA_NONE)
-            ShaderChunks.get(app.graphicsDevice, 'glsl').set(
-                'skyboxPS',
-                patchChunk(
-                    this.origChunks.glsl.skyboxPS,
-                    'gammaCorrectOutput(toneMap(processEnvironment(sseSkyContrast(linear))))',
-                    'pow(toneMap(processEnvironment(sseSkyContrast(linear))) + 0.0000001, vec3(1.0 / 2.2))',
-                    'glsl skyboxPS gamma override'
-                )
-            );
-            ShaderChunks.get(app.graphicsDevice, 'wgsl').set(
-                'skyboxPS',
-                patchChunk(
-                    this.origChunks.wgsl.skyboxPS,
-                    'gammaCorrectOutput(toneMap(processEnvironment(sseSkyContrast(linear))))',
-                    'pow(toneMap(processEnvironment(sseSkyContrast(linear))) + 0.0000001, vec3f(1.0 / 2.2))',
-                    'wgsl skyboxPS gamma override'
-                )
-            );
-
-            // ensure the final compose blit doesn't perform linear->gamma conversion.
-            setBackBufferSrgb(app.graphicsDevice, true);
-
             camera.camera.clearColor = new Color(background.color);
         } else {
             // no post effects needed, destroy camera frame if it exists
@@ -3335,26 +3260,16 @@ class Viewer {
                 this.cameraFrame = null;
             }
 
-            // restore shader chunks to engine defaults, or with fog the engine's transform with a
-            // fog the stochastic renderer's compose can run
-            const fog = !!rendering.fog;
-            ShaderChunks.get(app.graphicsDevice, 'glsl').set(
-                'gsplatOutputVS',
-                fog ? fogChunkGlsl : this.origChunks.glsl.gsplatOutputVS
-            );
-            ShaderChunks.get(app.graphicsDevice, 'wgsl').set(
-                'gsplatOutputVS',
-                fog ? fogChunkWgsl : this.origChunks.wgsl.gsplatOutputVS
-            );
-            ShaderChunks.get(app.graphicsDevice, 'glsl').set('skyboxPS', this.origChunks.glsl.skyboxPS);
-            ShaderChunks.get(app.graphicsDevice, 'wgsl').set('skyboxPS', this.origChunks.wgsl.skyboxPS);
-
-            // restore original isColorBufferSrgb behavior
-            setBackBufferSrgb(app.graphicsDevice, false);
-
             // AR composites the scene over the passthrough view
             camera.camera.clearColor = state.xrMode === 'ar' ? new Color(0, 0, 0, 0) : new Color(background.color);
         }
+
+        // The splats output gamma space in both paths: into the gamma frame without CameraFrame, and
+        // into their own layer's target with it, which renders gamma space. The engine's transform,
+        // or with fog the engine's transform with a fog the stochastic renderer's compose can run
+        const fog = !!rendering.fog;
+        ShaderChunks.get(app.graphicsDevice, 'glsl').set('gsplatOutputVS', fog ? fogChunkGlsl : this.origChunks.glsl.gsplatOutputVS);
+        ShaderChunks.get(app.graphicsDevice, 'wgsl').set('gsplatOutputVS', fog ? fogChunkWgsl : this.origChunks.wgsl.gsplatOutputVS);
 
         // the sky would cover AR's passthrough view entirely, so it is hidden for the session
         const skyLayer = app.scene.layers.getLayerById(LAYERID_SKYBOX);

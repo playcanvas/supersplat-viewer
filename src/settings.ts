@@ -221,6 +221,7 @@ export type {
     Sound,
     Mesh,
     Collision,
+    CollisionLighting,
     VolumeShape,
     Volume,
     Effect,

@@ -672,6 +672,30 @@ describe('validateV3', () => {
             el(s).collision[0].voxel = 3;
         })
     );
+    expectOk(
+        'voxel collision lighting',
+        mod((s) => {
+            el(s).collision[0].lighting = { cutoff: 0.8, max: 64 };
+        })
+    );
+    expectErr(
+        'collision lighting cutoff of 1',
+        mod((s) => {
+            el(s).collision[0].lighting = { cutoff: 1 };
+        })
+    );
+    expectErr(
+        'collision lighting max of 0',
+        mod((s) => {
+            el(s).collision[0].lighting = { max: 0 };
+        })
+    );
+    expectErr(
+        'mesh collision lighting',
+        mod((s) => {
+            el(s).collision[0] = { node: 1, mesh: 0, lighting: {} };
+        })
+    );
     expectErr(
         'tilted collision',
         mod((s) => {

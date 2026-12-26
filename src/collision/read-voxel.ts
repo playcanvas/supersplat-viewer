@@ -51,6 +51,8 @@ type VoxelGrid = {
     leafData: Uint32Array;
     /** The file's lighting metadata (v2), whose data is in `.voxel.light.bin`; null without. */
     lighting: VoxelLightingInfo | null;
+    /** Fetches and decodes the lighting, when the file was loaded with {@link loadVoxel} and has it. */
+    fetchLighting?: () => Promise<VoxelLighting>;
 };
 
 /** A decoded `.voxel.light.bin`. */
@@ -392,7 +394,8 @@ const fetchBytes = async (url: string, what: string) => {
 
 /**
  * Loads a voxel file: a `.voxel` bundle, or a `.voxel.json` whose `.voxel.bin` (found by its name)
- * is fetched at the same time. The lighting, when the file has it, isn't fetched.
+ * is fetched at the same time. The lighting, when the file has it, is left to the grid's
+ * `fetchLighting`: from the bundle, or the `.voxel.light.bin` beside the metadata.
  *
  * @param url - The bundle's or the metadata's url.
  * @returns The grid.
@@ -404,7 +407,10 @@ const loadVoxel = async (url: string): Promise<VoxelGrid> => {
             for (const [name, data] of files) if (name.endsWith(suffix)) return data;
             throw new Error(`The voxel bundle has no ${suffix} file`);
         };
-        return decodeVoxel(JSON.parse(new TextDecoder().decode(entry('.voxel.json'))), entry('.voxel.bin'));
+        const grid = decodeVoxel(JSON.parse(new TextDecoder().decode(entry('.voxel.json'))), entry('.voxel.bin'));
+        const { lighting } = grid;
+        if (lighting) grid.fetchLighting = async () => decodeVoxelLighting(lighting, entry('.voxel.light.bin'));
+        return grid;
     }
     const [metadata, bin] = await Promise.all([
         fetch(url).then((response) => {
@@ -413,7 +419,16 @@ const loadVoxel = async (url: string): Promise<VoxelGrid> => {
         }),
         fetchBytes(url.replace('.voxel.json', '.voxel.bin'), 'voxel binary')
     ]);
-    return decodeVoxel(metadata, bin);
+    const grid = decodeVoxel(metadata, bin);
+    const { lighting } = grid;
+    if (lighting) {
+        grid.fetchLighting = async () =>
+            decodeVoxelLighting(
+                lighting,
+                await fetchBytes(url.replace('.voxel.json', '.voxel.light.bin'), 'voxel lighting')
+            );
+    }
+    return grid;
 };
 
 export { SOLID_NODE, decodeVoxel, decodeVoxelLighting, loadVoxel, readZip };

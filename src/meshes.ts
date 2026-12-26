@@ -1,6 +1,7 @@
-import { Asset } from 'playcanvas';
+import { Asset, BLEND_NONE, BLEND_NORMAL, BLEND_PREMULTIPLIED, DITHER_BLUENOISE, StandardMaterial } from 'playcanvas';
 import type { AppBase, Entity, RenderComponent } from 'playcanvas';
 
+import type { ProbeLighting } from './lighting/probe-lighting';
 import type { AssetResolver } from './scene/assets';
 import type { SceneGraph } from './scene/scene-graph';
 import type { ExperienceSettings, Mesh } from './settings';
@@ -10,6 +11,19 @@ type Slot = {
     url: string;
     asset: Asset | null;
     entity: Entity | null;
+};
+
+// A semi-transparent material renders opaque with its opacity dithered, writing depth, so the
+// splats, drawn after the opaque scene, test against it and show through its holes: correct
+// depth order in both splat renderers, with nothing blended and the mesh's colour staying linear.
+// Its materials are the glb's own, shared by its instances, so each is switched once.
+const ditherTransparency = (material: unknown) => {
+    if (!(material instanceof StandardMaterial)) return;
+    if (material.blendType !== BLEND_NORMAL && material.blendType !== BLEND_PREMULTIPLIED) return;
+    material.blendType = BLEND_NONE;
+    material.opacityDither = DITHER_BLUENOISE;
+    material.depthWrite = true;
+    material.update();
 };
 
 /**
@@ -25,7 +39,8 @@ class Meshes {
     constructor(
         private app: AppBase,
         private resolveAsset: AssetResolver,
-        private graph: SceneGraph
+        private graph: SceneGraph,
+        private lighting: ProbeLighting | null = null
     ) {}
 
     /** Takes the document's meshes: a mesh whose file changed loads the new one; others stay. */
@@ -78,8 +93,13 @@ class Meshes {
                     slot.entity = resource.instantiateRenderEntity();
                     // the picker finds splats: its pass would read a mesh's own shading as depth
                     for (const render of slot.entity.findComponents('render') as RenderComponent[]) {
-                        for (const instance of render.meshInstances) instance.pick = false;
+                        for (const instance of render.meshInstances) {
+                            instance.pick = false;
+                            ditherTransparency(instance.material);
+                        }
                     }
+                    // lit by probes of its own where the scene has lighting voxels
+                    this.lighting?.add(slot.entity);
                     this.place();
                 });
                 asset.once('error', (err: string) => {
@@ -99,6 +119,7 @@ class Meshes {
         const slot = this.slots[index];
         if (!slot) return;
         this.slots[index] = null;
+        if (slot.entity) this.lighting?.remove(slot.entity);
         slot.entity?.destroy();
         if (slot.asset) {
             this.app.assets.remove(slot.asset);

@@ -133,8 +133,8 @@ class Capture {
         // Plain RGBA8 (RGBA channel order, non-sRGB) so the box shader samples raw bytes
         // and the readback returns raw RGBA — no channel swap (WebGPU backbuffers are
         // often BGRA) and no sRGB decode/encode surprises; we average in the same gamma
-        // space sharp did. Like the backbuffer, it reads as sRGB only to the compose while post
-        // effects are on (the viewer's patch), so it receives identical bytes to the screen.
+        // space sharp did. Like the backbuffer it isn't an sRGB format, so CameraFrame's compose
+        // gamma-encodes into it as it does into the backbuffer: identical bytes to the screen.
         const colorBuffer = new Texture(this.device, {
             name,
             width,

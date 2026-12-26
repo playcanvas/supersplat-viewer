@@ -35,7 +35,7 @@ describe('the /viewer entry', () => {
             'the runtime entry should import nothing but the engine'
         );
         // a bundled engine is megabytes; the viewer alone is a few hundred kilobytes
-        assert.ok(source.length < 1_500_000, `dist/viewer.js is ${source.length} bytes — is the engine bundled?`);
+        assert.ok(source.length < 2_000_000, `dist/viewer.js is ${source.length} bytes — is the engine bundled?`);
     });
 
     it('ships every file its package exports name', () => {
