@@ -1,7 +1,7 @@
 // WGSL for the lighting probes (WebGPU only): the trace and prefilter compute passes, and the
-// chunks that light a StandardMaterial from an object's probe grid.
+// chunks that light a StandardMaterial from the world-lattice probes around an object.
 //
-// A probe is a layer of the object's probe atlas, 48×32 texels of half float, in four octahedral
+// A probe is a layer of the shared probe atlas, 48×32 texels of half float, in four octahedral
 // regions (y up: the upper hemisphere is the inner diamond, the lower folds into the corners),
 // each with a one-texel border so bilinear filtering stays in it:
 //   level 0  (0, 0)   32×32  radiance as traced, distance to the hit in alpha
@@ -312,7 +312,9 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> traced: array<vec4f>;
-@group(0) @binding(2) var probeAtlas: texture_storage_2d_array<rgba16float, write>;
+// each probe's position (xyz) and atlas layer (w)
+@group(0) @binding(2) var<storage, read> probes: array<vec4f>;
+@group(0) @binding(3) var probeAtlas: texture_storage_2d_array<rgba16float, write>;
 
 ${octahedral}
 
@@ -374,13 +376,15 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         result = vec4f(sum / max(weight, 1e-8), 1.0);
     }
     // within half float, which a large highlight max could pass
-    textureStore(probeAtlas, vec2i(gid.xy), i32(gid.z), min(result, vec4f(65504.0)));
+    textureStore(probeAtlas, vec2i(gid.xy), i32(probes[gid.z].w), min(result, vec4f(65504.0)));
 }
 `;
 
 // ---------------------------------------------------------------------------
-// StandardMaterial chunks: the environment from the object's probe grid, blended trilinearly
-// between the probes around each fragment
+// StandardMaterial chunks: the environment from the world-lattice probes around each fragment,
+// blended trilinearly over the eight corners of its lattice cell that light. An object's grid is
+// the lattice range its bounds lie in; its layer table gives each grid point's atlas layer, in two
+// bytes, 0xFFFF where the probe lights nothing (stuck inside the voxels)
 // ---------------------------------------------------------------------------
 
 const probeGridChunk = /* wgsl */ `
@@ -388,10 +392,41 @@ const probeGridChunk = /* wgsl */ `
 #define PROBE_GRID
 var probeAtlas: texture_2d_array<f32>;
 var probeAtlasSampler: sampler;
+var probeLayers: texture_2d<f32>;
+var probeLayersSampler: sampler;
 uniform probeGridMin: vec3f;
 uniform probeGridStep: vec3f;
 uniform probeGridDims: vec3f;
 ${octahedral}
+// the fragment's eight corner probes, worked out once for every sample
+var<private> probeReady: bool = false;
+var<private> probeLayer: array<i32, 8>;
+var<private> probeWeight: array<f32, 8>;
+fn probePrepare() {
+    if (probeReady) { return; }
+    probeReady = true;
+    let dims = uniform.probeGridDims;
+    let g = clamp((vPositionW - uniform.probeGridMin) / uniform.probeGridStep, vec3f(0.0), dims - 1.0);
+    let i0 = floor(g);
+    let f = g - i0;
+    let i1 = min(i0 + 1.0, dims - 1.0);
+    var total = 0.0;
+    for (var c: u32 = 0u; c < 8u; c++) {
+        let pick = vec3<bool>((c & 1u) != 0u, (c & 2u) != 0u, (c & 4u) != 0u);
+        let w3 = select(1.0 - f, f, pick);
+        let idx = select(i0, i1, pick);
+        let entry = textureLoad(probeLayers, vec2i(i32(idx.x + dims.x * (idx.y + dims.y * idx.z)), 0), 0);
+        let layer = round(entry.r * 255.0) + round(entry.g * 255.0) * 256.0;
+        let w = select(w3.x * w3.y * w3.z, 0.0, layer >= 65535.0);
+        probeLayer[c] = i32(layer);
+        probeWeight[c] = w;
+        total += w;
+    }
+    let scale = select(0.0, 1.0 / total, total > 0.0);
+    for (var c: u32 = 0u; c < 8u; c++) {
+        probeWeight[c] *= scale;
+    }
+}
 // region (x, y, size) of level 0 to 3
 fn probeRegion(level: f32) -> vec3f {
     if (level < 0.5) { return vec3f(0.0, 0.0, 32.0); }
@@ -400,23 +435,15 @@ fn probeRegion(level: f32) -> vec3f {
     return vec3f(40.0, 16.0, 8.0);
 }
 fn probeSample(dir: vec3f, level: f32) -> vec3f {
+    probePrepare();
     let region = probeRegion(level);
     let oct = probeOctEncode(normalize(dir));
     let uv = (region.xy + 1.0 + oct * (region.z - 2.0)) / vec2f(${PROBE_ATLAS_WIDTH}.0, ${PROBE_ATLAS_HEIGHT}.0);
-    let dims = uniform.probeGridDims;
-    let g = clamp((vPositionW - uniform.probeGridMin) / uniform.probeGridStep, vec3f(0.0), dims - 1.0);
-    let i0 = floor(g);
-    let f = g - i0;
-    let i1 = min(i0 + 1.0, dims - 1.0);
     var sum = vec3f(0.0);
     for (var c: u32 = 0u; c < 8u; c++) {
-        let pick = vec3<bool>((c & 1u) != 0u, (c & 2u) != 0u, (c & 4u) != 0u);
-        let w3 = select(1.0 - f, f, pick);
-        let w = w3.x * w3.y * w3.z;
+        let w = probeWeight[c];
         if (w <= 0.0) { continue; }
-        let idx = select(i0, i1, pick);
-        let layer = i32(idx.x + dims.x * (idx.y + dims.y * idx.z));
-        sum += w * textureSampleLevel(probeAtlas, probeAtlasSampler, uv, layer, 0.0).rgb;
+        sum += w * textureSampleLevel(probeAtlas, probeAtlasSampler, uv, probeLayer[c], 0.0).rgb;
     }
     return sum;
 }
