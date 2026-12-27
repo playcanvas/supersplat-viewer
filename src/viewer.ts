@@ -26,6 +26,7 @@ import type { CameraComponent, Entity, GraphicsDevice, GSplatComponent, Layer } 
 
 import { CameraManager, isWalkAllowed } from './camera-manager';
 import type { Camera } from './cameras/camera';
+import { applyViewerFov } from './cameras/projection';
 import { Capture } from './capture';
 import type { CaptureResult } from './capture';
 import type { Collision } from './collision';
@@ -373,9 +374,8 @@ class Viewer {
 
             cameraEntity.setPosition(camera.position);
             cameraEntity.setEulerAngles(camera.angles);
-            cameraEntity.camera.fov = camera.fov;
-
-            cameraEntity.camera.horizontalFov = graphicsDevice.width > graphicsDevice.height;
+            const target = cameraEntity.camera.renderTarget ?? graphicsDevice;
+            applyViewerFov(cameraEntity.camera, camera.fov, target.width, target.height);
 
             // fit clipping planes to bounding box
             const boundRadius = sceneBound.halfExtents.length();
@@ -943,6 +943,7 @@ class Viewer {
                 time,
                 width,
                 height,
+                fov: this.cameraManager.camera.fov,
                 supersample,
                 scrub: async (t) => {
                     if (state.hasAnimation) {
