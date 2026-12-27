@@ -80,6 +80,7 @@
             side by side, checks they do not share dom, state or window globals, destroys the
             first while the second keeps rendering, then destroys the rest.
 
+            Framing mode compares live and captured projections on a static scene.
             Playback/camera mode keeps one viewer mounted with host controls alongside its own UI.
             Add &noui to check those controls without the overlay; &loop=none|repeat|pingpong
             supplies a short camera track for endpoint checks. Destroy also checks a pending
@@ -97,7 +98,7 @@
             MiniStats mode toggles the panel through the debug panel, checks the toggles add no
             engine listeners and that destroy removes it, then destroys during a refused copy.
 
-            Params: ?iterations=20  ?mode=loaded|immediate|playback|camera|annotations|browser|input|ministats  ?instances=2  ?webgl  ?stochastic[=mobile]  ?pump (frames without the display, for a hidden tab)  ?content=  ?settings=
+            Params: ?iterations=20  ?mode=loaded|immediate|playback|camera|framing|annotations|browser|input|ministats  ?instances=2  ?webgl  ?stochastic[=mobile]  ?pump (frames without the display, for a hidden tab)  ?content=  ?settings=
         -->
         <div id="hosts"></div>
         <pre id="harness"></pre>
@@ -867,6 +868,65 @@
                     document.getElementById('annotation-controls').hidden = true;
                     await reportUnhandled();
                 };
+            } else if (mode === 'framing') {
+                const host = addHost();
+                const viewer = await createViewer({ container: host, settings, ...createOptions() });
+                const { app, state } = viewer;
+                const check = (name, ok) => log(`${ok ? 'ok  ' : 'FAIL'} ${name}`, !ok);
+                const near = (a, b) => Math.abs(a - b) < 0.001;
+                try {
+                    if (!(await until(() => state.loaded, 120000))) throw new Error('Scene did not load');
+                    state.animationPaused = true;
+                    const device = app.graphicsDevice;
+                    log(`framing, renderer=${device.deviceType}`);
+                    const camera = cameraOf(viewer).camera;
+                    const projection = () => {
+                        const m = camera.projectionMatrix.data;
+                        return { x: m[0], y: m[5] };
+                    };
+                    const measure = async (width, height) => {
+                        host.style.flex = 'none';
+                        host.style.width = `${width}px`;
+                        host.style.height = `${height}px`;
+                        if (!(await until(() => near(device.width / device.height, width / height), 5000))) {
+                            throw new Error(`Resize to ${width}x${height} timed out`);
+                        }
+                        await frames(app, 2);
+                        return projection();
+                    };
+
+                    // A 32:9 view should reveal twice as much horizontally without cropping vertically.
+                    const standard = await measure(640, 360);
+                    const wide = await measure(640, 180);
+                    check('32:9 retains vertical framing', near(wide.y, standard.y));
+                    check('32:9 doubles horizontal coverage', near(wide.x * 2, standard.x));
+
+                    const portrait = await measure(360, 640);
+                    check('portrait keeps the authored long-axis FOV', near(portrait.y, standard.x));
+                    let captured;
+                    const hook = app.on('framerender', () => {
+                        if (camera.renderTarget?.width === 640 && camera.renderTarget.height === 180) {
+                            captured = projection();
+                        }
+                    });
+                    try {
+                        await viewer.captureFrame({ width: 640, height: 180, supersample: 1 });
+                    } finally {
+                        hook.off();
+                    }
+                    check(
+                        'capture matches 32:9 view',
+                        captured && near(captured.x, wide.x) && near(captured.y, wide.y)
+                    );
+                    const restored = projection();
+                    check(
+                        'capture restores portrait view',
+                        near(restored.x, portrait.x) && near(restored.y, portrait.y)
+                    );
+                } finally {
+                    viewer.destroy();
+                }
+                await reportUnhandled();
             } else if (mode === 'playback' || mode === 'camera') {
                 const host = addHost();
                 const viewer = await createViewer({
