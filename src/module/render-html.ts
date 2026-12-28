@@ -112,6 +112,7 @@ const BOOTSTRAP = /<script type="application\/json" id="sse-bootstrap">[\s\S]*?<
 const TITLE = /<title>[\s\S]*?<\/title>/;
 const BASE_HREF = /<base\b[^>]*>/;
 const STYLESHEET = /<link\b[^>]*href="\.\/index\.css"[^>]*>/;
+const INLINE_JS_FLAG = /const inlineJs = false;/;
 const MODULE_IMPORT = /import \{ createViewer \} from '\.\/index\.js';/;
 const HEAD_CLOSE = /^([ \t]*)<\/head>/m;
 const BODY_OPEN = /<body\b[^>]*>/;
@@ -170,6 +171,7 @@ const renderViewerHtml = (options: RenderViewerHtmlOptions = {}) => {
                 'renderViewerHtml: the viewer bundle contains markup the html parser acts on and cannot be inlined'
             );
         }
+        result = replaceOnce(result, INLINE_JS_FLAG, () => 'const inlineJs = true;');
         result = replaceOnce(result, MODULE_IMPORT, () => inlineJsSource);
     }
 

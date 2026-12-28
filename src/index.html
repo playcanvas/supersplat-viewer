@@ -132,8 +132,14 @@
 
             // In a ZIP opened from disk the browser can block even the index.js import below.
             // Check the resolved assets here so a self-contained HTML export still works offline.
+            const inlineJs = false; // set by renderViewerHtml when replacing the module import
             const isFile = (path) => new URL(path, document.baseURI).protocol === 'file:';
-            if (url.protocol === 'file:' && (isFile(contentUrl) || (!bootstrap.settings && isFile(settingsUrl)))) {
+            if (
+                url.protocol === 'file:' &&
+                ((!inlineJs && isFile('./index.js')) ||
+                    isFile(contentUrl) ||
+                    (!bootstrap.settings && isFile(settingsUrl)))
+            ) {
                 const message = document.createElement('div');
                 message.setAttribute('role', 'alert');
                 message.style.cssText = 'padding: 2rem; background: #181818; color: white; font: 1rem/1.5 system-ui';

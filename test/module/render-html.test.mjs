@@ -72,6 +72,15 @@ describe('renderViewerHtml', () => {
         }
     });
 
+    it('explains a blocked local module even when settings and scene data are embedded', () => {
+        const bootstrap = { settings: {}, contentUrl: 'data:application/octet-stream;base64,AA==' };
+        const page = renderViewerHtml({ bootstrap, inlineCss: true });
+        const { window, document } = runHead(page, 'file:///scene/index.html');
+        assert.equal(window.sse, undefined);
+        assert.equal(document.body.firstChild.role, 'alert');
+        assert.ok(runHead(page, 'https://example.com/scene/index.html').window.sse);
+    });
+
     it('still boots self-contained files and files with a remote asset base', () => {
         const file = 'file:///scene/index.html';
         const contentUrl = 'data:application/octet-stream;base64,AA==';
